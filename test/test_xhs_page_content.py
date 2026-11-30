@@ -101,5 +101,32 @@ class PublicContentTests(unittest.TestCase):
         self.assertEqual(result['images'], ['https://cdn.example/cover.jpg', 'https://cdn.example/detail.jpg'])
         self.assertEqual(result['author'], '作者甲')
 
+    def test_empty_js_collections_in_other_stores_do_not_hide_note(self):
+        note = {'noteId': 'test', 'type': 'normal', 'desc': 'new Map([]) undefined',
+                'user': {'nickname': '原作者'}, 'imageList': [{'urlDefault': 'https://cdn.example/1.jpg'}]}
+        state = json.dumps({'note': {'noteDetailMap': {'test': {'note': note}}}})[:-1]
+        state += ',"AiNoteDetailStore":{"noteDetailMap":new Map([])},"other":new Set()}'
+        result = module.parse_public_note('<script>window.__INITIAL_STATE__='+state+'</script>', 'https://www.xiaohongshu.com/explore/test')
+        self.assertEqual(result['author'], '原作者')
+        self.assertEqual(result['description'], 'new Map([]) undefined')
+
+    def test_video_metadata_without_stream_and_error_page_are_not_gallery(self):
+        body = '<meta property="og:type" content="video"><meta property="og:image" content="https://cdn.example/cover.jpg">'
+        self.assertIsNone(module.parse_public_note(body, 'https://www.xiaohongshu.com/explore/test'))
+        self.assertIsNone(module.parse_public_note(body, 'https://www.xiaohongshu.com/website-login/error'))
+
+    def test_new_stream_keys_keep_author_with_explicit_page_video(self):
+        note = {'noteId': 'test', 'type': 'video', 'desc': '正文',
+                'user': {'nickname': '原作者', 'avatar': 'https://cdn.example/avatar.jpg'},
+                'video': {'media': {'stream': {'EF4': [], 'EF5': []}}}}
+        body = '<script>window.__INITIAL_STATE__=' + json.dumps({'note': {'noteDetailMap': {'test': {'note': note}}}}) + '</script>'
+        self.assertIsNone(module.parse_public_note(body, 'https://www.xiaohongshu.com/explore/test'))
+        body += '<meta property="og:video" content="https://cdn.example/video.mp4">'
+        result = module.parse_public_note(body, 'https://www.xiaohongshu.com/explore/test')
+        self.assertEqual(result['media_type'], 'video')
+        self.assertEqual(result['video_url'], 'https://cdn.example/video.mp4')
+        self.assertEqual(result['author'], '原作者')
+        self.assertEqual(result['description'], '正文')
+
 if __name__ == '__main__':
     unittest.main()

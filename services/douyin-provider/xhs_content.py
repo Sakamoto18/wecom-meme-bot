@@ -43,7 +43,7 @@ def note_url_from_response(response):
     raise ValueError('短链未返回有效笔记地址')
 
 
-def normalize_note(note):
+def normalize_note(note, fallback_video_url=''):
     kind = str(note.get('type') or note.get('noteType') or note.get('note_type') or '').lower()
     images = []
     raw_images = note.get('imageList', note.get('image_list', note.get('images', []))) or []
@@ -131,6 +131,8 @@ def normalize_note(note):
         streams.sort(key=lambda s: int(s.get('height') or 0))
         selected = next((s for s in streams if int(s.get('height') or 0) >= 720), streams[-1] if streams else None)
         if not selected:
+            if fallback_video_url.startswith(('https://', 'http://')):
+                return {**content, 'media_type': 'video', 'images': [], 'video_url': fallback_video_url}
             raise ValueError('视频笔记缺少可用视频流，不发送封面图集')
         return {**content, 'media_type': 'video', 'images': [],
                 'video_url': selected.get('masterUrl') or selected.get('master_url')
@@ -268,7 +270,7 @@ def _metadata_note(html, canonical_url):
     title = title_values[0] if title_values else ''
     description = description_values[0] if description_values else ''
     author = ''
-    types = []
+    types = _metadata_values(parser, 'og:type')
     video_urls = _http_urls(_metadata_values(
         parser, 'og:video', 'og:video:url', 'twitter:player:stream', 'video', 'contenturl',
     ))
@@ -303,15 +305,29 @@ def parse_public_note(html, canonical_url):
     if parsed.hostname not in ('www.xiaohongshu.com', 'xiaohongshu.com'):
         return None
     path = re.fullmatch(r'/(?:explore|discovery/item|item)/([a-zA-Z0-9]+)/?', parsed.path)
+    if not path:
+        return None
     match = re.search(r'window\.__INITIAL_STATE__\s*=\s*(.*?)</script>', html, re.S)
     if path and match:
         raw = match.group(1).strip().rstrip(';')
-        raw = re.sub(r'"(?:\\.|[^"\\])*"|\bundefined\b', lambda m: 'null' if m[0] == 'undefined' else m[0], raw)
+        # The SSR state also contains unrelated AI stores with empty JS Maps.
+        # Normalize only these literal values, never execute website scripts or
+        # replace words inside quoted descriptions/URLs.
+        raw = re.sub(
+            r'"(?:\\.|[^"\\])*"|\bundefined\b|\bnew (?:Map|Set)\(\s*(?:\[\s*\])?\s*\)',
+            lambda m: m[0] if m[0].startswith('"') else 'null', raw,
+        )
         try:
             state = json.loads(raw)
             note = ((state.get('note') or {}).get('noteDetailMap') or {}).get(path[1], {}).get('note')
             if note and (not note.get('noteId') or note['noteId'] == path[1]):
-                return normalize_note(note)
+                # Some new notes expose EF4/EF5 instead of h264. Use the page's
+                # explicit OG stream, retaining this note's author/description;
+                # never guess codec-specific URLs or return its cover as media.
+                metadata = _metadata_note(html, canonical_url) or {}
+                data = normalize_note(note, fallback_video_url=metadata.get('video_url', ''))
+                data['title'] = data['title'] or metadata.get('title', '')
+                return data
         except (ValueError, TypeError, KeyError):
             pass
     return _metadata_note(html, canonical_url)

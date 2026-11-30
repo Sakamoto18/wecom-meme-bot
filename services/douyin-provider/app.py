@@ -165,7 +165,7 @@ def _find_xhs_note(value, depth=0, seen=None, target_id=''):
         seen.add(marker)
         identity = str(value.get('noteId') or value.get('note_id') or value.get('noteID') or '')
         fallback = None
-        if _looks_like_xhs_note(value):
+        if _looks_like_xhs_note(value) and (not target_id or identity == target_id):
             try:
                 fallback = normalize_note(value)
                 if target_id and identity == target_id:
@@ -272,9 +272,48 @@ async def save_xhs_state():
     return state
 
 
+async def read_xhs_page(ctx, url):
+    """Use the current session's HTML before starting an expensive renderer."""
+    source = urlsplit(url)
+    host = (source.hostname or '').lower()
+    if source.scheme not in {'http', 'https'} or source.username or source.password or not any(
+        host == domain or host.endswith('.' + domain)
+        for domain in ('xiaohongshu.com', 'xhslink.com', 'xhslink.cn')
+    ):
+        return None
+    response = None
+    try:
+        async with asyncio.timeout(6):
+            # Keep the full signed URL and reuse browser cookies. No login gate:
+            # public notes remain usable when a session expires.
+            response = await ctx.request.get(url, timeout=5000, max_redirects=5, headers={
+                'Referer': 'https://www.xiaohongshu.com/',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                              'AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+            })
+            if not response.ok or not is_note_url(response.url):
+                return None
+            if is_note_url(url) and urlsplit(url).path.rstrip('/').rsplit('/', 1)[-1] != urlsplit(response.url).path.rstrip('/').rsplit('/', 1)[-1]:
+                return None
+            data = parse_public_note(await response.text(), response.url)
+            if data and data.get('author'):
+                logger.info('XHS resolve method=session_html')
+                return data
+    except (TimeoutError, PlaywrightError, ValueError, TypeError, KeyError):
+        logger.info('XHS session HTML unavailable; using browser metadata')
+    finally:
+        if response is not None:
+            with suppress(Exception):
+                await asyncio.wait_for(response.dispose(), 1)
+    return None
+
+
 async def resolve_xhs_request(url):
     """Resolve a note in the logged-in browser, preserving author metadata."""
     ctx = await get_xhs_context()
+    data = await read_xhs_page(ctx, url)
+    if data:
+        return data
     page = None
     payloads = []
     response_tasks = set()
@@ -296,6 +335,9 @@ async def resolve_xhs_request(url):
             return
 
     def capture(response):
+        if not is_xhs_host(urlsplit(response.url).hostname) or response.status != 200 \
+                or 'json' not in response.headers.get('content-type', '').lower():
+            return
         task = asyncio.create_task(capture_response(response))
         response_tasks.add(task)
         task.add_done_callback(response_tasks.discard)
@@ -317,18 +359,15 @@ async def resolve_xhs_request(url):
         target_id = urlsplit(canonical).path.rstrip('/').rsplit('/', 1)[-1]
         author_data = {'author': '', 'avatarUrl': ''}
         author_checked_at = 0.0
-        with suppress(Exception):
-            author_data = await rendered_xhs_author(page)
         while time.monotonic() < deadline:
-            for task in list(response_tasks):
-                with suppress(Exception):
-                    await task
+            # Captures finish independently; a slow analytics/API body must not
+            # block already available note state or consume the whole deadline.
             canonical = page.url
             target_id = urlsplit(canonical).path.rstrip('/').rsplit('/', 1)[-1]
             if time.monotonic() - author_checked_at >= 1.0:
                 author_checked_at = time.monotonic()
                 with suppress(Exception):
-                    rendered = await rendered_xhs_author(page)
+                    rendered = await asyncio.wait_for(rendered_xhs_author(page), 1)
                     author_data = {
                         'author': author_data.get('author') or rendered.get('author') or '',
                         'avatarUrl': author_data.get('avatarUrl') or rendered.get('avatarUrl') or '',
@@ -336,12 +375,12 @@ async def resolve_xhs_request(url):
             # Prefer structured note/API data over OG metadata so a video
             # cover is never returned as a gallery before its stream arrives.
             with suppress(Exception):
-                state = await page.evaluate('() => window.__INITIAL_STATE__ || null')
+                state = await asyncio.wait_for(page.evaluate('() => window.__INITIAL_STATE__ || null'), 1)
                 parsed = _find_xhs_note(state, target_id=target_id)
                 if parsed:
                     return merge_xhs_author(parsed, author_data)
             with suppress(Exception):
-                for script in await page.locator('script').all_text_contents():
+                for script in await asyncio.wait_for(page.locator('script').all_text_contents(), 1):
                     source = script.strip()
                     if not source or not source.startswith(('{', '[')):
                         continue
