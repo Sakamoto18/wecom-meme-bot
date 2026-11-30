@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
 from learning_report import render_report
 from bilibili_watch import watch_page, watch_url, WatchBusyError
+from browser_asr_worker import worker as asr_worker
 from profile_guard import acquire_profile
 from runtime_config import browser_options, data_path, douyin_profile_path
 from xhs_content import clean_author_name, is_note_url, normalize_note, parse_public_note
@@ -533,6 +534,7 @@ async def lifespan(app):
         logger.info('Douyin browser ready; persistent login profile preserved')
         yield
     finally:
+        await asr_worker.close()
         if bilibili_context is not None:
             with suppress(Exception):
                 await asyncio.wait_for(bilibili_context.close(), 5)

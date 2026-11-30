@@ -39,7 +39,7 @@ const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
 const SEGMENT_PROMPT = [
   '你是视频梗分析员，正在逐段观看一个 B 站视频来弄懂一个网络梗。',
-  '图片是按时间顺序拼好的截图网格，每张网格从左到右、从上到下每格间隔 1 秒，标题里写了每张网格覆盖的时间段。',
+  '图片是按时间顺序拼好的播放画面网格，从左到右、从上到下排列；各格实际播放时间见网格前的说明，不假定间隔完全相同。',
   '只根据截图、字幕/语音转写和视频信息描述你看到的东西，看不清的写进 uncertain，不要编。',
   '严格只输出 JSON：{"events":"这一段按时间发生了什么（人物动作、画面文字、台词）","joke":"这一段里的梗点或笑点机制，没有就留空","keep":["二创时必须保留的元素"],"sound_dependent":true或false（笑点是否依赖破音、变调、音效、语气这类只能听到的东西）,"uncertain":"没看清或不确定的地方"}',
 ].join('\n');
@@ -47,7 +47,7 @@ const SEGMENT_PROMPT = [
 const DIRECT_SEGMENT_PROMPT = [
   '你是网络梗分析员，正在逐段观看用户指定的一个 B 站视频。',
   '你的任务是从视频里找出真正成立、之后还能复用的网络梗、黑话、口头禅、名场面或笑点机制；如果只是普通内容，不要硬造梗。',
-  '图片是按时间顺序拼好的截图网格，每张网格从左到右、从上到下每格间隔 1 秒，标题里写了每张网格覆盖的时间段。',
+  '图片是按时间顺序拼好的播放画面网格，从左到右、从上到下排列；各格实际播放时间见网格前的说明，不假定间隔完全相同。',
   '只根据截图、字幕/语音转写和视频信息描述你看到的东西，看不清的写进 uncertain，不要编。',
   '严格只输出 JSON：{"events":"这一段按时间发生了什么（人物动作、画面文字、台词）","joke":"这一段里的梗点或笑点机制，没有就留空","keep":["二创时必须保留的元素"],"sound_dependent":true或false（笑点是否依赖破音、变调、音效、语气这类只能听到的东西）,"uncertain":"没看清或不确定的地方"}',
 ].join('\n');
@@ -809,7 +809,7 @@ export class VideoLearningCoordinator {
       url: media.sourceUrl,
       title: media.title || candidate.title,
       durationSeconds: duration,
-      metadata: { transcriptSource, analyzedSeconds: seconds, mode: media.mode, frameCount: media.frames.length, audioObserved: false, audioStatus, audioDiagnostics: media.audio?.diagnostics },
+      metadata: { transcriptSource, analyzedSeconds: seconds, mode: media.mode, frameCount: media.frames.length, captureMethods: media.captureMethods, audioObserved: false, audioStatus, audioDiagnostics: media.audio?.diagnostics },
     });
     const observations = [];
     const tilesPerSegment = Math.max(1, Math.round(this.limits.segmentSeconds / this.limits.tileSeconds));
@@ -829,14 +829,14 @@ export class VideoLearningCoordinator {
           media.description ? `简介：${clean(media.description, 300)}` : '',
           task.metadata?.directLink && task.question ? `用户原话：${clean(task.question, 200)}` : '',
           `本段：${formatSeconds(start)}-${formatSeconds(end)}`,
-          `网页每秒截图；${audioStatus}。不得凭画面推断语调或音效。`,
+          `浏览器约每秒采集一次播放画面；${audioStatus}。不得凭画面推断语调或音效。`,
           lines.length
             ? `${audioLearned ? '网页音频转写（可能有错字）' : '网页可见字幕'}：\n${lines.join('\n')}`
             : '本段没有可读取的网页字幕；只看截图里的画面和文字。',
         ].filter(Boolean).join('\n'),
       }];
       for (const tile of tiles.slice(index, index + tilesPerSegment)) {
-        blocks.push({ type: 'text', text: `网页截图网格，各格实际播放时间：${tile.times}` });
+        blocks.push({ type: 'text', text: `浏览器播放画面网格，各格实际播放时间：${tile.times}` });
         blocks.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${tile.image.toString('base64')}` } });
       }
       budget.modelCalls += 1;

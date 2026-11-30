@@ -6,6 +6,7 @@ import time
 from contextlib import suppress
 from urllib.parse import urlsplit
 from browser_audio import START_AUDIO, transcribe_recording
+from browser_asr_worker import worker as asr_worker
 
 WATCH_SLOTS = asyncio.Semaphore(1)
 QUEUE_SECONDS = 45
@@ -22,6 +23,25 @@ STATE = """() => {
    paused: v.paused, ended: v.ended, ready: v.readyState,
    completion: window.__learningCompletion || null,
    bvid: window.__INITIAL_STATE__?.videoData?.bvid || location.pathname.match(/BV[0-9A-Za-z]{10}/)?.[0]} : null;
+}"""
+
+# Capture the frame the browser is currently playing, without forcing a whole
+# desktop compositor screenshot each second. No seeking or media URL access.
+VIDEO_FRAME = """() => {
+ if (window.__learningCanvasUnavailable) return null;
+ const v = document.querySelector('video, bwp-video');
+ if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return null;
+ try {
+   const canvas = window.__learningFrameCanvas ||= document.createElement('canvas');
+   const scale = Math.min(1, 640 / Math.max(v.videoWidth, v.videoHeight));
+   const width = Math.round(v.videoWidth * scale), height = Math.round(v.videoHeight * scale);
+   if (canvas.width !== width || canvas.height !== height) {canvas.width = width; canvas.height = height;}
+   canvas.getContext('2d', {alpha: false}).drawImage(v, 0, 0, width, height);
+   return canvas.toDataURL('image/jpeg', 0.75);
+ } catch (e) {
+   window.__learningCanvasUnavailable = true;
+   return null;
+ }
 }"""
 
 
@@ -64,13 +84,24 @@ def completed_time(state, target, highest):
 
 
 async def screenshot_frame(page, session, box=None):
+    if box:
+        with suppress(Exception):
+            data = await asyncio.wait_for(page.evaluate(VIDEO_FRAME), 2)
+            if isinstance(data, str) and data.startswith('data:image/jpeg;base64,'):
+                page._learning_capture_method = 'browser-video-canvas'
+                return data.split(',', 1)[1]
     # CDP captures rendered pixels without Playwright's page-wide font wait.
     params = {'format': 'jpeg', 'quality': 75, 'captureBeyondViewport': False}
     if box:
-        params['clip'] = {**box, 'scale': 1}
+        if not all(math.isfinite(box[key]) and box[key] > 0 for key in ('width', 'height')):
+            raise ValueError('截图阶段失败：播放器区域无效')
+        # The learning model receives 480px-wide tiles. Capture at 640px
+        # instead of repeatedly encoding a full 1440px player on a small VPS.
+        params['clip'] = {**box, 'scale': min(1, 640 / box['width'])}
     for attempt in range(2):
         try:
             result = await asyncio.wait_for(session.send('Page.captureScreenshot', params), 8)
+            page._learning_capture_method = 'page-screenshot'
             return result['data']
         except Exception as error:
             if attempt or page.is_closed():
@@ -109,35 +140,76 @@ async def _watch_page(context, url, seconds, disconnected):
     except TimeoutError as error:
         raise WatchBusyError('观看服务忙：等待空位45秒超时，尚未开始观看') from error
     page = None
+    succeeded = False
+    deadline = time.monotonic() + seconds + 180
     stage = '打开网页'
     try:
         async with asyncio.timeout(seconds + 180):
             page = await context.new_page()
+            page._learning_capture_method = 'page-screenshot'
+            await page.set_viewport_size({'width': 960, 'height': 720})
+            async def resources(route):
+                # Video pixels arrive as media, not page images. Decorative
+                # avatars, recommendations and webfonts waste renderer CPU.
+                if route.request.resource_type in {'image', 'font'}:
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await page.route('**/*', resources)
             await page.goto(url, wait_until='domcontentloaded', timeout=30000)
             watch_url(page.url)
-            await page.locator(VIDEO).first.wait_for(state='visible', timeout=25000)
+            await page.locator(VIDEO).first.wait_for(state='attached', timeout=25000)
             await page.bring_to_front()
             # The website owns playback and streaming. Muting permits autoplay;
             # rendered pixels and optional tab audio are used for learning.
-            await page.evaluate("() => { const v = document.querySelector('video, bwp-video'); v.muted = true; v.playbackRate = 1; }")
-            state = await page.evaluate(STATE)
-            if state['paused']:
-                button = page.locator('.bpx-player-ctrl-play')
-                if await button.count():
-                    await button.first.click(timeout=5000)
-                else:
-                    await page.locator(VIDEO).first.click(timeout=5000)
+            # Hidden/animating controls failed actionability checks despite a
+            # ready player. Use its normal play() API; verify actual progress.
+            # Reset saved account progress before the first play as well: a
+            # nearly-finished history entry can auto-advance during setup.
+            await asyncio.wait_for(page.evaluate("async () => { const v = document.querySelector('video, bwp-video'); v.pause(); v.currentTime = 0; v.muted = true; v.playbackRate = 1; await v.play(); }"), 15)
             await page.wait_for_function("""() => {
               const v = document.querySelector('video, bwp-video');
-              return v && !v.paused && v.readyState >= 2;
-            }""", timeout=15000)
+              const r = v?.getBoundingClientRect();
+              return v && !v.paused && v.readyState >= 2 && r.width > 0 && r.height > 0;
+            }""", timeout=15000, polling=250)
+            # Use the player's own controls: GUI/menu clicks proved unreliable
+            # on the Windows desktop. Both arguments are required: video=32
+            # (480p), audio=0 (normal). Omitting audio makes the player time out.
+            try:
+                preferences = await asyncio.wait_for(page.evaluate("""async () => {
+                  const p = window.player, result = {};
+                  if (typeof p?.danmaku?.close === 'function') {
+                    p.danmaku.close();
+                    result.danmakuDisabled = !p.danmaku.isOpen();
+                  }
+                  if (typeof p?.requestQuality === 'function'
+                      && p.getSupportedQualityList?.()?.includes(32)
+                      && p.getQuality?.()?.nowQ !== 32) {
+                    try { await p.requestQuality(32, 0); }
+                    catch (e) { result.qualityError = e.name; }
+                  }
+                  const quality = p?.getQuality?.()?.nowQ;
+                  result.quality = Number.isFinite(quality) ? quality : null;
+                  return result;
+                }"""), 25)
+                print(f'Bilibili player preferences {preferences}', flush=True)
+            except Exception as error:
+                # These CPU optimizations must not turn a playable source into
+                # a failed lesson when the website changes its controls.
+                print(f'Bilibili player preferences unavailable: {type(error).__name__}', flush=True)
+            await page.wait_for_function("""() => {
+              const v = document.querySelector('video, bwp-video');
+              return v?.readyState >= 2 && Number.isFinite(v.duration);
+            }""", timeout=15000, polling=250)
             metadata = await page.evaluate("""() => {
               const d = window.__INITIAL_STATE__?.videoData || {};
               return {bvid: d.bvid || location.pathname.match(/BV[0-9A-Za-z]{10}/)?.[0],
                 aid: d.aid || 0, cid: d.cid || 0, title: document.querySelector('h1')?.innerText || document.title,
                 description: document.querySelector('.basic-desc-info')?.innerText || d.desc || ''};
             }""")
+            source_url = page.url
             state = await page.evaluate(STATE)
+            asr_worker.warmup()
             session = await context.new_cdp_session(page)
             stage = '截图预热'
             await screenshot_frame(page, session)
@@ -195,7 +267,8 @@ async def _watch_page(context, url, seconds, disconnected):
                     frame = await screenshot_frame(page, session, box)
                     captions = await page.locator('.bpx-player-subtitle-panel-text').all_inner_texts()
                     frames.append({'time': round(current, 2), 'image': frame,
-                                   'caption': ' '.join(captions)[:500]})
+                                   'caption': ' '.join(captions)[:500],
+                                   'captureMethod': page._learning_capture_method})
                     last_time = current
                     last_progress = time.monotonic()
                 if time.monotonic() - last_progress > 5 and state['paused'] and resumed_at != last_time:
@@ -204,19 +277,31 @@ async def _watch_page(context, url, seconds, disconnected):
                     resumed_at = last_time
                 if time.monotonic() - last_progress > 30:
                     raise ValueError(f'网页播放器停滞30秒：time={current:.2f}/{state["duration"]} paused={state["paused"]} ended={state["ended"]} ready={state["ready"]} frames={len(frames)}；未完成观看')
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.2)
             if len(frames) < 2 or current - initial < min(1, seconds):
                 raise ValueError('网页没有实际连续播放，不能记为已观看')
             await page.evaluate("() => document.querySelector('video, bwp-video').pause()")
             stage = '音频转写'
-            audio = await transcribe_recording(page, audio_start)
-            return {**metadata, 'sourceUrl': page.url, 'duration': state['duration'],
+            # ASR is optional evidence. Give it the remaining bounded budget,
+            # reserving recording/cleanup time so a slow transcript cannot
+            # discard a genuinely completed viewing session.
+            audio_timeout = max(0, min(120, deadline - time.monotonic() - 20))
+            if audio_timeout >= 1:
+                audio = await transcribe_recording(page, audio_start, timeout=audio_timeout, close_page=True)
+            else:
+                await asr_worker.close()
+                audio = {'status': 'unavailable', 'transcript': [], 'error': '本次未学习音频：观看后剩余转写预算不足'}
+            succeeded = True
+            return {**metadata, 'sourceUrl': source_url, 'duration': duration,
                     'seconds': round(current - initial, 2), 'startTime': initial,
                     'endTime': current, 'frames': frames, 'mode': 'browser-screenshots',
+                    'captureMethods': sorted({frame['captureMethod'] for frame in frames}),
                     'audioObserved': False, 'audio': audio}
     except TimeoutError as error:
         raise ValueError(f'网页观看总时限超出：阶段={stage}，上限={seconds + 180}秒') from error
     finally:
+        if not succeeded:
+            await asr_worker.close()
         if page is not None:
             with suppress(Exception):
                 await asyncio.wait_for(page.close(), 3)

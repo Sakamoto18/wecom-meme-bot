@@ -22,7 +22,9 @@ export function requestBrowserWatch(providerUrl, url, seconds) {
       response.on('end', () => {
         clearTimeout(timer);
         try {
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          let body;
+          try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+          catch { throw new Error(`网页观看服务返回非 JSON 响应（HTTP ${response.statusCode}）`); }
           if (response.statusCode !== 200) {
             const error = new Error(body.error || `网页观看失败 HTTP ${response.statusCode}`);
             error.code = body.code || '';

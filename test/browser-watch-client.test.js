@@ -52,3 +52,16 @@ test('观看空位繁忙保留结构化错误供调度延期', async t => {
   await assert.rejects(requestBrowserWatch('http://provider', 'https://www.bilibili.com/video/BV1Epx96EEBG', 300),
     error => error.code === 'WATCH_BUSY' && /尚未观看/.test(error.message));
 });
+
+test('服务端非JSON错误保留HTTP状态，不报JSON语法错误', async t => {
+  t.mock.method(http, 'request', (_url, _options, callback) => {
+    const req = new EventEmitter();
+    req.end = () => queueMicrotask(() => {
+      const response = new EventEmitter(); response.statusCode = 500; callback(response);
+      response.emit('data', Buffer.from('Internal Server Error'));
+      response.emit('end');
+    });
+    return req;
+  });
+  await assert.rejects(requestBrowserWatch('http://provider', 'https://www.bilibili.com/video/BV1Epx96EEBG', 300), /非 JSON.*HTTP 500/);
+});
