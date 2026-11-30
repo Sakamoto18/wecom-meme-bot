@@ -2782,20 +2782,8 @@ class LongtuQqBridge(Star):
         if not token:
             raise RuntimeError("插件缺少 api_token / LONGTU_QQ_API_TOKEN")
 
-        async with self.session.post(
-            self._api_url(),
-            json=payload,
-            headers={"Authorization": f"Bearer {token}"},
-        ) as response:
-            if response.status != 200:
-                detail = (await response.text())[:500]
-                raise RuntimeError(
-                    f"QQ Bot API 返回 HTTP {response.status}: {detail}",
-                )
-            body = await response.json(content_type=None)
-            if not body.get("ok") or not isinstance(body.get("messages"), list):
-                raise RuntimeError("QQ Bot API 返回格式无效")
-            return body
+        from .backend_request import request_backend
+        return await request_backend(self.session, self._api_url(), token, payload)
 
     @staticmethod
     def _cover_cache_key(cover_url: str) -> str:

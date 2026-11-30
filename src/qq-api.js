@@ -5,6 +5,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createMediaRequestReplay } from './media-request-replay.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OpenAICompatibleChatClient } from './chat-client.js';
@@ -270,6 +271,7 @@ export function createQqApiServer(options) {
     process.env.BILIBILI_PROVIDER_URL || process.env.DOUYIN_PROVIDER_URL,
   );
   const { service, apiToken } = options;
+  const replayMediaRequest = createMediaRequestReplay();
   const health = options.health ?? (() => ({ ok: true }));
   const usageTracker = options.usageTracker;
   const mediaUsageTracker = options.mediaUsageTracker;
@@ -510,7 +512,9 @@ export function createQqApiServer(options) {
       }
 
       const payload = await readJsonBody(request);
-      const rawResult = await service.handleMessage(payload);
+      const rawResult = await replayMediaRequest(
+        request.headers['x-longtu-media-request'], payload, () => service.handleMessage(payload),
+      );
       const result = await renderWebLearningResponse(rawResult, renderLearningReport);
       if (result.mode === 'web-meme-learning-report' && service.webMemeLearning) {
         try {
