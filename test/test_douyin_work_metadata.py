@@ -4,10 +4,18 @@ import unittest
 from pathlib import Path
 from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'services/douyin-provider'))
-from work_metadata import find_work, normalize_work, page_payloads, public_page_payloads, work_id
+from work_metadata import find_work, normalize_work, page_payloads, public_page_payloads, work_id, is_profile_url
 
 
 class WorkMetadataTests(unittest.TestCase):
+    def test_profile_identity_comes_from_url_not_share_copy(self):
+        for url in ['https://www.iesdouyin.com/share/user/abc/', 'https://www.douyin.com/user/abc']:
+            self.assertTrue(is_profile_url(url))
+        for url in ['https://www.douyin.com/user/abc?modal_id=123',
+                    'https://www.douyin.com/video/123', 'https://www.douyin.com/note/123',
+                    'https://v.douyin.com/share/', 'https://www.douyin.com.evil.com/user/abc']:
+            self.assertFalse(is_profile_url(url), url)
+
     def gallery(self):
         return {'awemeId': '123', 'awemeType': 68, 'desc': '图文', 'images': [
             {'urlList': ['https://cdn.example/static.webp'], 'video': None},

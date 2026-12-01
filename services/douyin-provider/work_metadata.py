@@ -22,6 +22,20 @@ def work_id(url):
     return value if value.isdigit() else ''
 
 
+class ProfileShareError(Exception):
+    """A profile URL cannot identify one video or gallery to extract."""
+
+
+def is_profile_url(url):
+    parsed = urlsplit(str(url or ''))
+    host = (parsed.hostname or '').lower().rstrip('.')
+    # A profile page with modal_id explicitly selects a work; keep supporting it.
+    return (parsed.scheme in ('http', 'https') and not work_id(url)
+            and any(host == domain or host.endswith('.' + domain)
+                    for domain in ('douyin.com', 'iesdouyin.com'))
+            and bool(re.fullmatch(r'/(?:share/)?user/[^/]+/?', parsed.path)))
+
+
 def page_payloads(snapshot):
     if isinstance(snapshot.get('render'), dict):
         yield snapshot['render']

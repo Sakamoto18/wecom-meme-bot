@@ -12,8 +12,28 @@ import path from 'node:path';
 import { MediaResolver } from '../src/media-resolver.js';
 import { QqBotService } from '../src/qq-service.js';
 import { removedError, isRemovedError } from '../src/media-removed.js';
+import { createDouyinProvider } from '../src/douyin-provider.js';
 
 const REMOVED_MSG = removedError('抖音', '抖音提示「你要观看的图文不存在」');
+
+test('抖音主页短链返回具体提示，不猜主页作品、不降级下载、不写成功缓存', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+    status: 'failed', code: 'DOUYIN_PROFILE_SHARE', msg: 'profile share',
+  })));
+  await withResolver(createDouyinProvider({ providerUrl: 'http://provider.test/resolve' }),
+    async (resolver, lines, logger) => {
+      const recorded = [];
+      const service = new QqBotService({ mediaResolver: resolver, logger,
+        mediaUsageTracker: { record: row => recorded.push(row) } });
+      const result = await service.handleMessage({ group_id: '913546080', user_id: 'tester',
+        text: 'https://v.douyin.com/EuVB-Z2BLT0/', media_share: true });
+      assert.equal(result.mode, 'media-unavailable');
+      assert.match(result.messages[0].text, /抖音用户主页.*具体视频或图文/);
+      assert.equal(recorded.at(-1).errorStage, 'source-type');
+      assert.equal(resolver.cache.size, 0);
+      assert.ok(!lines.some(([, text]) => /尝试公开页面解析|媒体源解析失败/.test(text)));
+    });
+});
 
 async function withResolver(providerResolver, run) {
   const cacheDirectory = await mkdtemp(path.join(os.tmpdir(), 'removed-flow-'));

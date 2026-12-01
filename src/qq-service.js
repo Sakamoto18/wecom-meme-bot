@@ -6210,6 +6210,7 @@ export class QqBotService {
         const removedAtSource = isRemovedError(error);
         const mediaTooLarge = isMediaTooLargeError(error);
         const mediaTimedOut = isMediaExtractionTimeoutError(error);
+        const profileShare = candidate.provider === 'douyin' && error?.code === 'DOUYIN_PROFILE_SHARE';
         const sourceUrlHash = createHash('sha256')
           .update(candidate.url)
           .digest('hex');
@@ -6221,8 +6222,13 @@ export class QqBotService {
           sourceUrlHash,
           status: 'failed',
           durationMs: Date.now() - startedAt,
-          errorStage: removedAtSource ? 'removed' : (isBilibiliPartError(error) ? 'part' : 'resolve'),
+          errorStage: profileShare ? 'source-type' : (removedAtSource ? 'removed' : (isBilibiliPartError(error) ? 'part' : 'resolve')),
         });
+        if (profileShare) {
+          this.logger.info(`抖音主页分享未指定作品：group=${payload.groupId || ''} source=${candidateSummary}`);
+          return { mode: 'media-unavailable', messages: [{ type: 'text',
+            text: '这是抖音用户主页，请打开具体视频或图文，再复制作品的分享链接。' }] };
+        }
         // 源内容已删除单独一种说法，且用 info 而不是 warn：这不是我们的故障，
         // 不该混在需要排查的失败里。
         if (removedAtSource) {

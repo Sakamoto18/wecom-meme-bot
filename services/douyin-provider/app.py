@@ -19,7 +19,7 @@ from browser_asr_worker import worker as asr_worker
 from profile_guard import acquire_profile
 from runtime_config import browser_options, data_path, douyin_profile_path
 from xhs_content import clean_author_name, is_note_url, normalize_note, parse_public_note
-from work_metadata import PAGE_DATA_SCRIPT, work_id, page_payloads, public_page_payloads, find_work, normalize_work
+from work_metadata import PAGE_DATA_SCRIPT, work_id, page_payloads, public_page_payloads, find_work, normalize_work, is_profile_url, ProfileShareError
 
 logger = logging.getLogger('uvicorn.error')
 context = None
@@ -768,6 +768,8 @@ async def read_public_page(ctx, url):
                 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
                               'AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1',
             })
+            if is_profile_url(response.url):
+                raise ProfileShareError()
             if not response.ok:
                 return None
             target_id = target_id or work_id(response.url)
@@ -794,6 +796,8 @@ async def read_page(page, url, payloads, state):
     target_id = work_id(url)
     try:
         response = await page.goto(url, wait_until='domcontentloaded', timeout=NAVIGATION_TIMEOUT_MS)
+        if response and is_profile_url(response.url):
+            raise ProfileShareError()
         target_id = target_id or work_id(response.url if response else page.url)
     except PlaywrightTimeoutError:
         logger.warning('Douyin navigation deadline reached; inspecting work metadata')
@@ -809,6 +813,8 @@ async def read_page(page, url, payloads, state):
     state['target_id'] = target_id
     try:
         while time.monotonic() < deadline:
+            if not target_id and is_profile_url(page.url):
+                raise ProfileShareError()
             target_id = target_id or work_id(page.url)
             state['target_id'] = target_id
             # A response body may take seconds to arrive. Never wait_for() its
@@ -870,6 +876,8 @@ async def resolve(req: Req):
     source = urlsplit(req.url)
     label = source.netloc + source.path  # Never log cookies or signed query parameters.
     try:
+        if is_profile_url(req.url):
+            raise ProfileShareError()
         await asyncio.wait_for(douyin_resolve_slots.acquire(), QUEUE_TIMEOUT)
         acquired = True
         logger.info('Douyin resolve start source=%s queue_ms=%d', label, (time.monotonic()-started)*1000)
@@ -930,6 +938,11 @@ async def resolve(req: Req):
                     result['data'].get('media_type', ''), bool(result['data']['cover']),
                     len(result['data'].get('images') or []), state['method'])
         return result
+    except ProfileShareError:
+        logger.info('Douyin profile share has no selected work source=%s duration_ms=%d',
+                    label, (time.monotonic() - started) * 1000)
+        return {'status': 'failed', 'code': 'DOUYIN_PROFILE_SHARE',
+                'msg': '这是抖音用户主页，请打开具体视频或图文，再复制作品的分享链接。'}
     except TimeoutError:
         logger.warning('Douyin resolve timeout source=%s stage=%s duration_ms=%d id=%s details=%d',
                        label, state['stage'], (time.monotonic()-started)*1000,

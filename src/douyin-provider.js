@@ -14,6 +14,11 @@ export function createDouyinProvider({ providerUrl, timeoutMs = 85_000 } = {}) {
     if (!response.ok) throw new Error(`抖音 Provider HTTP ${response.status}`);
     const payload = await response.json();
     if (payload?.status !== 'success') {
+      if (payload?.code === 'DOUYIN_PROFILE_SHARE') {
+        throw Object.assign(new Error('这是抖音用户主页，请分享具体视频或图文的链接。'), {
+          code: 'DOUYIN_PROFILE_SHARE',
+        });
+      }
       const message = String(payload?.msg || '抖音 Provider 解析失败');
       // Provider 已判定源站把作品删了，或消息里带着源站的原话。
       if (payload?.removed === true || message.includes('content_removed') || looksRemoved(message)) {

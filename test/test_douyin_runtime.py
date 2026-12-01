@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 import time
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "services/douyin-provider"))
-from work_metadata import PAGE_DATA_SCRIPT, work_id, page_payloads, public_page_payloads, find_work, normalize_work
+from work_metadata import PAGE_DATA_SCRIPT, work_id, page_payloads, public_page_payloads, find_work, normalize_work, is_profile_url, ProfileShareError
 
 ROOT = Path(__file__).resolve().parents[1] / 'services/douyin-provider'
 spec = importlib.util.spec_from_file_location('profile_guard', ROOT / 'profile_guard.py')
@@ -70,6 +70,7 @@ def runtime():
               QUEUE_TIMEOUT=.05, RESOLVE_TIMEOUT=.02, NAVIGATION_TIMEOUT_MS=10,
               PAGE_DATA_SCRIPT=PAGE_DATA_SCRIPT, work_id=work_id, page_payloads=page_payloads,
               public_page_payloads=public_page_payloads,
+              is_profile_url=is_profile_url, ProfileShareError=ProfileShareError,
               find_work=find_work, normalize_work=normalize_work, removed_marker=lambda text: '')
     exec(compile(ast.Module(body=nodes, type_ignores=[]), '<provider>', 'exec'), ns)
     ns['actual_public_page'] = ns['read_public_page']
@@ -78,6 +79,38 @@ def runtime():
 
 
 class RequestTests(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_profile_does_not_open_browser_or_acquire_slot(self):
+        ns = runtime()
+        ns['get_context'] = AsyncMock()
+        result = await ns['resolve'](SimpleNamespace(url='https://www.douyin.com/user/profile-id'))
+        self.assertEqual(result['code'], 'DOUYIN_PROFILE_SHARE')
+        ns['get_context'].assert_not_awaited()
+        self.assertEqual(ns['douyin_resolve_slots']._value, 2)
+
+    async def test_short_link_profile_redirect_returns_reason_without_renderer(self):
+        ns = runtime()
+        ns['read_public_page'] = ns['actual_public_page']
+        ns['RESOLVE_TIMEOUT'] = 2
+        response = SimpleNamespace(ok=True, url='https://www.iesdouyin.com/share/user/profile-id',
+            text=AsyncMock(return_value='captcha or profile shell'), dispose=AsyncMock())
+        ctx = SimpleNamespace(request=SimpleNamespace(get=AsyncMock(return_value=response)),
+                              new_page=AsyncMock())
+        ns['get_context'] = AsyncMock(return_value=ctx)
+        result = await ns['resolve'](SimpleNamespace(url='https://v.douyin.com/EuVB-Z2BLT0/'))
+        self.assertEqual(result['code'], 'DOUYIN_PROFILE_SHARE')
+        ctx.new_page.assert_not_awaited()
+        response.text.assert_not_awaited()
+        response.dispose.assert_awaited_once()
+        self.assertEqual(ns['douyin_resolve_slots']._value, 2)
+
+    async def test_browser_profile_redirect_never_polls_for_work(self):
+        ns = runtime()
+        page = SimpleNamespace(url='https://www.douyin.com/user/profile-id',
+            goto=AsyncMock(return_value=None), evaluate=AsyncMock())
+        with self.assertRaises(ProfileShareError):
+            await ns['read_page'](page, 'https://v.douyin.com/test/', [], {})
+        page.evaluate.assert_not_awaited()
+
     def test_douyin_vod_resource_is_a_real_video(self):
         ns = runtime()
         self.assertTrue(ns['is_real_video_url'](
