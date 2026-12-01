@@ -128,6 +128,50 @@ class GalleryReactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('send_group_forward_msg', actions)
         self.assertEqual(reactions, [True], '图文转发成功必须回应成功')
 
+    async def test_gallery_waits_for_final_receipt_before_success(self):
+        bridge, event, reactions, actions = build(GALLERY)
+        entered, finish = asyncio.Event(), asyncio.Event()
+        async def pending_send(action, **kwargs):
+            if action == 'send_group_forward_msg':
+                entered.set()
+                await finish.wait()
+            return {'status': 'ok', 'data': {'message_id': 42}}
+        event.bot.call_action = pending_send
+        task = asyncio.create_task(drive(bridge, event))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            self.assertEqual(reactions, [], 'QQ 发送未完成时不能回应成功')
+            finish.set()
+            await task
+            self.assertEqual(reactions, [True])
+        finally:
+            finish.set()
+            await task
+
+    async def test_gallery_missing_receipts_are_not_success(self):
+        for result in [None, {}, {'status': 'ok', 'data': {}}, {'message_id': 0}]:
+            bridge, event, reactions, actions = build(GALLERY)
+            event.bot.call_action = AsyncMock(return_value=result)
+            await drive(bridge, event)
+            self.assertEqual(reactions, [False], result)
+
+    async def test_gallery_partial_images_do_not_report_success_or_resend_all(self):
+        bridge, event, reactions, actions = build(GALLERY)
+        image_calls = []
+        async def send(action, **kwargs):
+            if action == 'send_group_forward_msg':
+                return {'status': 'failed', 'retcode': 1200}
+            image_calls.append(kwargs['message'][0]['data']['file'])
+            if len(image_calls) == 2:
+                raise RuntimeError('second image rejected')
+            return {'message_id': 42}
+        event.bot.call_action = send
+        yielded = await drive(bridge, event)
+        self.assertEqual(image_calls, GALLERY['messages'][0]['images'])
+        self.assertEqual(reactions, [False])
+        self.assertEqual(len(yielded), 1)
+        self.assertIn('未能全部确认', yielded[0].text)
+
     async def test_gallery_per_image_fallback_still_reacts_success(self):
         """合并转发失败但逐图发送成功，用户看到了图，算成功。"""
         bridge, event, reactions, actions = build(GALLERY, forward_fails=True)

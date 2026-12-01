@@ -9,7 +9,7 @@ import unittest
 source = ast.parse((Path(__file__).resolve().parents[1] / 'astrbot_plugin_longtu_bridge/main.py').read_text())
 bridge = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'LongtuQqBridge')
 methods = [n for n in bridge.body if getattr(n, 'name', '') in (
-    '_reply_chain_from_backend', '_reply_chains_from_backend', '_deliver_reply_chains', '_send_forward_from_backend', '_send_media_limit_card',
+    '_reply_chain_from_backend', '_reply_chains_from_backend', '_deliver_reply_chains', '_send_forward_from_backend', '_require_gallery_receipt', '_send_media_limit_card',
 )]
 
 class Component:

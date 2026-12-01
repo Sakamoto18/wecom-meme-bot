@@ -343,6 +343,7 @@ class LongtuQqBridge(Star):
             emoji_id=emoji_id,
             set=True,
         )
+        logger.info(f"媒体已接收回应（非成功）：emoji={emoji_id} message_id={numeric_message_id}")
         return True
 
     def _media_result_emoji_id(self, event: AstrMessageEvent, success: bool) -> str:
@@ -3027,6 +3028,15 @@ class LongtuQqBridge(Star):
             if index + 1 < len(reply_chains):
                 await asyncio.sleep(0.12)
 
+    @staticmethod
+    def _require_gallery_receipt(result):
+        if not isinstance(result, dict) or result.get('status') == 'failed' or result.get('retcode', 0) not in (0, None):
+            raise RuntimeError('QQ 图文接口未确认发送成功')
+        receipt = result.get('data') if isinstance(result.get('data'), dict) else result
+        if not receipt.get('message_id'):
+            raise RuntimeError('QQ 图文接口未返回 message_id 回执')
+        return receipt
+
     async def _send_forward_from_backend(self, event: AstrMessageEvent, response: dict) -> bool:
         message = next((item for item in response.get("messages", []) if item.get("type") == "forward"), None)
         if not message:
@@ -3049,8 +3059,7 @@ class LongtuQqBridge(Star):
             if card:
                 result = await call_action(image_action, **destination,
                     message=[{"type": "image", "data": {"file": f"base64://{card}"}}])
-                if isinstance(result, dict) and (result.get("status") == "failed" or result.get("retcode", 0) not in (0, None)):
-                    raise RuntimeError("QQ 简介卡片接口返回失败")
+                self._require_gallery_receipt(result)
                 remember_outbound = getattr(self, '_remember_outbound_image', None)
                 if callable(remember_outbound):
                     remember_outbound(event, result, str(card))
@@ -3087,10 +3096,9 @@ class LongtuQqBridge(Star):
                         await asyncio.sleep(1.5)
                         continue
                     raise
-                if isinstance(result, dict) and (result.get("status") == "failed" or result.get("retcode", 0) not in (0, None)):
-                    raise RuntimeError("QQ 合并转发接口返回失败")
+                self._require_gallery_receipt(result)
                 break
-            logger.info(f"小红书图文合并转发已发送：target={destination} images={len(images)} result={result!r}")
+            logger.info(f"图文合并转发已发送：target={destination} images={len(images)} result={result!r}")
             return True
         except Exception as error:
             logger.warning(f"小红书图文合并转发失败，改为逐图发送：group={event.get_group_id()} error={error}")
@@ -3098,12 +3106,12 @@ class LongtuQqBridge(Star):
             for url in images:
                 try:
                     result = await call_action(image_action, **destination, message=[{"type": "image", "data": {"file": url}}])
-                    if isinstance(result, dict) and (result.get("status") == "failed" or result.get("retcode", 0) not in (0, None)):
-                        raise RuntimeError("QQ 图片接口返回失败")
+                    self._require_gallery_receipt(result)
                     sent += 1
                 except Exception as image_error:
                     logger.warning(f"小红书图片发送失败：group={event.get_group_id()} error={image_error}")
-            return sent > 0
+            logger.info(f"图文逐图发送结果：target={destination} confirmed={sent}/{len(images)}")
+            return sent == len(images)
 
     async def _recent_group_context(self, event: AstrMessageEvent, payload: dict) -> dict:
         if (event.is_private_chat() or payload.get("observe_only")
@@ -3775,10 +3783,13 @@ class LongtuQqBridge(Star):
                         await self._react_media_result(event, True)
                 return
             if gallery_mode:
-                # 合并转发和逐图发送都被 QQ 拒了。下面的原生图片链是最后一次
-                # 尝试，但它走同一个接口发同一批地址，成功概率很低。
+                # Partial or unconfirmed delivery is not success. Do not yield
+                # the whole gallery again: that duplicates confirmed images
+                # and RespondStage cannot report a reliable final receipt.
                 with contextlib.suppress(Exception):
                     await self._react_media_result(event, False)
+                yield event.plain_result('图集未能全部确认发送成功，请稍后重试。')
+                return
 
             reply_chains = self._reply_chains_from_backend(response)
 

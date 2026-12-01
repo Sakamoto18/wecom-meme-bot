@@ -476,11 +476,11 @@ export class MediaResolver {
     this.maxExtractionMs = MAX_MEDIA_EXTRACTION_MS;
     this.cacheTtlMs = Math.max(0, Number(options.cacheTtlMs ?? 10 * 60 * 1000));
     this.cardRecovery = createBilibiliCardRecovery({ ttlMs: this.cacheTtlMs });
-    // A short link does not carry a stable work identity until the Provider
-    // resolves it. Keep its alias cache brief so a changed redirect cannot
-    // replay a ten-minute-old gallery/video result.
+    // Only verified work identities enter this cache. Shared short links use
+    // the configured media TTL too, so another group reuses the completed
+    // extraction and optional GIF conversion throughout the same window.
     this.douyinShortLinkCacheTtlMs = Math.max(
-      0, Number(options.douyinShortLinkCacheTtlMs ?? 60 * 1000),
+      0, Number(options.douyinShortLinkCacheTtlMs ?? this.cacheTtlMs),
     );
     this.cacheDirectory = options.cacheDirectory || path.join(os.tmpdir(), 'longtu-media-cache');
     this.maxCacheBytes = Math.max(0, Number(options.maxCacheBytes ?? 512 * 1024 * 1024));
@@ -1097,17 +1097,18 @@ export class MediaResolver {
         this.releaseSlot();
       }
     })().then((value) => {
-      const cacheTtlMs = provider === 'douyin' && !requestedId
+      const sourceTtlMs = provider === 'douyin' && !requestedId
         ? Math.min(this.cacheTtlMs, this.douyinShortLinkCacheTtlMs)
         : this.cacheTtlMs;
-      if (cacheTtlMs > 0 && (provider !== 'douyin'
+      if (this.cacheTtlMs > 0 && (provider !== 'douyin'
         || (value.sourceId && ['gallery', 'video'].includes(value.contentKind)))) {
-        const cacheKeys = [sourceCacheKey];
+        const entries = [[sourceCacheKey, sourceTtlMs]];
         if (provider === 'douyin' && value.sourceId) {
-          cacheKeys.push(mediaCacheKey(provider, '', String(value.sourceId)));
+          entries.push([mediaCacheKey(provider, '', String(value.sourceId)), this.cacheTtlMs]);
         }
-        const expiresAt = Date.now() + cacheTtlMs;
-        for (const cacheKey of cacheKeys) this.cache.set(cacheKey, { value, expiresAt });
+        for (const [cacheKey, ttlMs] of entries) {
+          if (ttlMs > 0) this.cache.set(cacheKey, { value, expiresAt: Date.now() + ttlMs });
+        }
         if (this.cache.size > 500) {
           const oldest = this.cache.keys().next().value;
           if (oldest) this.cache.delete(oldest);

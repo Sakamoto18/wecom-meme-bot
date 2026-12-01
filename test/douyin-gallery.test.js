@@ -78,6 +78,57 @@ test('图集兜底标题按平台走，抖音图文不会顶着小红书的名�
   }
 });
 
+test('同一抖音短链隔两分钟跨群复用图集和动效，十分钟后才重新解析', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'douyin-cross-group-ttl-'));
+  const started = Date.now();
+  let now = started, providerCalls = 0, conversions = 0, delays = 0;
+  t.mock.method(Date, 'now', () => now);
+  const resolver = new MediaResolver({ enabled: true, cacheDirectory: dir,
+    cacheTtlMs: 600_000, startDelayMinMs: 1000, startDelayMaxMs: 1000,
+    sleep: async () => { delays++; },
+    providerResolver: async () => { providerCalls++; return {
+      sourceId: '123456789', contentKind: 'gallery', images: GALLERY_IMAGES,
+    }; }, logger: { info() {}, warn() {} },
+  });
+  t.mock.method(resolver, 'prepareAnimatedGalleryImages', async (_provided, images) => {
+    conversions++; return images;
+  });
+  const service = new QqBotService({ mediaResolver: resolver, logger: { info() {}, warn() {} } });
+  const share = group => service.handleMessage({ group_id: group, user_id: 'tester',
+    text: 'https://v.douyin.com/pamr7QXI_1o/', media_share: true });
+  try {
+    const first = await share('913546080');
+    now += 120_000;
+    const second = await share('499615970');
+    assert.equal(second.mode, 'media-gallery');
+    assert.deepEqual(second.messages[0].images, first.messages[0].images);
+    assert.deepEqual([providerCalls, conversions, delays], [1, 1, 1]);
+    now = started + 600_001;
+    await share('499615970');
+    assert.deepEqual([providerCalls, conversions, delays], [2, 2, 2]);
+  } finally { resolver.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('显式缩短短链别名期限不缩短已核验作品 ID 的缓存', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'douyin-work-ttl-'));
+  let now = Date.now(), calls = 0;
+  t.mock.method(Date, 'now', () => now);
+  const resolver = new MediaResolver({ enabled: true, cacheDirectory: dir,
+    cacheTtlMs: 600_000, douyinShortLinkCacheTtlMs: 60_000,
+    providerResolver: async () => { calls++; return {
+      sourceId: '123456789', contentKind: 'gallery', images: GALLERY_IMAGES,
+    }; }, logger: { info() {}, warn() {} },
+  });
+  try {
+    const first = await resolver.resolve({ provider: 'douyin', url: 'https://v.douyin.com/example/' });
+    now += 120_000;
+    assert.strictEqual(await resolver.resolve({ provider: 'douyin', url: 'https://www.douyin.com/note/123456789' }), first);
+    assert.equal(calls, 1);
+    await resolver.resolve({ provider: 'douyin', url: 'https://v.douyin.com/example/' });
+    assert.equal(calls, 2);
+  } finally { resolver.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
 test('抖音 Provider 的图文与视频互斥，且图集去重限长', async (t) => {
   let data = {};
   t.mock.method(globalThis, 'fetch', async () => new Response(
