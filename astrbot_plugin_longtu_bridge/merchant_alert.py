@@ -381,6 +381,15 @@ async def reconcile(bot, state, key, group, expected_text):
     return False
 
 
+def napcat_failure_state(error):
+    """Only the SDK's pre-dispatch refusal is safe to retry after reconnecting."""
+    try:
+        from aiocqhttp.exceptions import ApiNotAvailable
+    except ImportError:
+        return 'uncertain'
+    return 'rejected' if isinstance(error, ApiNotAvailable) else 'uncertain'
+
+
 class MerchantMonitor:
     def __init__(self, bridge):
         from astrbot.api import logger
@@ -490,8 +499,10 @@ class MerchantMonitor:
             result = await asyncio.wait_for(bot.call_action('send_group_msg', group_id=int(self.group), message=message), 30)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            self.state.mark(key, 'uncertain')
+        except Exception as error:
+            failure = napcat_failure_state(error)
+            self.state.mark(key, failure)
+            LOG.warning(f'Merchant group send failed: key={key} state={failure} error={type(error).__name__}')
             raise
         if isinstance(result, dict) and (result.get('status') == 'failed' or result.get('retcode', 0) not in (0, None)):
             self.state.mark(key, 'rejected')

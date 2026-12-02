@@ -3,7 +3,7 @@ import asyncio
 import base64
 import time
 
-from .merchant_alert import round_window, fetch_icons, scheduled_delivery_key, scheduled_notification_text, delivery_plan
+from .merchant_alert import round_window, fetch_icons, scheduled_delivery_key, scheduled_notification_text, delivery_plan, napcat_failure_state
 from .merchant_card import render_merchant_card
 
 
@@ -96,7 +96,9 @@ async def tick_private(monitor, now=None):
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            monitor.state.mark(key, 'uncertain')
+            failure = napcat_failure_state(error)
+            monitor.state.mark(key, failure)
+            LOG.warning(f'Merchant private send failed: key={key} state={failure} error={type(error).__name__}')
             errors.append(f'{user}:{type(error).__name__}')
             continue
         if isinstance(result, dict) and (result.get('status') == 'failed' or result.get('retcode', 0) not in (0, None)):
