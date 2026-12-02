@@ -214,6 +214,20 @@ class ScheduledTests(fixtures.DeliveryTests):
         self.assertEqual(await self.monitor.tick(NOW), 'napcat=already-sent official=uncertain-held')
         self.client.api.post_group_message.assert_awaited_once()
 
+    async def test_early_unknown_official_send_does_not_block_independent_expiry(self):
+        from astrbot_plugin_longtu_bridge import merchant_alert as m
+        self.monitor.bridge.config['merchant_expiry_reminder_enabled'] = True
+        self.client.api.post_group_message.side_effect = asyncio.TimeoutError()
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.monitor._tick_official(NOW)
+        self.client.api.post_group_message.side_effect = None
+        due = self.snap['end'] - 1800
+        m.time.time.return_value = due
+        self.assertEqual(await self.monitor._tick_official(due), 'sent')
+        self.assertEqual(await self.monitor._tick_official(due + 60), 'already-sent')
+        self.assertEqual(self.client.api.post_group_message.await_count, 2)
+        self.assertIn('最后30分钟', self.client.api.post_group_message.call_args.kwargs['markdown']['content'])
+
     async def test_upload_failure_can_retry_before_visible_send(self):
         self.prepared.__aenter__.side_effect = ValueError('upload unavailable')
         with self.assertRaises(RuntimeError):

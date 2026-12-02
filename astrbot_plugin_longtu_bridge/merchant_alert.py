@@ -187,16 +187,26 @@ def scheduled_delivery_key(state, base, now, end, enabled=False, daily_earlier=F
     """Late first alerts already serve the last-half-hour purpose; never double-send."""
     if enabled and end - 1800 <= now < end:
         initial = state.get(base)
-        if initial and initial[0] == 'sent' and initial[3] < end - 1800:
+        if initial and initial[0] in ('sent', 'sending', 'uncertain') and initial[3] < end - 1800:
             return base + ':expiry30'
         if daily_earlier and (not initial or initial[0] == 'rejected'):
             return base + ':expiry30'
     return base
 
 
-def scheduled_notification_text(snapshot, selected, now, key):
+def scheduled_notification_text(snapshot, selected, now, key, reminder_enabled=False):
     text = notification_text(snapshot, selected, now)
-    return ('【到期提醒 · 已进入最后30分钟】\n' + text.replace('稀有道具上架：', '即将结束售卖：', 1)) if key.endswith(':expiry30') else text
+    if key.endswith(':expiry30'):
+        return '【到期提醒 · 已进入最后30分钟】\n' + text.replace('稀有道具上架：', '即将结束售卖：', 1)
+    ending = [i for i in selected if now < snapshot['items'][i].get('expiresAt', snapshot['end'])
+              <= min(now + 1800, snapshot['end'])]
+    if reminder_enabled and snapshot['end'] - 1800 <= now < snapshot['end'] and ending:
+        # A late first notification also serves as the expiry alert. Daily goods
+        # in mixed stock must not be described as expiring with the current round.
+        if len(ending) == len(selected):
+            text = text.replace('稀有道具上架：', '即将结束售卖：', 1)
+        return '【到期提醒 · 已进入最后30分钟】\n' + text
+    return text
 
 
 def daily_item(item):
@@ -224,7 +234,7 @@ def delivery_plan(state, destination, snapshot, selected, now, enabled):
     def ending(i):
         expiry = snapshot['items'][i].get('expiresAt', snapshot['end'])
         return now < expiry <= min(now + 1800, snapshot['end'])
-    earlier = due and any(ending(i) and row and row[0] == 'sent' and row[3] < snapshot['end'] - 1800
+    earlier = due and any(ending(i) and row and row[0] in ('sent', 'sending', 'uncertain') and row[3] < snapshot['end'] - 1800
                           for i, (_, row) in daily.items())
     key = scheduled_delivery_key(state, delivery_key(destination, snapshot), now, snapshot['end'], enabled, earlier)
     chosen, daily_keys = [], []
@@ -232,7 +242,7 @@ def delivery_plan(state, destination, snapshot, selected, now, enabled):
         daily_key, row = daily.get(i, ('', None))
         known_daily = row and row[0] != 'rejected'
         if key.endswith(':expiry30'):
-            if not ending(i) or (known_daily and row[0] != 'sent'):
+            if not ending(i) or (known_daily and row[0] != 'sent' and row[3] >= snapshot['end'] - 1800):
                 continue
         elif known_daily and not (due and ending(i) and row[0] == 'sent'):
             continue
@@ -376,7 +386,11 @@ async def reconcile(bot, state, key, group, expected_text):
             continue
         text = ''.join(s.get('data', {}).get('text', '') for s in segments if s.get('type') == 'text').strip()
         if text == expected_text.strip() and message.get('message_id'):
-            state.mark(key, 'sent', str(message['message_id']))
+            sent_at = message.get('time')
+            if not isinstance(sent_at, (int, float)) or not 0 < sent_at <= time.time():
+                row = state.get(key)
+                sent_at = row[3] if row else time.time()
+            state.mark(key, 'sent', str(message['message_id']), now=sent_at)
             return True
     return False
 
@@ -489,7 +503,8 @@ class MerchantMonitor:
         png = await asyncio.to_thread(render_merchant_card, snapshot, selected, icons, created)
         if time.time() >= snapshot['end']:
             return 'expired-before-send'
-        text = scheduled_notification_text(snapshot, selected, created, key)
+        text = scheduled_notification_text(snapshot, selected, created, key,
+            getattr(self.bridge, 'config', {}).get('merchant_expiry_reminder_enabled') is True)
         if not self.state.claim(key, text, created, daily_keys):
             return 'claimed-by-another-worker'
         message = [{'type': 'at', 'data': {'qq': user}} for user in self.mentions]
@@ -523,7 +538,9 @@ class MerchantMonitor:
                     return 'pending-receipt'
                 if await reconcile(bot, self.state, key, self.group, row[1]):
                     return 'receipt-recovered'
-                self.state.mark(key, 'uncertain', now=now)
+                # Keep the actual attempt time: checking history is not another
+                # send, and must not postpone the independent expiry reminder.
+                self.state.mark(key, 'uncertain', now=row[3])
                 LOG.warning(f'Merchant delivery uncertain; held to avoid duplicate @: {key}')
                 return 'uncertain'
             self.state.retry_rejected(key)
@@ -571,7 +588,8 @@ class MerchantMonitor:
         async with prepare_mention_image(platform.client, png) as media:
             if time.time() >= snapshot['end']:
                 return 'expired-before-send'
-            text = scheduled_notification_text(snapshot, selected, created, key)
+            text = scheduled_notification_text(snapshot, selected, created, key,
+                self.bridge.config.get('merchant_expiry_reminder_enabled') is True)
             if not self.state.claim(key, text, time.time(), daily_keys):
                 return 'claimed-by-another-worker'
             try:

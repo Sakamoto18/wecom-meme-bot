@@ -85,7 +85,8 @@ async def tick_private(monitor, now=None):
         if time.time() >= snapshot['end']:
             statuses.append(f'{user}=expired-before-send')
             continue
-        text = scheduled_notification_text(snapshot, chosen, created, key)
+        text = scheduled_notification_text(snapshot, chosen, created, key,
+            config.get('merchant_expiry_reminder_enabled') is True)
         message = [{'type': 'text', 'data': {'text': text}}, images[tuple(chosen)]]
         monitor.state.retry_rejected(key)
         if not monitor.state.claim(key, text, time.time(), daily_keys):

@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from test import test_merchant_combined as combined
 from test import test_merchant_official as official
 from astrbot_plugin_longtu_bridge import merchant_alert as m
@@ -171,6 +171,33 @@ class DailyDeliveryTests(combined.CombinedTests):
         await self.tick_at(self.snap['start'] + 60)
         await self.tick_at(self.snap['end'] - 1800)
         self.assertEqual(len(self.calls), 3)
+
+    async def test_unknown_daily_introduction_still_reminds_only_at_true_day_expiry(self):
+        early = self.day_start + 60
+        await self.tick_at(early)
+        for destination in ('913546080', 'private:1079175957'):
+            self.monitor.state.mark(f'{destination}:{int(self.day_start)}', 'uncertain', now=early)
+        with patch.object(m, 'reconcile', AsyncMock(return_value=False)):
+            for number in range(1, 5):
+                self.set_round(number)
+                await self.tick_at(self.snap['end'] - 1800)
+                self.assertEqual(len(self.calls), 6 if number == 4 else 3)
+                self.reopen()
+        for call in self.calls[-3:]:
+            self.assertIn('最后30分钟', self.text(call))
+            self.assertIn('棱镜球', self.text(call))
+        await self.tick_at(self.snap['end'] - 60)
+        self.assertEqual(len(self.calls), 6)
+
+    async def test_late_mixed_stock_does_not_call_daily_goods_expiring_now(self):
+        self.set_round(1, rare=True)
+        await self.tick_at(self.snap['end'] - 1200)
+        for call in self.calls:
+            text = self.text(call)
+            self.assertIn('【到期提醒', text)
+            self.assertIn('首领秘药', text)
+            self.assertIn('棱镜球为当天售卖', text)
+            self.assertNotIn('即将结束售卖：首领秘药、棱镜球', text)
 
 
 class OfficialDailyTests(official.ScheduledTests):
