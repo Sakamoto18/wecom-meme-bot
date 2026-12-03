@@ -289,3 +289,47 @@ test('本地文案收集不要求疯狂星期四关键词或最小字数', async
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('收藏字符画在添加、持久化、重载、列表及推送时逐字保留格式', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'crazy-thursday-format-'));
+  const filePath = path.join(directory, 'entries.json');
+  const entry = '  肯    肯  德德德    基基基\r\n肯    肯  德      基    基\r\n'
+    + '肯    肯  德德德  基    基\n肯    肯      德  基    基\n肯        德德德  基基基\n\n\n'
+    + '\t<原样> &nbsp; https://example.test/v50\n  ';
+  const request = { message_type: 'private', user_id: 'admin', crazy_thursday_request: true };
+  try {
+    const { service } = createService({ crazyThursdayEntriesFilePath: filePath });
+    const added = await service.handleMessage({ ...request,
+      crazy_thursday_add: true, crazy_thursday_entry: entry });
+    assert.equal(added.messages[0].text, `已收集第 1 条疯狂星期四文案：\n${entry}`);
+    assert.deepEqual(JSON.parse(await readFile(filePath, 'utf8')).entries, [entry]);
+    const { service: reloaded } = createService({ crazyThursdayEntriesFilePath: filePath });
+    assert.deepEqual(await reloaded.crazyThursdayCustomList(), [entry]);
+    const listed = await reloaded.handleMessage({ ...request, crazy_thursday_list: true });
+    assert.equal(listed.messages[0].text, `已收集 1 条疯狂星期四文案：\n\n1. ${entry}`);
+    assert.equal((await reloaded.addCrazyThursdayEntry(entry)).added, false);
+    assert.equal((await reloaded.addCrazyThursdayEntry(entry.replace('    ', ' '))).added, true);
+    // Exhaust the real candidate pool: the stored original must eventually be sent unchanged.
+    const sent = new Set();
+    for (let i = 0; i < 30; i += 1) {
+      const result = await reloaded.handleMessage({ message_type: 'group', group_id: '123',
+        user_id: 'system-crazy-thursday', crazy_thursday_request: true,
+        crazy_thursday_scheduled: true, crazy_thursday_date: '2026-12-03' });
+      sent.add(result.messages[0].text);
+      if (sent.has(entry)) break;
+    }
+    assert.ok(sent.has(entry));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('收藏文案拒绝纯空白和超长原文，不静默截断', async () => {
+  const { service } = createService();
+  for (const [entry, error] of [[' \t\r\n ', '文案不能为空。'], ['肯'.repeat(2001), '单条文案不能超过 2000 字。']]) {
+    const result = await service.handleMessage({ message_type: 'private', user_id: 'admin',
+      crazy_thursday_request: true, crazy_thursday_add: true, crazy_thursday_entry: entry });
+    assert.equal(result.mode, 'crazy-thursday-entry-error');
+    assert.equal(result.messages[0].text, error);
+  }
+});

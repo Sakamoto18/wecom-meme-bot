@@ -10,6 +10,23 @@ from astrbot_plugin_longtu_bridge.main import LongtuQqBridge
 
 
 class OfficialTrialTests(unittest.IsolatedAsyncioTestCase):
+    async def test_crazy_thursday_collection_preserves_raw_and_component_body(self):
+        body = '  肯    肯  德德德\n肯    肯  德\n\n\n\t基    基\n  '
+        for raw_content in (False, True):
+            for separator in (' ', '\n', '\r\n'):
+                bridge, event = self.fixture()
+                command = '/crazy-thursday-add' + separator + body
+                event.get_messages = lambda: [Comp.Plain(command.lstrip('/'))] if raw_content else [Comp.Plain(command)]
+                if raw_content:
+                    event.message_obj.raw_message.content = command
+                reply = '已收集第 1 条疯狂星期四文案：\n' + body
+                bridge._request_backend.return_value = {'messages': [{'type': 'text', 'text': reply}]}
+                await handle_official_message(bridge, event)
+                payload = bridge._request_backend.call_args.args[0]
+                self.assertTrue(payload['crazy_thursday_add'])
+                self.assertEqual(payload['crazy_thursday_entry'], body)
+                self.assertEqual(event.send.call_args.args[0].chain[0].text, reply)
+
     def test_failure_diagnostics_keep_root_cause_without_sensitive_error_text(self):
         from astrbot_plugin_longtu_bridge.official_trial import error_diagnostics
         try:

@@ -518,12 +518,16 @@ async def handle_official_message(bridge, event):
         if len(seen) > 2000:
             for old in sorted(seen, key=seen.get)[:1000]:
                 del seen[old]
-        text = ''.join(c.text for c in components if isinstance(c, Comp.Plain)).strip()
+        component_text = ''.join(c.text for c in components if isinstance(c, Comp.Plain))
+        text = component_text.strip()
         # WakingCheck may strip a slash from the component; raw content is authoritative.
-        raw_text = str(getattr(raw, 'content', '') or '').strip()
-        raw_text = re.sub(r'^(?:<@!?[A-Za-z0-9_-]+>\s*)+', '', raw_text).strip()
+        command_text = str(getattr(raw, 'content', '') or '').lstrip()
+        command_text = re.sub(r'^(?:<@!?[A-Za-z0-9_-]+>\s*)+', '', command_text)
+        raw_text = command_text.strip()
         if raw_text.startswith('/'):
             text = raw_text
+        else:
+            command_text = component_text
         quote = quote_context(components, raw)
         from .official_forward import has_record_header, parse_record, read_record
         current_record_present = has_record_header(text) or has_record_header(raw_text)
@@ -655,13 +659,15 @@ async def handle_official_message(bridge, event):
             if not private:
                 return
             command, _, argument = text.partition(' ')
+            from .crazy_thursday import parse_crazy_thursday_entry_command
+            entry_command, entry_value = parse_crazy_thursday_entry_command(command_text)
             payload.update(text='', crazy_thursday_request=True,
                            crazy_thursday_date=datetime.now(REPORT_TIMEZONE).date().isoformat(),
                            crazy_thursday_holiday_context=nearby_holiday_context(datetime.now(REPORT_TIMEZONE).date()))
             if command == '/crazy-thursday': payload['crazy_thursday_test'] = True
-            elif command == '/crazy-thursday-add': payload.update(crazy_thursday_add=True, crazy_thursday_entry=argument)
-            elif command == '/crazy-thursday-list': payload['crazy_thursday_list'] = True
-            elif command == '/crazy-thursday-del': payload['crazy_thursday_delete'] = argument
+            elif entry_command == 'add': payload.update(crazy_thursday_add=True, crazy_thursday_entry=entry_value)
+            elif entry_command == 'list': payload['crazy_thursday_list'] = True
+            elif entry_command == 'delete': payload['crazy_thursday_delete'] = entry_value
         logger.info(f'官方 QQ 试用收到消息：appid={appid} private={private} group={event.get_group_id()} '
                     f'images={len(images)} forward_images={len(forward_images) + len(quoted_forward_images)} observe={observe_only} link={has_link} '
                     f'quote={quote["present"]} quote_chars={len(quote["text"])}')

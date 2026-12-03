@@ -4,10 +4,21 @@ import unittest
 from astrbot_plugin_longtu_bridge.crazy_thursday import (
     generate_crazy_thursday_copy,
     nearby_holiday_context,
+    parse_crazy_thursday_entry_command,
 )
 
 
 class CrazyThursdayTests(unittest.TestCase):
+    def test_collection_consumes_only_one_separator_and_preserves_body(self):
+        body = "  肯    肯  德德德\r\n\t基    基\n\n\n<原样> &nbsp; https://example.test\n  "
+        for separator in (" ", "\t", "\n", "\r\n"):
+            self.assertEqual(parse_crazy_thursday_entry_command(
+                f" /CRAZY-THURSDAY-ADD{separator}{body}"), ("add", body))
+        self.assertEqual(parse_crazy_thursday_entry_command("/crazy-thursday-add "), ("add", ""))
+        self.assertEqual(parse_crazy_thursday_entry_command("/crazy-thursday-additional 文案"), (None, ""))
+        self.assertEqual(parse_crazy_thursday_entry_command("/crazy-thursday-list\n"), ("list", ""))
+        self.assertEqual(parse_crazy_thursday_entry_command("/crazy-thursday-del 10 "), ("delete", "10"))
+
     def test_nearby_national_day_context_and_adjustment(self):
         self.assertEqual(nearby_holiday_context(date(2026, 10, 8)), "国庆节刚过7天")
         self.assertEqual(nearby_holiday_context(date(2026, 10, 10)), "国庆后调休上班")

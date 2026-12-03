@@ -13,7 +13,7 @@ from .video_card import render_video_card
 from .usage_report_card import exa_key_header, exa_key_lines, exa_key_note, render_usage_report
 from .video_delivery_cache import VideoDeliveryCache, VideoForwardRejected
 from .qq_sticker import QqSticker
-from .crazy_thursday import generate_crazy_thursday_copy, nearby_holiday_context
+from .crazy_thursday import generate_crazy_thursday_copy, nearby_holiday_context, parse_crazy_thursday_entry_command
 from .group_context import fetch_recent_group_context
 
 import aiohttp
@@ -685,8 +685,8 @@ class LongtuQqBridge(Star):
             response = await self._request_backend(payload)
             for item in response.get("messages", []):
                 if isinstance(item, dict) and item.get("type") == "text":
-                    text = str(item.get("text") or "").strip()
-                    if text:
+                    text = str(item.get("text") or "")
+                    if text.strip():
                         return text
             raise RuntimeError("没有返回疯狂星期四公开文案原文")
         except Exception as error:
@@ -1445,7 +1445,7 @@ class LongtuQqBridge(Star):
         )
 
     @staticmethod
-    def _raw_text(event: AstrMessageEvent) -> str:
+    def _raw_text(event: AstrMessageEvent, *, preserve_whitespace: bool = False) -> str:
         """读取 WakingCheck 修改前的原始文字，避免斜杠唤醒词被剥掉。"""
         raw_message = getattr(getattr(event, "message_obj", None), "raw_message", None)
         if isinstance(raw_message, dict):
@@ -1458,12 +1458,13 @@ class LongtuQqBridge(Star):
                     data = segment.get("data")
                     if isinstance(data, dict):
                         text_parts.append(str(data.get("text") or ""))
-                segment_text = "".join(text_parts).strip()
-                if segment_text:
-                    return segment_text
+                segment_text = "".join(text_parts)
+                if segment_text.strip():
+                    return segment_text if preserve_whitespace else segment_text.strip()
             raw_text = raw_message.get("raw_message")
             if isinstance(raw_text, str) and raw_text.strip():
-                return re.sub(r"\[CQ:[^\]]+\]", "", raw_text).strip()
+                text = re.sub(r"\[CQ:[^\]]+\]", "", raw_text)
+                return text if preserve_whitespace else text.strip()
         return ""
 
     @staticmethod
@@ -1583,16 +1584,8 @@ class LongtuQqBridge(Star):
 
     @classmethod
     def _crazy_thursday_entry_command(cls, event: AstrMessageEvent):
-        raw_text = (cls._raw_text(event) or event.message_str or "").strip()
-        added = re.fullmatch(r"/crazy-thursday-add\s+([\s\S]+?)\s*", raw_text, re.IGNORECASE)
-        if added:
-            return "add", added.group(1).strip()
-        if re.fullmatch(r"/crazy-thursday-list\s*", raw_text, re.IGNORECASE):
-            return "list", ""
-        removed = re.fullmatch(r"/crazy-thursday-del\s+(\d+)\s*", raw_text, re.IGNORECASE)
-        if removed:
-            return "delete", removed.group(1)
-        return None, ""
+        raw_text = cls._raw_text(event, preserve_whitespace=True) or event.message_str or ""
+        return parse_crazy_thursday_entry_command(raw_text)
 
     @staticmethod
     def _usage_report_period(argument: str, now: datetime | None = None):
@@ -3374,7 +3367,7 @@ class LongtuQqBridge(Star):
                     try:
                         response = await self._request_backend(entry_payload)
                         texts = [
-                            str(item.get("text") or "").strip()
+                            str(item.get("text") or "")
                             for item in response.get("messages", [])
                             if isinstance(item, dict) and item.get("type") == "text"
                         ]
@@ -3409,7 +3402,7 @@ class LongtuQqBridge(Star):
                     try:
                         response = await self._request_backend(test_payload)
                         texts = [
-                            str(item.get("text") or "").strip()
+                            str(item.get("text") or "")
                             for item in response.get("messages", [])
                             if isinstance(item, dict) and item.get("type") == "text"
                         ]

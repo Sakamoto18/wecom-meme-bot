@@ -1711,7 +1711,8 @@ export function normalizeQqPayload(payload, { relationImport = false } = {}) {
     crazyThursdayAdd: payload.crazy_thursday_add === true,
     crazyThursdayList: payload.crazy_thursday_list === true,
     crazyThursdayDelete: normalizeString(payload.crazy_thursday_delete, 16),
-    crazyThursdayEntry: normalizeString(payload.crazy_thursday_entry, 2_000),
+    // 收藏文案是原文；空白也是字符画的一部分，长度由添加入口校验。
+    crazyThursdayEntry: String(payload.crazy_thursday_entry ?? ''),
     crazyThursdayDate: normalizeString(payload.crazy_thursday_date, 32),
     crazyThursdayHolidayContext: normalizeString(
       payload.crazy_thursday_holiday_context,
@@ -2660,10 +2661,9 @@ export class QqBotService {
         const values = Array.isArray(parsed) ? parsed : parsed?.entries;
         if (Array.isArray(values)) {
           entries = values
-            .map((value) => decodeCrazyThursdayHtml(value))
             // 管理员本地池是素材收藏，不套用公开网络文案的主题/日期
             // 筛选；否则正常的反差铺垫会因为没出现关键词而丢失。
-            .filter((value) => value.length > 0 && value.length <= 2_000)
+            .filter((value) => typeof value === 'string' && value.trim() && value.length <= 2_000)
             .filter((value, index, all) => all.indexOf(value) === index)
             .slice(-500);
         }
@@ -2690,8 +2690,8 @@ export class QqBotService {
   }
 
   async addCrazyThursdayEntry(value) {
-    const entry = decodeCrazyThursdayHtml(value);
-    if (!entry) {
+    const entry = String(value ?? '');
+    if (!entry.trim()) {
       throw new Error('文案不能为空。');
     }
     if (entry.length > 2_000) {

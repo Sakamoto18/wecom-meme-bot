@@ -966,7 +966,7 @@ class AdapterBridge(LongtuQqBridge):
                     try:
                         response = await self._request_backend(entry_payload)
                         texts = [
-                            str(item.get("text") or "").strip()
+                            str(item.get("text") or "")
                             for item in response.get("messages", [])
                             if isinstance(item, dict) and item.get("type") == "text"
                         ]
@@ -1001,7 +1001,7 @@ class AdapterBridge(LongtuQqBridge):
                     try:
                         response = await self._request_backend(test_payload)
                         texts = [
-                            str(item.get("text") or "").strip()
+                            str(item.get("text") or "")
                             for item in response.get("messages", [])
                             if isinstance(item, dict) and item.get("type") == "text"
                         ]

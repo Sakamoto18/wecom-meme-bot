@@ -396,7 +396,7 @@ QQ_CRAZY_THURSDAY_STYLE_URL=https://cdn.jsdmirror.com/gh/vikiboss/v50@main/stati
 
 可以在超管私聊中维护本地文案池：
 
-- `/crazy-thursday-add 文案内容`：收集一条文案，自动去重并写入 `data/crazy-thursday-entries.json`；
+- `/crazy-thursday-add 文案内容`：按原文收集，保留连续空格、缩进、空行和链接，按完整原文去重并写入 `data/crazy-thursday-entries.json`。命令后只移除一个分隔空白（也可直接换行后写文案），其余空白均属于正文；
 - `/crazy-thursday-list`：查看已收集文案及编号；
 - `/crazy-thursday-del 编号`：删除一条误收集文案。
 

@@ -36,6 +36,26 @@ class AdapterRegressionTests(fixtures.GalleryReactionTests):
 
 
 class IntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_crazy_thursday_collection_and_preview_keep_whitespace_in_both_modes(self):
+        body = '  肯    肯  德德德\n肯    肯  德\n\n\n\t基    基\n  '
+        for mode in ('legacy', 'adapter'):
+            for command, response in (('/crazy-thursday-add\n' + body, '已收集：\n' + body),
+                                      ('/crazy-thursday', body)):
+                bridge, event, _, _ = self.build({'messages': [{'type': 'text', 'text': response}]}, mode)
+                del bridge._is_slash_command
+                del bridge._raw_text
+                event.message_obj.raw_message = {'message': [{'type': 'text', 'data': {'text': command}}]}
+                event.message_str = command.lstrip('/').strip()
+                event.is_private_chat = lambda: True
+                bridge._request_backend = AsyncMock(return_value={'messages': [{'type': 'text', 'text': response}]})
+                yielded = await fixtures.drive(bridge, event)
+                payload = bridge._request_backend.call_args.args[0]
+                if command.startswith('/crazy-thursday-add'):
+                    self.assertEqual(payload['crazy_thursday_entry'], body)
+                self.assertEqual(yielded[0].text, response)
+                generated = await bridge._generate_crazy_thursday_text(main.datetime.now().date(), scheduled=True)
+                self.assertEqual(generated, response)
+
     def build(self, response, mode='adapter'):
         bridge_type = RegisteredAdapter if mode == 'adapter' else main.LongtuQqBridge
         with patch.object(fixtures, 'LongtuQqBridge', bridge_type):

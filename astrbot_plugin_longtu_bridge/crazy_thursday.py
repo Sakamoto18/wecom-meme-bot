@@ -8,6 +8,21 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import random
+import re
+
+
+def parse_crazy_thursday_entry_command(text: str):
+    """Consume the command and one separator; preserve the collected body verbatim."""
+    raw_text = str(text or "").lstrip()
+    added = re.fullmatch(r"/crazy-thursday-add(?:\r\n|\s)([\s\S]*)", raw_text, re.IGNORECASE)
+    if added:
+        return "add", added.group(1)
+    if re.fullmatch(r"/crazy-thursday-list\s*", raw_text, re.IGNORECASE):
+        return "list", ""
+    removed = re.fullmatch(r"/crazy-thursday-del\s+(\d+)\s*", raw_text, re.IGNORECASE)
+    if removed:
+        return "delete", removed.group(1)
+    return None, ""
 
 # The statutory dates are kept as a small local table on purpose. A scheduled
 # group message must not depend on a calendar API being available at send time.
