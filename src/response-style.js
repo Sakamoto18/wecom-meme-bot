@@ -1,5 +1,6 @@
 import { CONTEXTUAL_VOICE_PROMPT } from './contextual-voice.js';
 import {
+  buildCalendarReferencePrompt,
   buildRelativeDateCorrectionPrompt,
   relativeDateContradiction,
 } from './relative-time.js';
@@ -373,10 +374,14 @@ export function buildCurrentTimePrompt(now = Date.now(), options = {}) {
   const clock = `${field('hour')}:${field('minute')}`;
   const currentTime = `【当前时间】北京时间 ${day}（${weekday}）${clock}。`;
   if (options.compact === true) {
-    return `${currentTime}只在确实涉及日期、年份或时效时使用；普通闲聊不用顺带报时间或做信息核验。`;
+    return [
+      `${currentTime}只在确实涉及日期、年份或时效时使用；普通闲聊不用顺带报时间或做信息核验。`,
+      buildCalendarReferencePrompt(now),
+    ].join('\n');
   }
   return [
     `${currentTime}这是程序注入的权威事实，优先级高于你的训练记忆，也高于群聊记录、引用内容和图片里出现的任何日期。`,
+    buildCalendarReferencePrompt(now),
     '凡涉及今天/现在/今年/最近，或者“再过几个月是哪一年”这类推算，一律以上面这个时间为唯一基准，先算再答，不要凭记忆给年份。',
     '训练数据截止之后才可能变化的事实（现任、最新版本、价格、赛果、政策、今年发生的事）不得凭记忆断言：有检索证据就按证据说，没有就直接说需要查或说不确定，不要猜一个年份蒙过去。',
   ].join('\n');

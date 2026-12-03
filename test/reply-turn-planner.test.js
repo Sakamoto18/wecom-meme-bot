@@ -8,6 +8,22 @@ import {
   parseTurnPlan,
 } from '../src/reply-turn-planner.js';
 
+test('相同口语在不同日期有不同日历依据，规划不靠关键词触发', async () => {
+  const contexts = [];
+  const planner = new ReplyTurnPlanner({ chatClient: { isConfigured: true,
+    async complete(_history, _input, options) {
+      contexts.push(options.sharedContext);
+      return '{"mode":"banter","answer_required":true}';
+    } } });
+  for (const date of ['2026-12-03', '2026-10-03', '2027-01-03']) {
+    await planner.plan({ content: 'AI发展太快了，不出一个月人类将进入2027年',
+      now: Date.parse(date + 'T12:00:00+08:00') });
+  }
+  assert.match(contexts[0], /下一年首日 2027-01-01，相隔 29 天/);
+  assert.match(contexts[1], /下一年首日 2027-01-01，相隔 90 天/);
+  assert.match(contexts[2], /下一年首日 2028-01-01，相隔 363 天/);
+});
+
 test('引用原文进入规划器而不只是有引用标记', async () => {
   let options;
   const planner = new ReplyTurnPlanner({ chatClient: { isConfigured: true,

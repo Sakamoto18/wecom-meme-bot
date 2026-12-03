@@ -103,6 +103,34 @@ function formatDate(parts) {
   return `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
 }
 
+// Calendar arithmetic is independent of message wording. The model interprets
+// deadlines/jokes; it should not need a phrase whitelist to know when a year ends.
+export function calendarReferenceFacts(now = Date.now()) {
+  const parts = shanghaiParts(now);
+  if (!parts) return null;
+  const nextMonth = addCalendarMonths({ ...parts, day: 1 }, 1);
+  const nextYear = { year: parts.year + 1, month: 1, day: 1 };
+  const dayNumber = (value) => Date.UTC(value.year, value.month - 1, value.day) / 86_400_000;
+  return {
+    sourceDate: formatDate(parts),
+    nextMonthDate: formatDate(nextMonth),
+    daysUntilNextMonth: dayNumber(nextMonth) - dayNumber(parts),
+    nextYearDate: formatDate(nextYear),
+    daysUntilNextYear: dayNumber(nextYear) - dayNumber(parts),
+    oneMonthLaterDate: formatDate(addCalendarMonths(parts, 1)),
+  };
+}
+
+export function buildCalendarReferencePrompt(now = Date.now()) {
+  const facts = calendarReferenceFacts(now);
+  if (!facts) return '';
+  return [
+    '【程序计算的日历边界；按北京时间自然日计数】',
+    `基准 ${facts.sourceDate}；下月首日 ${facts.nextMonthDate}，相隔 ${facts.daysUntilNextMonth} 天；下一年首日 ${facts.nextYearDate}，相隔 ${facts.daysUntilNextYear} 天；一个日历月后 ${facts.oneMonthLaterDate}（月末按目标月末截断）。`,
+    '这是当前日期的计算参照，不代表用户一定在谈日历。结合完整原话判断期限、否定和笑点；历史叙事、假设日期或引用日期另按其明确基准计算，不套用今天。',
+  ].join('\n');
+}
+
 export function extractRelativeDateFacts(now = Date.now(), text = '') {
   const parts = shanghaiParts(now);
   const normalized = String(text ?? '').replace(/\s+/gu, ' ').trim().slice(0, DEFAULT_MAX_CHARACTERS);

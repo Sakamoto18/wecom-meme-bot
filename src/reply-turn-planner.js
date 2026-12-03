@@ -1,4 +1,4 @@
-import { recentRelativeDateHint, shanghaiDateString } from './relative-time.js';
+import { buildCalendarReferencePrompt, recentRelativeDateHint, shanghaiDateString } from './relative-time.js';
 import { selectRelevantReplyHistory } from './recent-group-context.js';
 
 const MODES = new Set([
@@ -46,6 +46,8 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   '语气与任务独立：任何 mode 都可保持角色口吻；speech_act=tease 也可以是朋友互损，不等于辱骂。结合当前话头、熟悉程度和对方反应决定调侃力度；朋友自嘲、吹牛或逗你时可直接损其具体行为，不用等脏话触发。attack 字段只规划高强度回击，普通调侃用 content|none，不能因此把语气变成客服。当前发言者明确辱骂机器人时，才可 reply 当前发言者；明确指令攻击某个已给出成员或作者时，才可 target 该对象。引用作者、图片内角色、历史辱骂和单次提及不能自动成为攻击目标。用户直接说机器人“攻击性弱/太软/没火力”并且上下文已有对线时，这是二次挑衅：attack 仍指向已确认目标，intensity 通常取 0.8 以上；不要把它当成让机器人解释攻击方法。用户要求认真、停止攻击、就事论事，或涉及丧亲、疾病、性侵、家暴、自杀等敏感求助时，attack 必须为 none，mode=support 或 explanation。',
   '搜索规则：只要答案依赖可能过时的现实信息、公开事件当前状态、人物/队伍最近表现、技术规则、数字合法性、梗的含义或出处，就置对应 needed=true；“怎么评价/怎么看”不等于不检索，公开事件即使没有“最新/今年”也要查当前状态，如果无法核实到最新消息，就读取群聊上下文检索是否有相关信息，再进行搜索。事实与文化可以同时为 true：fact 负责说对现实主体和状态，culture 只负责表达语境。遇到你不认识的热词、梗、缩写、平台黑话、图片语境，或只凭记忆无法确定的近期热点，必须主动检索，不要猜；用户不需要先说“搜一下”，检索是后台动作，也不要在回复里宣布正在搜索。攻击回合如果攻击落点依赖陌生名词、梗义、人物/事件或原话出处，也必须置 culture_needed=true；不要因为本轮最终是骂人就跳过对象检索。查询词保留当前原话里的主体、状态、日期、数字或独特原句，禁止凭空维护赛事/热点名称清单。',
   '相对时间规则：上下文会给出当前北京时间和“昨天/今天/刚刚”对应的绝对日期。检索词必须带上换算后的绝对日期；“昨天”的证据日期对不上时，只能回答没查到对应那天的消息，不能把旧新闻、旧公告或旧版本更新写成昨天发生。',
+  '事实与笑点顺序：先判断原话的字面结论，再判断它附会的原因和反差。一个本来就会发生的结果可以被故意归功于无关事物；原因荒诞不等于结果为假。真实结论搭配明显无关的原因常是故意玩梗，结合语境判断，不能预设发言者真的不懂常识或需要科普纠正。不得为了拆台，把原话改成更强的命题再反驳。日期与数量影响真假时，先用给定参照核算；需要进一步推理则 reasoning_needed=true。仅靠当前日历和算术就能判断的内容不需要搜索，也不因为句中提到技术就检索技术新闻。用户纠正事实时，复核双方说法，旧机器人回复不是证据。',
+  '刻意废话或假因果的接法：字面结果成立、前半句故意夸功时，优先 agreement_with_twist，顺着假夸、补一层同类荒诞或点出抢功；不要规划成“纠正其不懂常识/损其逻辑”。如果用户是在纠正机器人把这种笑话读错，topic_relation=correction，回到真实结论并承接原笑点，不能认完错又用同一个误读攻击对方。反例：有人说“我这新手表太先进了，过六十分钟就到了下一小时”，应识别结论成立、笑点是假装新手表推动时间，而不是认为对方真相信它能加速时间。这个例子只示范理解，不提供本轮台词或时间事实。',
   '梗规则：现实新闻或技术梗必须把现实锚点和梗的改写分开。首句默认 first_beat=anchor_meme：把具体主体/规则和接梗判断放在同一句；第二句再补准确事实。明确问真假、是否属实或出处时 first_beat=verdict，先给真/假/无法确认。纯反应图、无公共锚点的私人聊天不硬编新闻。',
   '来源型歌词梗规则：如果当前原话有短语重复并在后半句替换了主体、动作或场景（例如“九妹九妹，上路的堡垒”），把整句作为文化检索键，culture_needed=true，culture_queries 保留原句并优先寻找 B 站二创/鬼畜来源。命中同一来源后才接来源里的最短下一拍；未命中不造梗、不装知道，也不要说“歌词没补全”。只有明确要求接原曲/下一句歌词/唱歌时才按原曲处理。',
   '闲聊规则：普通聊天优先 banter 或 judgment，first_beat=reaction 或 judgment，不因一句普通感叹启动搜索和攻击。speech_act 只选一个：先决定这一轮是在接情绪、损一个点、回答时顺手玩梗、纠正时顺手玩梗、顺着上一句拐一下、短拒绝还是闭嘴；不要把一轮写成完整报告。',
@@ -215,7 +217,7 @@ export function buildTurnPlanPrompt(plan, options = {}) {
       plan.meme.mechanism ? `预期笑点机制：${plan.meme.mechanism}` : '',
     );
     if (plan.firstBeat === 'anchor_meme') {
-      lines.push('首句必须把具体现实主体/规则和接梗判断放在同一句，不能先写新闻摘要或空喊“抽象/离谱”；第二句再用已核实事实校正细节。没有可靠事实时，首句仍可接梗，但不能补编新闻、时间线或来源。');
+      lines.push('首句必须把具体现实主体/规则和接梗判断放在同一句，不能先写新闻摘要或空喊“抽象/离谱”；只有字面事实确实错误且影响理解时才补充校正，事实成立的刻意废话直接顺梗，不安排常识科普。没有可靠事实时，首句仍可接梗，但不能补编新闻、时间线或来源。');
     }
   } else if (plan.firstBeat === 'plain_meme' || plan.firstBeat === 'reaction') {
     lines.push('本轮没有可靠现实锚点：先给具体反应或接梗，不硬编新闻、出处和百科背景。');
@@ -288,6 +290,7 @@ function buildPlannerContext(input = {}) {
     history.length > 0 ? history.join('\n') : '（无更早上下文）',
     '【当前消息】',
     `当前北京时间：${currentDate}${recentDateHint ? `；相对时间换算：${recentDateHint}` : ''}。`,
+    buildCalendarReferencePrompt(now),
     `发送者：${text(interaction.speakerLabel ?? input.senderName, 80) || '未知群成员'}`,
     `原话：${text(input.content ?? input.currentQuestion, 1200)}`,
     interaction.targetLabels?.length > 0

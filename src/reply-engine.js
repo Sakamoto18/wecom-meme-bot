@@ -1109,6 +1109,14 @@ export async function generateConversationReply(options) {
     const thinking = options.thinking?.type === 'enabled';
     const callOptions = {
       ...options,
+      // Share the same clock and computed boundaries across ordinary replies,
+      // fast @ replies, attacks, rewrites and fallback generations.
+      additionalSystemPrompt: [
+        buildCurrentTimePrompt(turnNow, { compact: !thinking && !options.tools?.length }),
+        options.additionalSystemPrompt,
+        '【事实与接话】先核对原话字面命题，再判断因果、夸张或笑点，最后选语气。结果真实而归因明显荒诞时，结合语境接住故意乱归因的玩笑，不把对方当成真不懂常识来科普；不能否定真实结果，也不得把原话改成更夸张的说法再反驳。用户纠正你时重新核对事实，旧回复和角色的嘴硬都不是证据；自己确实误读了就修正，不能把事实争议偷换成“我只是说因果不对”。这些判断在心里完成，正文自然接话，不解释审查过程。',
+        '刻意废话的字面事实成立时，顺着假夸或抢功的荒诞接下一拍；不要先说“某物再厉害也做不到/你以为能加速”把玩笑当真。时间参照用来避免误读，不要求把倒计时逐项念出来。',
+      ].filter(Boolean).join('\n\n'),
       revisionSystemPrompt: [options.revisionSystemPrompt, REPLY_EXPRESSION_PROMPT].filter(Boolean).join('\n\n'),
       prioritySystemPrompt: [
         options.prioritySystemPrompt,
@@ -1174,7 +1182,6 @@ export async function generateConversationReply(options) {
     const draft = await completeImmersive(history, userContent, {
       cachePrefixSystemPrompt,
       additionalSystemPrompt: [
-        buildCurrentTimePrompt(),
         imageSafetyPrompt,
         visualWordplayPrompt,
         protectedIdentityContext,
@@ -1456,7 +1463,6 @@ export async function generateConversationReply(options) {
     );
       const firstDraft = await completeImmersive(history, userContent, {
       additionalSystemPrompt: [
-        buildCurrentTimePrompt(),
         attackStyleAnchors,
         imageSafetyPrompt,
         visualWordplayPrompt,
@@ -1503,7 +1509,6 @@ export async function generateConversationReply(options) {
     if (!firstReview.valid) {
       const secondDraft = await completeWithPriority(history, revisionUserContent, {
         additionalSystemPrompt: [
-          buildCurrentTimePrompt(),
           attackStyleAnchors,
           imageSafetyPrompt,
           knowledgeContext,
@@ -2103,7 +2108,6 @@ export async function generateConversationReply(options) {
       ? await completeWithPriority(history, revisionUserContent, {
         cachePrefixSystemPrompt,
         additionalSystemPrompt: [
-          buildCurrentTimePrompt(),
           memoryContext,
           personaContext,
           buildVideoLearningReminderPrompt(videoLearning.topic || videoLearningTerm, {
@@ -2472,14 +2476,8 @@ export async function generateConversationReply(options) {
       ))
     : '';
   const additionalSystemPrompt = [
-    // 必须排在最前，且只能待在这一层：additionalSystemPrompt 每轮都变，所以
-    // 分钟级的时间抖动不会额外损失 prompt 缓存；放进 systemPrompt 或
-    // cachePrefixSystemPrompt 会让稳定前缀每分钟整体失效一次。
-    buildCurrentTimePrompt(turnNow, {
-      compact: !detailedAnswerRequested
-        && !retrievalPolicy.verificationRequested
-        && !searchEvidenceAvailable,
-    }),
+    // The shared completion boundary prepends the current clock in this
+    // mutable layer; stable persona/cache prefixes remain date-independent.
     buildRelativeDatePrompt(turnNow, relativeDateText),
     buildTurnPlanPrompt(effectiveTurnPlan, { recentDateHint: relativeDateSearchHint }),
     String(groupTopicPrompt ?? '').trim(),
