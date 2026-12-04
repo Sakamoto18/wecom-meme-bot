@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
 from learning_report import render_report
+from tieba_public import read_public as read_tieba_public
 from bilibili_watch import watch_page, watch_url, WatchBusyError
 from browser_asr_worker import worker as asr_worker
 from profile_guard import acquire_profile
@@ -555,6 +556,24 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+class TiebaReadRequest(BaseModel):
+    kind: str = Field(pattern=r'^(list|thread)$')
+    forum: str = Field(pattern=r'^(抗压背锅|孙笑川)$')
+    page: int = Field(default=1, ge=1, le=1_000_000)
+    threadId: str = Field(default='', max_length=30)
+    sort: str = Field(default='latest', pattern=r'^(latest|active)$')
+
+
+@app.post('/tieba/read')
+async def tieba_read(body: TiebaReadRequest):
+    try:
+        return await asyncio.wait_for(read_tieba_public(body.kind, body.forum, body.page, body.threadId, body.sort), 45)
+    except Exception as error:
+        # Do not expose response bodies, cookies or verification redirects.
+        reason = str(error) if isinstance(error, ValueError) else type(error).__name__
+        return JSONResponse({'ok': False, 'error': reason[:200]}, status_code=503)
 
 
 class Req(BaseModel):

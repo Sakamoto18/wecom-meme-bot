@@ -169,7 +169,7 @@ const DISCOVERY_RULES = [
 
 export async function answerRocoQuestion({ knowledge, chatClient, query, history = [],
   personaContext = '', priorityPersonaContext = '', protectedIdentityContext = '',
-  groupStyleProvider, webSearch, webSearchEnabled = true }) {
+  groupStyleProvider, webSearch, webSearchEnabled = true, learnedReplyStyle = '' }) {
   let domain = knowledge.status ? 'roco' : 'unknown';
   const evidence = { snapshot: knowledge.metadata?.importedAt || null, records: knowledge.records,
     truncated: knowledge.truncated, web: [], searchFailed: false, merchantRules: MERCHANT_RULES };
@@ -244,6 +244,7 @@ export async function answerRocoQuestion({ knowledge, chatClient, query, history
     ? '用户要出处：只用直接支持这条事实的具体页面链接，简短给出；技能来源若来自精灵详情，应给该精灵页面，不能拿仅有技能效果的页面冒充获取步骤出处。没有证据的说法不能挂Wiki来源。'
     : '用户没有要求出处：不加来源/Wiki尾句、独立来源消息、引用标签或链接，不播报查资料的过程。内部仍保留来源用于核对。';
   const prompt = () => [personaContext, protectedIdentityContext,
+    learnedReplyStyle,
     typeof groupStyleProvider === 'function' ? groupStyleProvider('normal') : '',
     CONTEXTUAL_VOICE_PROMPT, domain === 'roco' ? FACT_RULES : DISCOVERY_RULES, sourcesRule].filter(Boolean).join('\n\n');
   const input = () => JSON.stringify({ currentQuestion: query, quote: knowledge.route?.quote || '', domain,

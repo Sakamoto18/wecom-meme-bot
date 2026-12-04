@@ -2273,6 +2273,7 @@ export class QqBotService {
       now: options.now ?? Date.now, logger: options.logger ?? console,
     });
     this.memeCorpus = options.memeCorpus ?? null;
+    this.tiebaStyleStore = options.tiebaStyleStore ?? null;
     this.abstractAssociationFeedback = new Map();
     this.abstractAssociationFeedbackTtlMs = Math.max(
       30_000,
@@ -4229,6 +4230,7 @@ export class QqBotService {
         cultureCache: this.cultureCache,
         memeKnowledge: this.memeKnowledge,
         memeCorpus: this.memeCorpus,
+        tiebaStyleStore: this.tiebaStyleStore,
         longtuRetrievalEnabled: this.longtuRetrievalEnabled,
         longtuTiebaSearchEnabled: this.longtuTiebaSearchEnabled,
         longtuRetrievalMaxQueries: this.longtuRetrievalMaxQueries,

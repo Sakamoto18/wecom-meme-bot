@@ -1,4 +1,5 @@
 import { answerRocoQuestion } from './roco-knowledge.js';
+import { selectReplyStyle, replyStylePrompt } from './tieba-style-learning.js';
 import { ASSOCIATION_SCOPE, learnTextAssociation, taughtAssociationPrompt, selectLearnedAssociation, associationTransferPrompt } from './association-learning.js';
 import { REPLY_EXPRESSION_PROMPT, stripReplyActing, hasReplyProcessNarration, removeReplyProcessNarration, hasBrokenReplyParentheses, guardFinalReply } from './reply-expression.js';
 import {
@@ -860,10 +861,12 @@ export async function generateConversationReply(options) {
     turnPlan = null,
   } = options;
 
+  const learnedReplyStyle = replyStylePrompt(await selectReplyStyle({ store:options.tiebaStyleStore,
+    chatClient, text:String(currentQuestion || content || ''), history, turnPlan }));
   if (options.gameKnowledge && !recordSummary && !videoLearningRequest) {
     return answerRocoQuestion({ knowledge: options.gameKnowledge, chatClient,
       query: currentQuestion || content, history, personaContext, priorityPersonaContext,
-      protectedIdentityContext, groupStyleProvider, webSearch, webSearchEnabled });
+      protectedIdentityContext, groupStyleProvider, webSearch, webSearchEnabled, learnedReplyStyle });
   }
 
   // The runtime planner is a second opinion, not a replacement for the image
@@ -1114,6 +1117,7 @@ export async function generateConversationReply(options) {
       additionalSystemPrompt: [
         buildCurrentTimePrompt(turnNow, { compact: !thinking && !options.tools?.length }),
         options.additionalSystemPrompt,
+        learnedReplyStyle,
         '【事实与接话】先核对原话字面命题，再判断因果、夸张或笑点，最后选语气。结果真实而归因明显荒诞时，结合语境接住故意乱归因的玩笑，不把对方当成真不懂常识来科普；不能否定真实结果，也不得把原话改成更夸张的说法再反驳。用户纠正你时重新核对事实，旧回复和角色的嘴硬都不是证据；自己确实误读了就修正，不能把事实争议偷换成“我只是说因果不对”。这些判断在心里完成，正文自然接话，不解释审查过程。',
         '刻意废话的字面事实成立时，顺着假夸或抢功的荒诞接下一拍；不要先说“某物再厉害也做不到/你以为能加速”把玩笑当真。时间参照用来避免误读，不要求把倒计时逐项念出来。',
       ].filter(Boolean).join('\n\n'),

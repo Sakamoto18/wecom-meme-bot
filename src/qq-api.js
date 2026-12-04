@@ -37,6 +37,8 @@ import { CultureCache } from './culture-cache.js';
 import { MemeKnowledgeStore } from './meme-knowledge.js';
 import { MemeCorpusStore } from './meme-corpus.js';
 import { VideoLearningStore } from './video-learning-store.js';
+import { TiebaStyleStore } from './tieba-style-store.js';
+import { TiebaStyleLearner } from './tieba-style-learning.js';
 import { createLearningReportRenderer, renderWebLearningResponse } from './learning-report-image.js';
 import { VideoLearningCoordinator } from './video-learning.js';
 import { JevAtmosphereGate, JevRuntimeState } from './jev-atmosphere-gate.js';
@@ -287,6 +289,16 @@ export function createQqApiServer(options) {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
       if (request.method === 'GET' && url.pathname === '/healthz') {
         sendJson(response, 200, await health());
+        return;
+      }
+
+      if (request.method === 'GET' && url.pathname === '/v1/qq/tieba-style') {
+        if (!isAuthorized(request, apiToken)) {
+          sendJson(response, 401, { ok:false, error:'认证失败' }); return;
+        }
+        const store = options.tiebaStyleStore;
+        sendJson(response, 200, { enabled:Boolean(store), status:store?.status(),
+          vocabulary:store?.vocabulary(), examples:store?.candidates(20) });
         return;
       }
 
@@ -850,6 +862,9 @@ export async function createQqRuntime() {
     ),
   });
   const memeCorpusEnabled = parseBoolean(process.env.QQ_MEME_CORPUS_ENABLED, true);
+  const tiebaStyleStore = parseBoolean(process.env.QQ_TIEBA_STYLE_ENABLED, true)
+    ? new TiebaStyleStore({ databaseFilePath:path.resolve(projectRoot,
+      process.env.QQ_TIEBA_STYLE_DATABASE_FILE?.trim() || 'data/qq-tieba-style.sqlite') }) : null;
   const memeCorpus = memeCorpusEnabled
     ? new MemeCorpusStore({
       databaseFilePath: path.resolve(
@@ -1184,6 +1199,7 @@ export async function createQqRuntime() {
     memeKnowledge,
     videoLearningStore,
     memeCorpus,
+    tiebaStyleStore,
     groupMemory,
     longtuRetrievalEnabled: parseBoolean(
       process.env.LONGTU_QQ_LONGTU_RETRIEVAL_ENABLED,
@@ -1400,6 +1416,11 @@ export async function createQqRuntime() {
     })
     : null;
   service.videoLearning = videoLearning;
+  const tiebaStyleLearner = tiebaStyleStore ? new TiebaStyleLearner({ store:tiebaStyleStore, chatClient,
+    providerUrl:process.env.QQ_TIEBA_PROVIDER_URL?.trim() || 'http://127.0.0.1:9001',
+    intervalMs:Math.max(300_000,parsePositiveInteger(process.env.QQ_TIEBA_INTERVAL_MS) || 1200_000),
+    pagesPerForum:Math.min(20,parsePositiveInteger(process.env.QQ_TIEBA_PAGES_PER_FORUM) || 6),
+  }) : null;
   if (parseBoolean(process.env.LONGTU_SEMANTIC_ENABLED, true) && chatClient.isConfigured) {
     service.longtuSemanticIndex = new LongtuSemanticIndex({
       library: longtuLibrary, memeStore, chatClient,
@@ -1423,6 +1444,8 @@ export async function createQqRuntime() {
   return {
     service,
     videoLearning,
+    tiebaStyleStore,
+    tiebaStyleLearner,
     chatClient,
     conversationStore,
     personaStore,
@@ -1468,6 +1491,7 @@ export async function startQqApi() {
 
   const runtime = await createQqRuntime();
   runtime.videoLearning?.start();
+  runtime.tiebaStyleLearner?.start();
   const restoredConversationCount = await runtime.conversationStore.load();
   const stats = await runtime.memeStore.getStats();
   const server = createQqApiServer({
@@ -1477,6 +1501,7 @@ export async function startQqApi() {
     mediaUsageTracker: runtime.mediaUsageTracker,
     mediaResolver: runtime.mediaResolver,
     videoLearningStore: runtime.videoLearningStore,
+    tiebaStyleStore: runtime.tiebaStyleStore,
     adminUsers: runtime.adminUsers,
     usageReportUsers: runtime.usageReportUsers,
     exaKeyStatus: () => runtime.webSearch.exaKeyPool.getStatus(),
@@ -1499,6 +1524,7 @@ export async function startQqApi() {
         culture_cache: runtime.cultureCache.getStats(),
         meme_knowledge: runtime.memeKnowledge.getStats(),
         video_learning: runtime.videoLearningStore.getStats(),
+        tieba_style: runtime.tiebaStyleStore?.status() ?? { enabled:false },
         group_memory: groupMemoryStats,
         active_reply_enabled: runtime.activeReplyEnabled,
         repeat_enabled: runtime.repeatEnabled,
@@ -1554,6 +1580,8 @@ export async function startQqApi() {
     server.closeIdleConnections?.();
     await new Promise((resolve) => server.close(resolve));
     await runtime.service.longtuSemanticIndex?.stop();
+    await runtime.tiebaStyleLearner?.stop();
+    runtime.tiebaStyleStore?.close();
     await runtime.conversationStore.flush();
     runtime.conversationStore.close();
     runtime.personaStore.close();
