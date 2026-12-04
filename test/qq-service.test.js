@@ -3984,6 +3984,21 @@ test('自然对话先回复文字，再用语义候选发送 GIF；语义拒绝�
   assert.ok(none.messages.every(message => message.type === 'text'));
 });
 
+test('回击轮也尊重语义选图为空，不被强制附图覆盖', async () => {
+  let selections = 0;
+  let picks = 0;
+  const { service } = createService({
+    longtuSemanticIndex: { async select() { selections++; return []; } },
+    memeStore: { async pick() { picks++; return createMeme(); } },
+    chatClient: { isConfigured: true, async complete() { return '你这张嘴倒是先上线了，脑子还在回滚。'; } },
+  });
+  const result = await service.handleMessage({message_type:'private',user_id:'user',text:'你这个傻逼'});
+  assert.equal(result.mode,'generated-attack');
+  assert.equal(selections,1);
+  assert.equal(picks,0);
+  assert.ok(result.messages.every(message=>message.type==='text'));
+});
+
 test('纯 @ 等候补充时不提前发表情打断', async () => {
   const { service } = createService({ longtuSemanticIndex: { async select() { return []; } } });
   const result = await service.handleMessage({ message_type: 'group', group_id: 'g1', user_id: 'u1',

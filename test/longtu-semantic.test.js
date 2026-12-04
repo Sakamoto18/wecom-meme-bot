@@ -111,19 +111,53 @@ test('近期用过的贴切图片仍可选择，不被不相关的新图挤掉�
   assert.deepEqual(await index.select({ content: '加班累死了', scope: 'g' }), []);
 });
 
-test('大图库词族检索空返回后仍会筛选图片场景，并禁用检索思考避免耗尽短输出预算', async t => {
+test('大图库逐批看场景，别名提示和字面重合不能隐藏后面的贴切图', async t => {
   const calls = [];
+  const seen = new Set();
   const { library, index, candidates } = await fixture(t, async (_history, input, options) => {
     calls.push(options.usageSource);
     assert.deepEqual(options.thinking, { type: 'disabled' });
-    if (options.usageSource === 'longtu-semantic-retrieve') throw new Error('大模型返回了空内容');
-    assert.equal(JSON.parse(input).candidates.length, 80);
-    return '{"ids":[0],"confidence":"medium"}';
+    const entries = JSON.parse(input).candidates;
+    if (options.usageSource === 'longtu-semantic-retrieve') {
+      assert.ok(entries.length <= 160);
+      entries.forEach(row => seen.add(row.description));
+      return JSON.stringify({ ids: entries.filter(row => row.description === '疲惫躺平').map(row => String(row.id)) });
+    }
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].description, '疲惫躺平');
+    return '{"ids":["0"],"confidence":"medium"}';
   });
-  while (candidates.length < 81) candidates.push({ sha256: candidates.length.toString(16).padStart(64, '0') });
-  for (const row of candidates) library.saveImageSemantics(row.sha256, {
-    description: '累了躺平', visibleText: ['累了'], scenes: ['疲劳'], keywords: ['加班'], confidence: 'high',
+  while (candidates.length < 321) candidates.push({ sha256: candidates.length.toString(16).padStart(64, '0') });
+  for (const [i,row] of candidates.entries()) library.saveImageSemantics(row.sha256, {
+    description: i === 320 ? '疲惫躺平' : `无关图片${i}`, visibleText: ['加班'], scenes: ['疲劳'], keywords: ['加班'], confidence: 'high',
   });
-  assert.equal((await index.select({ content: '加班到站不起来' })).length, 1);
-  assert.deepEqual(calls, ['longtu-semantic-retrieve', 'longtu-semantic-select']);
+  assert.deepEqual(await index.select({ content: '加班到站不起来', preferredShas: [candidates[0].sha256] }), [candidates[320].sha256]);
+  assert.equal(seen.size, 321);
+  assert.deepEqual(calls, [...Array(3).fill('longtu-semantic-retrieve'), 'longtu-semantic-select']);
+});
+
+test('小图库不被别名锁池；兼容数字字符串但不把非法值转为图片零号', async t => {
+  let ids = ['1'];
+  const {library,index,candidates} = await fixture(t, async (_history,input) => {
+    assert.equal(JSON.parse(input).candidates.length, 2);
+    return JSON.stringify({ids,confidence:'high'});
+  });
+  candidates.forEach(row => library.saveImageSemantics(row.sha256,{description:'反应图',confidence:'high'}));
+  assert.deepEqual(await index.select({content:'这下真不知道怎么接了',preferredShas:[candidates[0].sha256]}),[candidates[1].sha256]);
+  ids = [null,false,true,'',' ', '-1','1.0','01','1e0','0x0',999];
+  assert.deepEqual(await index.select({content:'这下真不知道怎么接了'}),[]);
+});
+
+test('大图库召回明确为空或失败时不强塞任意图片', async t => {
+  let fail = false;
+  const {library,index,candidates} = await fixture(t, async (_history,_input,options) => {
+    assert.equal(options.usageSource,'longtu-semantic-retrieve');
+    if (fail) throw new Error('timeout');
+    return '{"ids":[]}';
+  });
+  while(candidates.length<81) candidates.push({sha256:candidates.length.toString(16).padStart(64,'0')});
+  candidates.forEach(row=>library.saveImageSemantics(row.sha256,{description:'反应图',confidence:'high'}));
+  assert.deepEqual(await index.select({content:'不适合配图的请求'}),[]);
+  fail=true;
+  assert.equal(await index.select({content:'不适合配图的请求'}),null);
 });
