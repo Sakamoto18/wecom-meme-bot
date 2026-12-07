@@ -20,6 +20,18 @@ function add(store,id='101',reply='最期待的一集',context='赛前吹赢，�
 const application={stance:'假装观众期待，实际嘲讽借口',target:'重复找借口的行为',selfPosition:'看戏的人',turn:'把翻车当连载节目',landing:'等第二季这一拍就停'};
 const card=(id='1011')=>({commentId:id,schemaVersion:2,relation:{contextAnchor:'输了开始怪设备',replyAnchor:'最期待的一集',...application},quote:'最期待的一集',mechanism:'把预期中的翻车说成追剧等更新',usage:'对方把可预见的失败当惊喜',
   avoid:'认真求助或不愿玩笑',example:'片头都没换就开第二季了',terms:[{term:'最期待的一集',meaning:'反讽预期成真的翻车',usage:'看见预料中的闹剧',avoid:'真实痛苦'}]});
+test('提炼JSON格式错误重试一次，双重失败仍保留整个批次',async()=>{
+  const f=fixture();try {
+    add(f.store);let calls=0;
+    const result=await learnReplyStyles(f.store,{isConfigured:true,async complete(){
+      return calls++===0?'{"cards":[],}':'{"cards":[]}';
+    }});
+    assert.equal(calls,2);assert.equal(result.comments,1);assert.equal(f.store.learningBatch().length,0);
+    add(f.store,'202');calls=0;
+    await assert.rejects(learnReplyStyles(f.store,{isConfigured:true,async complete(){calls++;return 'bad';}}));
+    assert.equal(calls,2);assert.equal(f.store.learningBatch()[0].id,'2021');
+  }finally{f.close();}
+});
 test('采集幂等、关系保留、编辑撤回旧卡，重启接着分页',()=>{
   const f=fixture();try {
     add(f.store);add(f.store);assert.equal(f.store.learningBatch().length,1);
