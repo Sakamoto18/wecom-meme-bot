@@ -15,7 +15,9 @@ export async function recallMeme({ store, chatClient, text, history = [] }) {
     for (let offset = 0; offset < catalogue.length; offset += 320) {
       const batches = [catalogue.slice(offset, offset + 160), catalogue.slice(offset + 160, offset + 320)].filter(b => b.length);
       const outcomes = await Promise.allSettled(batches.map(async candidates => {
-        const r = parse(await call(chatClient, { text, history: history.slice(-6), candidates }, PROMPT, 'meme-recall'));
+        // Keep the complete, unchanged catalogue before turn-specific data so
+        // provider prefix caching can reuse it across different conversations.
+        const r = parse(await call(chatClient, { candidates, text, history: history.slice(-6) }, PROMPT, 'meme-recall'));
         return candidates.some(c => c.term === r.term) ? r : null;
       }));
       // Incomplete catalogue selection is not reliable enough to force a match.
@@ -24,7 +26,7 @@ export async function recallMeme({ store, chatClient, text, history = [] }) {
     }
     if (!selected.length) return null;
     const pick = selected.length === 1 ? selected[0] : parse(await call(chatClient,
-      { text, history: history.slice(-6), candidates: catalogue.filter(c => selected.some(r => r.term === c.term)) }, PROMPT, 'meme-recall-final'));
+      { candidates: catalogue.filter(c => selected.some(r => r.term === c.term)), text, history: history.slice(-6) }, PROMPT, 'meme-recall-final'));
     if (!selected.some(s => s.term === pick.term)) return null;
     const entry = store.lookupExact(pick.term);
     if (entry?.confidence !== 'high') return null;

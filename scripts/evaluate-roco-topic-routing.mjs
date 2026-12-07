@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { parse } from 'dotenv';
 import { nativeEnvironment } from './windows/environment.mjs';
 import { RocoKnowledge, answerRocoQuestion } from '../src/roco-knowledge.js';
-import { OpenAICompatibleChatClient } from '../src/chat-client.js';
+import { createEvaluationClient } from './lib/evaluation-client.mjs';
 import { LongtuWebSearch } from '../src/web-search.js';
 import { QqPersonaStore } from '../src/qq-persona-store.js';
 
@@ -17,8 +17,8 @@ const root = opt('--config-root', 'C:/longtu-qq-bot');
 const output = opt('--output', 'roco-topic-routing-eval.json');
 const env = nativeEnvironment(root, parse(readFileSync(path.join(root, '.env.qq'))),
   parse(readFileSync(path.join(root, '.env.windows'))), process.env);
-const client = new OpenAICompatibleChatClient({ apiKey: env.LLM_API_KEY, baseUrl: env.LLM_BASE_URL,
-  model: env.LLM_MODEL, systemPrompt: readFileSync(path.resolve(root, env.LLM_SYSTEM_PROMPT_FILE || 'config/system-prompt.md'), 'utf8') });
+const client = createEvaluationClient({ env, output,
+  systemPrompt: readFileSync(path.resolve(root, env.LLM_SYSTEM_PROMPT_FILE || 'config/system-prompt.md'), 'utf8') });
 const search = new LongtuWebSearch({ provider: env.WEB_SEARCH_PROVIDER,
   endpoint: env.WEB_SEARCH_ENDPOINT || env.LONGTU_WEB_SEARCH_ENDPOINT,
   exaApiKey: env.WEB_SEARCH_EXA_API_KEY || env.EXA_API_KEY,

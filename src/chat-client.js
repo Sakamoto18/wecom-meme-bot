@@ -98,6 +98,9 @@ export class OpenAICompatibleChatClient {
         });
         budgetNoticeAdded = true;
       }
+      // Every HTTP attempt (including tool rounds and compatibility retries)
+      // must pass accounting/limits before the provider can charge it.
+      await options.onBeforeUpstreamRequest?.({ model: this.model });
       const response = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: {

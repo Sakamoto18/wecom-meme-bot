@@ -66,11 +66,11 @@ export class RocoKnowledge {
     let route;
     try {
       route = parseJson(await chatClient.complete([], JSON.stringify({
-        current_message: String(query ?? '').slice(0, 5000), quote: String(quote).slice(0, 4000),
-        history: boundedHistory(history), same_sender_previous: recent ? previous.ids : [],
         catalogue: this.catalogue,
         coverage: { sections: [...new Set(this.entries.flatMap(e => Object.keys(e.sections || {})))],
           skillSources: this.entries.some(e => e.skills?.some(s => s.详情)), snapshot: this.metadata?.importedAt },
+        current_message: String(query ?? '').slice(0, 5000), quote: String(quote).slice(0, 4000),
+        history: boundedHistory(history), same_sender_previous: recent ? previous.ids : [],
       }), { systemPrompt: ROUTE_PROMPT, temperature: 0, thinking: { type: 'disabled' },
         maxTokens: 1000, timeoutMs: 20_000, usageSource: 'roco-route' }));
     } catch (error) {

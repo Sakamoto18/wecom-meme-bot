@@ -7,6 +7,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { parse } from 'dotenv';
+import { createEvaluationClient } from './lib/evaluation-client.mjs';
 
 const args = process.argv.slice(2);
 if (!args.includes('--live')) throw new Error('Requires --live: this evaluation uses paid model calls; it sends no QQ messages.');
@@ -18,7 +19,6 @@ const overlay = path.join(configRoot, '.env.windows');
 const env = { ...parse(readFileSync(path.join(configRoot, '.env.qq'))),
   ...(existsSync(overlay) ? parse(readFileSync(overlay)) : {}) };
 const load = (file) => import(pathToFileURL(path.join(root, file)).href);
-const { OpenAICompatibleChatClient } = await load('src/chat-client.js');
 const { ReplyTurnPlanner } = await load('src/reply-turn-planner.js');
 const { QqPersonaStore } = await load('src/qq-persona-store.js');
 const { generateConversationReply } = await load('src/reply-engine.js');
@@ -35,9 +35,7 @@ if (styleGroup) {
   corpus.database = new DatabaseSync(path.join(configRoot, 'data/qq-meme-corpus.sqlite'), { readOnly: true });
 }
 const promptRoot = existsSync(path.join(root, 'config/system-prompt.md')) ? root : configRoot;
-const client = new OpenAICompatibleChatClient({
-  apiKey: env.LLM_API_KEY, baseUrl: env.LLM_BASE_URL || 'https://api.deepseek.com',
-  model: env.LLM_MODEL || 'deepseek-chat',
+const client = createEvaluationClient({ env, output,
   systemPrompt: readFileSync(path.join(promptRoot, 'config/system-prompt.md'), 'utf8'),
   temperature: 0.5,
 });

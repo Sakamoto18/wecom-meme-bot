@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LongtuWebSearch } from '../src/web-search.js';
+import { OpenAICompatibleChatClient } from '../src/chat-client.js';
 import {
   QqUsageLimitError,
   QqUsageTracker,
@@ -25,6 +26,64 @@ function createTracker(options = {}) {
     },
   };
 }
+
+test('工具多轮、后续失败和兼容重试均逐次记账，已付费用不被最后一轮覆盖', async () => {
+  for (const mode of ['tools', 'later-failure', 'unsupported-tools']) {
+    const f = createTracker();
+    let requests = 0;
+    const observed = [];
+    const client = f.tracker.wrapChatClient(new OpenAICompatibleChatClient({
+      apiKey: 'test', baseUrl: 'https://example.test', model: 'deepseek-flash',
+      fetchImpl: async () => {
+        requests++;
+        if (mode === 'unsupported-tools' && requests === 1) return Response.json({ error: { message: 'tools unsupported' } }, { status: 400 });
+        if (mode === 'later-failure' && requests === 2) return Response.json({ error: { message: 'down' } }, { status: 503 });
+        return Response.json({ usage: { prompt_tokens: requests * 100, completion_tokens: requests * 10,
+          prompt_cache_hit_tokens: requests * 64 }, choices: [{ message: requests === 1
+          ? { tool_calls: [{ id: 't', type: 'function', function: { name: 'search', arguments: '{}' } }] }
+          : { content: 'answer' } }] });
+      },
+    }));
+    try {
+      const run = () => f.tracker.runWithContext({ groupId: 'g' }, () => client.complete([], 'question', {
+        tools: [{ type: 'function', function: { name: 'search' } }], onToolCall: async () => 'evidence',
+        onBeforeUpstreamRequest: () => observed.push('before'), onUsage: () => observed.push('usage'),
+        usageSource: 'conversation-reply',
+      }));
+      if (mode === 'later-failure') await assert.rejects(run(), /503/);
+      else assert.equal(await run(), 'answer');
+      assert.equal(requests, 2);
+      const report = f.tracker.getReport();
+      assert.equal(report.totals.llmCalls, 2);
+      assert.equal(report.totals.totalTokens, mode === 'tools' ? 330 : mode === 'later-failure' ? 110 : 220);
+      assert.equal(report.totals.cachedInputTokens, mode === 'tools' ? 192 : mode === 'later-failure' ? 64 : 128);
+      assert.equal(observed.filter(x => x === 'before').length, 2);
+      const rows = f.tracker.ensureOpen().prepare("SELECT succeeded,total_tokens FROM qq_usage_events WHERE kind='llm' ORDER BY id").all();
+      assert.deepEqual(rows.map(r => r.succeeded), mode === 'tools' ? [1, 1] : mode === 'later-failure' ? [1, 0] : [0, 1]);
+    } finally { f.close(); }
+  }
+});
+
+test('多轮工具的下一次 HTTP 请求发出前检查额度', async () => {
+  const f = createTracker({ maxGroupLlmCallsPerHour: 1 });
+  let requests = 0;
+  const client = f.tracker.wrapChatClient(new OpenAICompatibleChatClient({
+    apiKey: 'test', baseUrl: 'https://example.test', model: 'deepseek-flash',
+    fetchImpl: async () => {
+      requests++;
+      return Response.json({ usage: { prompt_tokens: 100, completion_tokens: 10 }, choices: [{ message: {
+        tool_calls: [{ id: 't', type: 'function', function: { name: 'search', arguments: '{}' } }],
+      } }] });
+    },
+  }));
+  try {
+    await assert.rejects(f.tracker.runWithContext({ groupId: 'g' }, () => client.complete([], 'question', {
+      tools: [{ type: 'function', function: { name: 'search' } }], onToolCall: async () => 'evidence',
+    })), QqUsageLimitError);
+    assert.equal(requests, 1);
+    assert.equal(f.tracker.getReport().totals.totalTokens, 110);
+  } finally { f.close(); }
+});
 
 test('按群记录真实 LLM Token、缓存命中和折算配额', async () => {
   const fixture = createTracker({ cachedTokenWeightPercent: 10 });

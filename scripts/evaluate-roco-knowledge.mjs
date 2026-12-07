@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parse } from 'dotenv';
 import { RocoKnowledge, answerRocoQuestion } from '../src/roco-knowledge.js';
-import { OpenAICompatibleChatClient } from '../src/chat-client.js';
+import { createEvaluationClient } from './lib/evaluation-client.mjs';
 import { QqPersonaStore } from '../src/qq-persona-store.js';
 
 const args = process.argv.slice(2);
@@ -14,8 +14,8 @@ const configRoot = opt('--config-root', 'C:/longtu-qq-bot');
 const output = opt('--output', 'roco-eval.json');
 const env = { ...parse(readFileSync(path.join(configRoot,'.env.qq'))),
   ...parse(readFileSync(path.join(configRoot,'.env.windows'))) };
-const client = new OpenAICompatibleChatClient({ apiKey:env.LLM_API_KEY,baseUrl:env.LLM_BASE_URL,
-  model:env.LLM_MODEL,systemPrompt:readFileSync(path.join(configRoot,'config/system-prompt.md'),'utf8') });
+const client = createEvaluationClient({ env, output,
+  systemPrompt:readFileSync(path.join(configRoot,'config/system-prompt.md'),'utf8') });
 const db = new DatabaseSync(path.join(configRoot,'data/qq-persona.sqlite'), {readOnly:true});
 const row = db.prepare("SELECT version,profile_json FROM qq_persona_profiles WHERE scope_type='global' AND status='active' ORDER BY version DESC LIMIT 1").get();
 db.close();

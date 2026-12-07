@@ -165,10 +165,10 @@ async function recallStyles(catalogue, chatClient, scene, deadline) {
       while(next<batches.length) {
         const index=next++, batch=batches[index];
         if(Date.now()>=deadline) throw new Error('style recall deadline');
-        const result=parse(await chatClient.complete([],JSON.stringify({...scene,candidates:batch.map(c=>({
+        const result=parse(await chatClient.complete([],JSON.stringify({candidates:batch.map(c=>({
           id:c.id,mechanism:c.mechanism.slice(0,140),usage:c.usage.slice(0,100),
           stance:c.relation.stance,target:c.relation.target,selfPosition:c.relation.selfPosition,turn:c.relation.turn,
-        }))}),{systemPrompt:RECALL,temperature:0,thinking:{type:'disabled'},maxTokens:300,
+        })),...scene}),{systemPrompt:RECALL,temperature:0,thinking:{type:'disabled'},maxTokens:300,
           timeoutMs:Math.min(8000,deadline-Date.now()),deadlineAt:deadline,usageSource:'tieba-style-recall'}));
         if(!Array.isArray(result.ids)||result.ids.length>6||new Set(result.ids).size!==result.ids.length
           ||result.ids.some(id=>!batch.some(c=>c.id===id))) throw new Error('invalid style recall');
@@ -193,10 +193,10 @@ export async function selectReplyStyle({store,chatClient,text,history=[],turnPla
     const candidates = await recallStyles(catalogue,chatClient,scene,deadline);
     if (!candidates.length) return null;
     if(Date.now()>=deadline) return null;
-    const result = parse(await chatClient.complete([], JSON.stringify({...scene,
+    const result = parse(await chatClient.complete([], JSON.stringify({
     candidates:candidates.map(c=>({id:c.id,forum:c.forum,context:c.context.slice(0,700),relation:c.relation,
       reply:c.reply.slice(0,350),mechanism:c.mechanism,usage:c.usage,avoid:c.avoid,example:c.example,
-      terms:c.terms?.map(t=>({term:t.term,meaning:t.meaning}))}))}), {
+      terms:c.terms?.map(t=>({term:t.term,meaning:t.meaning}))})),...scene}), {
       systemPrompt:SELECT,temperature:0.1,thinking:{type:'disabled'},maxTokens:900,
       timeoutMs:Math.min(8000,deadline-Date.now()),deadlineAt:deadline,usageSource:'tieba-style-select',
     }));

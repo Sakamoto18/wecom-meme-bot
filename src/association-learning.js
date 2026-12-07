@@ -81,8 +81,8 @@ export async function selectLearnedAssociation({ text, store, corpus, chatClient
         mechanism: entry.mechanism, usage: entry.usage, avoid: entry.avoid }).slice(0, 650),
     }));
     if (!cards.length) return null;
-    const response = await chatClient.complete([], JSON.stringify({ scene,
-      candidates: cards.map(({ id, material }) => ({ id, material })),
+    const response = await chatClient.complete([], JSON.stringify({
+      candidates: cards.map(({ id, material }) => ({ id, material })), scene,
     }), { systemPrompt: TRANSFER_PROMPT, maxTokens: 500, temperature: 0.1,
       timeoutMs: 8_000, thinking: { type: 'disabled' }, usageSource: 'association-transfer' });
     const selected = JSON.parse(String(response).replace(/^\s*```(?:json)?\s*/u, '').replace(/\s*```\s*$/u, ''));

@@ -438,18 +438,36 @@ export class UsageTrackedChatClient {
   }
 
   async complete(history, userContent, options = {}) {
-    let observedUsage = null;
     let succeeded = false;
-    const reservation = this.tracker.startLlmCall({
+    const reserve = () => this.tracker.startLlmCall({
       source: options.usageSource,
       model: options.model ?? this.client.model,
     });
+    let reservation = reserve();
+    let attempts = 0;
     try {
       const originalOnUsage = options.onUsage;
+      const originalBeforeRequest = options.onBeforeUpstreamRequest;
       const result = await this.client.complete(history, userContent, {
         ...options,
+        onBeforeUpstreamRequest: async (info) => {
+          // A previous attempt with no usage (e.g. HTTP 400) is still an
+          // attempt. Successful rounds have already cleared their reservation.
+          if (attempts++ > 0 && reservation) {
+            this.tracker.finishLlmCall(reservation, { succeeded: false });
+            reservation = null;
+          }
+          if (!reservation) reservation = reserve();
+          await originalBeforeRequest?.(info);
+        },
         onUsage: (info) => {
-          observedUsage = info?.usage ?? info ?? null;
+          // Adapters without the before-request hook can still report multiple
+          // rounds. Never overwrite a previous round's billed tokens.
+          if (!reservation) reservation = reserve();
+          this.tracker.finishLlmCall(reservation, {
+            usage: info?.usage ?? info ?? null, succeeded: true,
+          });
+          reservation = null;
           if (typeof originalOnUsage === 'function') originalOnUsage(info);
         },
       });
@@ -457,7 +475,6 @@ export class UsageTrackedChatClient {
       return result;
     } finally {
       this.tracker.finishLlmCall(reservation, {
-        usage: observedUsage,
         succeeded,
       });
     }
