@@ -3004,7 +3004,7 @@ test('视频学过的梗直接作为梗知识用于回答', async () => {
   assert.match(main.additionalSystemPrompt, /词条：似了/);
 });
 
-function learningTurn({ results = [], gate, reply = '许飞和厉娜是 2005 年超女的选手。' } = {}) {
+function learningTurn({ results = [], gate, assessed = true, reply = '许飞和厉娜是 2005 年超女的选手。' } = {}) {
   const calls = [];
   const gateCalls = [];
   return generateConversationReply({
@@ -3032,29 +3032,30 @@ function learningTurn({ results = [], gate, reply = '许飞和厉娜是 2005 年
       isConfigured: true,
       async complete(_history, _input, options) {
         calls.push(options);
+        if (options.usageSource === 'meme-research-assess') return JSON.stringify({ term: '许飞 厉娜', needsResearch: assessed });
         return options.usageSource === 'video-learning-reminder' ? '行，我去瞅瞅。' : reply;
       },
     },
   }).then((result) => ({ result, calls, gateCalls }));
 }
 
-test('Exa 搜到了就直接按搜索结果回答，不去 B 站', async () => {
+test('有搜索命中但没有回答问题时仍然触发学习', async () => {
   const { result, calls, gateCalls } = await learningTurn({
     results: [{ title: '许飞', description: '2005 超级女声选手', url: 'https://baike.baidu.com/item/许飞' }],
   });
-  assert.notEqual(result.mode, 'learning-pending');
-  assert.equal(gateCalls.length, 0);
-  assert.ok(calls.some((options) => options.usageSource === 'conversation-reply'));
+  assert.equal(result.mode, 'learning-pending');
+  assert.equal(gateCalls.length, 1);
+  assert.equal(gateCalls[0].researchNeeded, true);
 });
 
 test('Exa 结果指向 B 站来源视频时，先按搜索回答，同时后台去看那条视频', async () => {
   const { result, gateCalls } = await learningTurn({
     results: [{ title: '许飞厉娜名场面', description: '超女决赛片段', url: 'https://www.bilibili.com/video/BV1aa411c7xx' }],
-    gate: () => ({ action: 'background', taskKey: 'task-2', topic: '许飞 厉娜' }),
+    assessed: false, gate: () => ({ action: 'background', taskKey: 'task-2', topic: '许飞 厉娜' }),
   });
   assert.notEqual(result.mode, 'learning-pending');
   assert.equal(gateCalls[0].background, true);
-  assert.equal(gateCalls[0].preferredBvid, 'BV1aa411c7xx');
+  assert.equal(gateCalls[0].researchNeeded, false);
   assert.match(result.answer, /超女/);
 });
 
@@ -3164,6 +3165,8 @@ test('真实梗库召回截图改词后走接梗任务，不被攻击路由抢�
         webSearch: { async search() { searches += 1; return { context: '', results: [] }; } },
         chatClient: { isConfigured: true, async complete(_history, _input, options) {
           calls.push(options);
+          if (options.usageSource === 'meme-recall') return JSON.stringify({ term: '滔博的大腿', intent: 'lyric-template' });
+          if (options.usageSource === 'meme-use-review') return JSON.stringify({ ok: true });
           return '九妹九妹，闪光先闪队友！';
         } },
       });
@@ -3175,7 +3178,7 @@ test('真实梗库召回截图改词后走接梗任务，不被攻击路由抢�
       assert.match(prompt, /本轮是接改词梗/);
       assert.match(prompt, /本轮接梗任务；优先于通用互怼/);
       assert.match(prompt, /不是原作下一句/);
-      assert.ok(calls.every((call) => /本轮接梗任务/.test(call.prioritySystemPrompt)), '重写也保留接梗任务');
+      assert.ok(calls.filter(call => !call.usageSource.startsWith('meme-')).every((call) => /本轮接梗任务/.test(call.prioritySystemPrompt)), '重写也保留接梗任务');
     }
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });

@@ -650,10 +650,10 @@ export class LongtuWebSearch {
         : (mode === 'general'
           ? selectGeneralSearchQuery(content)
           : selectLongtuSearchQuery(content))));
-    const relevanceTerms = mode === 'meme'
+    const relevanceTerms = options.semanticCandidates === true ? [] : mode === 'meme'
       ? selectMemeRelevanceTerms(content)
       : (mode === 'general' ? selectGeneralRelevanceTerms(content) : []);
-    const fallbackQueries = mode === 'general'
+    const fallbackQueries = options.semanticCandidates === true ? [] : mode === 'general'
       ? selectGeneralFallbackQueries(relevanceTerms)
       : (mode === 'meme' ? selectMemeFallbackQueries(content) : []);
     const resultLimit = mode === 'meme'
@@ -666,7 +666,7 @@ export class LongtuWebSearch {
       .replace(/\s+/g, ' ')
       .trim();
     const includeDomains = normalizeDomains(options.includeDomains);
-    const cacheKey = `${this.provider}:${mode}:${includeDomains.join(",")}:${normalizedCacheQuery}`;
+    const cacheKey = `${this.provider}:${options.semanticCandidates === true ? "semantic:" : ""}${mode}:${includeDomains.join(",")}:${normalizedCacheQuery}`;
     const cached = this.cache.get(cacheKey);
     if (!options.forceRefresh && cached && cached.expiresAt > Date.now()) {
       return { ...cached.value, fromCache: true };

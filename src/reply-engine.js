@@ -1,3 +1,5 @@
+import { assessMemeResearch } from './meme-research.js';
+import { recallMeme, reviewMemeUse } from './meme-recall.js';
 import { answerRocoQuestion } from './roco-knowledge.js';
 import { selectReplyStyle, replyStylePrompt, reviewReplyStyle } from './tieba-style-learning.js';
 import { ASSOCIATION_SCOPE, learnTextAssociation, taughtAssociationPrompt, selectLearnedAssociation, associationTransferPrompt } from './association-learning.js';
@@ -809,7 +811,19 @@ export async function generateConversationReply(options) {
   const selection = styleEligible ? await selectReplyStyle({store:options.tiebaStyleStore,
     chatClient:options.chatClient,text:String(options.currentQuestion || options.content || ''),
     history:options.history,turnPlan:options.turnPlan}) : null;
-  const result = await generateConversationReplyDraft({...options,replyStyleSelection:selection});
+  const recalledMeme = !options.recordSummary && !options.activeReply && !options.passiveImageComment
+    && !options.videoLearningRequest && !options.gameKnowledge
+    ? await recallMeme({ store: options.memeKnowledge, chatClient: options.chatClient,
+      text: String(options.currentQuestion || options.content || ''), history: options.history }) : null;
+  let result = await generateConversationReplyDraft({...options, recalledMeme, replyStyleSelection:selection});
+  if (recalledMeme && result.memeKnowledgeUsed && result.answer) {
+    const answer = await reviewMemeUse({ chatClient: options.chatClient, entry: recalledMeme,
+      text: String(options.currentQuestion || options.content || ''), answer: result.answer });
+    const cleaned = removeForbiddenProtectedRoleSentences(
+      redactSensitivePoliticalNames(removeInternalParticipantIds(guardFinalReply(answer))),
+      options.forbiddenProtectedRoleTerms || []);
+    result = { ...result, answer: cleaned || result.answer, memeRecallTerm: recalledMeme.term };
+  }
   if (!selection || !['model','generated-attack','idle-mention','pure-mention'].includes(result.mode)
     || result.searchAttempted || result.memeKnowledgeUsed) return result;
   const checked = await reviewReplyStyle({selection,chatClient:options.chatClient,
@@ -932,20 +946,25 @@ async function generateConversationReplyDraft(options) {
   } catch { /* optional recall */ }
   const taughtContext = taughtAssociationPrompt(taughtAssociations, associationLearning?.action);
 
-  let learnedPhraseEntry = null;
-  if (!recordSummary && memeKnowledge?.lookupPhrase) {
+  let learnedPhraseEntry = options.recalledMeme || null;
+  if (!recordSummary && !memeKnowledge?.recallCatalogue && memeKnowledge?.lookupPhrase) {
     try { learnedPhraseEntry = memeKnowledge.lookupPhrase(currentQuestion || content); } catch { /* optional recall */ }
   }
   const learnedPhraseIntent = learnedPhraseEntry
-    ? memeReplyIntent(currentQuestion || content, learnedPhraseEntry) : '';
+    ? learnedPhraseEntry.semanticIntent || memeReplyIntent(currentQuestion || content, learnedPhraseEntry) : '';
   const learnedLyricTurn = !imageMemeAnchorPriority
     && ['lyric', 'lyric-template'].includes(learnedPhraseIntent);
+  const learnedMemeTurn = !imageMemeAnchorPriority && Boolean(options.recalledMeme) || learnedLyricTurn;
   const learnedLyricTaskPrompt = learnedLyricTurn ? [
     '【本轮接梗任务；优先于通用互怼和历史语气】',
     memeKnowledgePrompt(learnedPhraseEntry, 'cache', { intent: learnedPhraseIntent, now: turnNow }),
     '当前用户在抛已学的歌词或改词梗。第一句先接住这个节奏和当前场景，不要先评价用户嘴碎、抽象或唱得差；角色口吻只修饰接话。只回一两句，不播报识别或学习过程。',
+  ].join('\n') : learnedMemeTurn ? [
+    '【本轮已学梗任务；优先于通用互怼和历史语气】',
+    memeKnowledgePrompt(learnedPhraseEntry, 'cache', { intent: learnedPhraseIntent, now: turnNow }),
+    '先回答或接住当前发言的具体落点；用户问解释才解释，抛梗时直接用贴合的接法，不用泛泛人身嘲讽盖过。',
   ].join('\n') : '';
-  const associationSelection = !recordSummary && !learnedLyricTurn && !associationLearning
+  const associationSelection = !recordSummary && !learnedMemeTurn && !associationLearning
     && !['support', 'explanation'].includes(turnPlan?.mode)
     && !/(?:认真回答|别开玩笑|不要玩梗|详细|步骤|急救|自杀|去世)/u.test(currentQuestion || content)
     ? await selectLearnedAssociation({
@@ -1093,7 +1112,7 @@ async function generateConversationReplyDraft(options) {
     && jevAttackStrategy.decision === 'none'
     && jevAttackStrategy.targetConfidence >= 0.7
     && !explicitStrongAttack;
-  const attackStyle = !recordSummary && !learnedLyricTurn && !associationLearning && (
+  const attackStyle = !recordSummary && !learnedMemeTurn && !associationLearning && (
     explicitStrongAttack
     || (lexicalAttackStyle && !jevRejectsWeakAttack)
     || jevSemanticAttackEnabled(jevAttackStrategy, { interactionContext })
@@ -1756,7 +1775,7 @@ async function generateConversationReplyDraft(options) {
   let memeKnowledgeCacheHit = Boolean(learnedPhraseEntry);
   let abstractAssociationEntries = [...abstractSignalEntries];
   let abstractAssociationMemoryHit = false;
-  if (!memeKnowledgeEntry && (unknownConcept || lyricTemplateMode) && memeKnowledge && cultureTerms) {
+  if (!memeKnowledgeEntry && !memeKnowledge?.recallCatalogue && (unknownConcept || lyricTemplateMode) && memeKnowledge && cultureTerms) {
     try {
       memeKnowledgeEntry = memeKnowledge.lookup(cultureTerms);
       memeKnowledgeCacheHit = Boolean(memeKnowledgeEntry);
@@ -1827,7 +1846,7 @@ async function generateConversationReplyDraft(options) {
     attackAllowsFactSearch && webSearchEnabled && webSearch && factSearchEligible,
   );
   const cultureSearchAttempted = Boolean(
-    webSearchEnabled && webSearch && cultureSearchEligible && !learnedLyricTurn,
+    webSearchEnabled && webSearch && cultureSearchEligible && !learnedMemeTurn,
   );
   const searchAttempted = factSearchAttempted || cultureSearchAttempted || attackKnowledgeSearchAttempted;
   let factSearchResult = emptySearchResult();
@@ -2075,7 +2094,7 @@ async function generateConversationReplyDraft(options) {
       }
     }
   }
-  if ((unknownConcept || lyricTemplateMode) && !memeKnowledgeEntry
+  if (typeof videoLearningGate !== 'function' && (unknownConcept || lyricTemplateMode) && !memeKnowledgeEntry
     && (cultureSearchResult.resultCount > 0 || cultureSearchResult.context)
     && memeKnowledge) {
     memeKnowledgeEntry = buildMemeKnowledgeEntry(cultureTerms, cultureSearchResult, {
@@ -2093,34 +2112,24 @@ async function generateConversationReplyDraft(options) {
   const cultureCardUsed = Boolean(cultureCard);
   const cultureEvidenceQuality = cultureCard?.evidenceQuality
     || (cultureCardUsed ? 'cached' : cultureEvidence.evidenceQuality);
-  // Order for an unknown term: Exa search answers first. B 站 video learning
-  // is used only when Exa found nothing (reply after watching), or in the
-  // background when Exa's results point to a source video (reply now).
   const videoLearningTerm = (plannedCultureQueries[0] || jevCulture.terms[0] || '').trim();
   const forcedVideoLearning = videoLearningRequest?.directLink === true;
   const exaResults = [...(factSearchResult?.results ?? []), ...(cultureSearchResult?.results ?? [])];
-  const exaFound = exaResults.length > 0
-    || Number(factSearchResult?.resultCount) > 0
-    || Number(cultureSearchResult?.resultCount) > 0;
-  const sourceVideoBvid = exaResults
-    .map((row) => String(row?.url ?? '').match(/bilibili\.com\/video\/(BV[0-9A-Za-z]{10})/u)?.[1])
-    .find(Boolean) || '';
-  const videoLearning = typeof videoLearningGate === 'function'
+  const eligibleLearning = typeof videoLearningGate === 'function'
     && (forcedVideoLearning || (!recordSummary && !activeReply && !passiveImageComment && !pureAttack))
-    && (forcedVideoLearning || plannedCultureSearchRequested || unknownConcept || lyricTemplateMode)
-    // “学这个视频” is an explicit instruction to inspect that exact source;
-    // an earlier meme entry or culture card must not turn it into a normal Q&A.
-    && (forcedVideoLearning || (!memeKnowledgeEntry && !cultureCardUsed && videoLearningTerm))
-    && (forcedVideoLearning || !exaFound || sourceVideoBvid)
+    && (forcedVideoLearning || plannedCultureSearchRequested || unknownConcept || lyricTemplateMode);
+  const researchAssessment = eligibleLearning && !forcedVideoLearning && videoLearningTerm
+    ? await assessMemeResearch({ chatClient, question: currentQuestion || content, history,
+      term: videoLearningTerm, sources: exaResults, entry: memeKnowledgeEntry }) : null;
+  const videoLearning = eligibleLearning
+    && (forcedVideoLearning || researchAssessment?.needsResearch || (researchAssessment && memeKnowledgeEntry?.confidence !== 'high'))
     ? await Promise.resolve(videoLearningGate({
-      term: videoLearningTerm,
+      term: researchAssessment?.term || videoLearningTerm,
       question: currentQuestion || content,
-      evidenceQuality: cultureEvidenceQuality,
-      ...(forcedVideoLearning
-        ? videoLearningRequest
-        : (exaFound ? { background: true, preferredBvid: sourceVideoBvid } : {})),
-    })).catch(() => null)
-    : null;
+      evidenceQuality: 'none', researchNeeded: researchAssessment?.needsResearch === true,
+      researchContext: history.slice(-6), evidenceSources: exaResults.slice(0, 8),
+      ...(forcedVideoLearning ? videoLearningRequest : (!researchAssessment?.needsResearch ? { background: true } : {})),
+    })).catch(() => null) : null;
   if (videoLearning?.action === 'use' && videoLearning.entry) {
     memeKnowledgeEntry = videoLearning.entry;
     memeKnowledgeCacheHit = true;
@@ -2331,9 +2340,9 @@ async function generateConversationReplyDraft(options) {
   ].filter(Boolean).join('\n\n');
   const memeKnowledgeContext = memeKnowledgeEntry
     ? memeKnowledgePrompt(memeKnowledgeEntry, memeKnowledgeCacheHit ? 'cache' : 'fresh-search', {
-      intent: memeKnowledgeEntry.matchType || memeKnowledgeEntry.lookupSource === 'video'
+      intent: memeKnowledgeEntry.semanticIntent || (memeKnowledgeEntry.matchType || memeKnowledgeEntry.lookupSource === 'video'
         ? memeReplyIntent(currentQuestion || content, memeKnowledgeEntry)
-        : '',
+        : ''),
     })
     : '';
   const memeCorpusQuery = [

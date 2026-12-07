@@ -102,6 +102,17 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
         finally:
             watch.WATCH_SLOTS = previous
 
+    async def test_stalled_new_page_is_bounded_and_releases_watch_slot(self):
+        async def stalled():
+            await asyncio.Event().wait()
+        context = AsyncMock()
+        context.new_page.side_effect = stalled
+        slots = asyncio.Semaphore(1)
+        with patch.object(watch, 'WATCH_SLOTS', slots), patch.object(watch, 'SETUP_COMMAND_SECONDS', 0.01):
+            with self.assertRaisesRegex(watch.WatchSetupError, '新建页面'):
+                await watch.watch_page(context, 'https://www.bilibili.com/video/BV1Epx96EEBG', 3, AsyncMock(return_value=False))
+            self.assertFalse(slots.locked())
+
     async def test_no_audio_is_explicit_and_does_not_transcribe(self):
         page = AsyncMock()
         result = await transcribe_recording(page, {'ok': False})

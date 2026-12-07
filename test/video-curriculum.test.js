@@ -266,3 +266,17 @@ test('主页清空不丢旧进度；异常空页不允许抢先消费历史队�
   assert.deepEqual(f.watched, [video(2).bvid]);
   assert.equal(f.store.getProgress(c.key).nextPage, 9);
 });
+
+test('每日视频之间让出执行权给日常问梗，保留尚未播放的每日队列', async t => {
+  const f = fixture(t); const c = f.make();c.dailyVideos = 2;
+  const process = f.coordinator.processTask;
+  f.coordinator.processTask = async task => {
+    await process(task);
+    f.store.createOrJoinTask({ topic: '日常新梗', question: '这个梗是什么', metadata: { research: true } });
+  };
+  await c.tick();
+  assert.equal(f.watched.length, 1);
+  const progress = f.store.getProgress(c.key);
+  assert.equal(progress.run.status, 'running');assert.equal(progress.queue[0].bvid, 'BV1bb411c7yy');
+  assert.equal(f.store.nextQueuedTask().topic, '日常新梗');
+});

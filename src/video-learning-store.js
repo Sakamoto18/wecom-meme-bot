@@ -289,10 +289,10 @@ export class VideoLearningStore {
     // One pending delivery per task, kind and waiter (each asker gets a reply).
     const existing = this.ensureOpen().prepare(`
       SELECT * FROM video_learning_deliveries
-      WHERE task_key = ? AND kind = ? AND status IN ('pending', 'leased')
+      WHERE task_key = ? AND kind = ? AND (status IN ('pending', 'leased') OR (? = 1 AND status = 'sent'))
         AND COALESCE(json_extract(payload_json, '$.waiterKey'), '') = ?
       ORDER BY created_at DESC LIMIT 1
-    `).get(key, kind, text(payload?.waiterKey, 240));
+    `).get(key, kind, payload.persistentResearch === true ? 1 : 0, text(payload?.waiterKey, 240));
     if (existing) return this.#deliveryRow(existing);
     const now = this.now();
     const id = randomUUID();
@@ -419,7 +419,8 @@ export class VideoLearningStore {
       SELECT * FROM video_learning_tasks WHERE status = 'queued'
         AND COALESCE(json_extract(metadata_json, '$.watchRetryAt'), 0) <= ?
         AND (? = '' OR substr(topic_key, 1, ?) <> ?)
-      ORDER BY created_at ASC LIMIT 1
+      ORDER BY CASE WHEN COALESCE(json_extract(metadata_json, '$.catchup'), 0) = 1
+        OR COALESCE(json_extract(metadata_json, '$.curriculum'), 0) = 1 THEN 1 ELSE 0 END, updated_at ASC LIMIT 1
     `).get(this.now(), excludeTopicPrefix, excludeTopicPrefix.length, excludeTopicPrefix));
   }
 

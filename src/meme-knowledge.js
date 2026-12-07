@@ -314,6 +314,16 @@ export class MemeKnowledgeStore {
     return this.database;
   }
 
+  recallCatalogue() {
+    return this.ensureOpen().prepare(`SELECT * FROM meme_knowledge
+      WHERE confidence = 'high' AND expires_at > ? ORDER BY term_key`).all(this.now()).map(row => {
+      const e = this.#row(row);
+      return { term: e.term, aliases: e.aliases, meaning: e.meaning.slice(0, 180),
+        usage: e.usage.slice(0, 3), replyHooks: e.replyHooks.slice(0, 3),
+        lyrics: e.lyrics.slice(0, 3) };
+    });
+  }
+
   // Phrases a later message may quote: name, aliases, lyric lines, comment
   // phrases and reply hooks. Rewritten on every put, without triggers.
   #indexPhrases(termKey, entry) {

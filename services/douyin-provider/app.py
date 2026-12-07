@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
 from learning_report import render_report
 from tieba_public import read_public as read_tieba_public
-from bilibili_watch import watch_page, watch_url, WatchBusyError
+from bilibili_watch import watch_page, watch_url, WatchBusyError, WatchSetupError
 from browser_asr_worker import worker as asr_worker
 from profile_guard import acquire_profile
 from runtime_config import browser_options, data_path, douyin_profile_path
@@ -463,6 +463,20 @@ def bilibili_context_closed(*_):
     bilibili_login_page = None
 
 
+async def reset_bilibili_context(failed_context):
+    """Reset only the stalled B站 browser; persisted login state remains on disk."""
+    global bilibili_browser, bilibili_context
+    async with bilibili_context_lock:
+        if bilibili_context is not failed_context:
+            return
+        browser = bilibili_browser
+        bilibili_context_closed()
+        bilibili_browser = None
+        if browser is not None:
+            with suppress(Exception):
+                await asyncio.wait_for(browser.close(), 5)
+
+
 async def bilibili_login_state():
     ctx = await get_bilibili_context()
     try:
@@ -671,7 +685,16 @@ async def bilibili_watch(body: BilibiliWatchRequest, request: Request):
         watch_url(body.url)
         # Use the saved browser session directly. Public videos can still play
         # when nav temporarily rejects it; only actual player progress is evidence.
-        result = await watch_page(await get_bilibili_context(), body.url, body.seconds, request.is_disconnected)
+        for attempt in range(2):
+            ctx = await get_bilibili_context()
+            try:
+                result = await watch_page(ctx, body.url, body.seconds, request.is_disconnected)
+                break
+            except WatchSetupError:
+                await reset_bilibili_context(ctx)
+                if attempt:
+                    raise
+                logger.warning('Bilibili browser setup stalled; retrying once with a fresh context')
         with suppress(Exception):
             await save_bilibili_state()
         return result

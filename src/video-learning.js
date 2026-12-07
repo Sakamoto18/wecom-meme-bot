@@ -1,3 +1,4 @@
+import { MemeResearch } from './meme-research.js';
 import { requestBrowserWatch } from './browser-watch-client.js';
 import { VideoCurriculum } from './video-curriculum.js';
 import { VideoCurriculumRetry } from './video-curriculum-retry.js';
@@ -200,6 +201,14 @@ export class VideoLearningCoordinator {
     });
     this.running = false;
     this.timer = null;
+    this.research = options.webSearch ? new MemeResearch({
+      store: this.store, chatClient: this.chatClient, webSearch: options.webSearch,
+      memeKnowledge: this.memeKnowledge, now: this.now, logger: this.logger,
+      limits: options.researchLimits,
+      searchVideos: query => this.searchVideos(query),
+      watchVideo: (task, candidate, seconds) => this.watchVideo(task, candidate, seconds,
+        { modelCalls: 0, deadline: this.now() + this.limits.waitMs }),
+    }) : null;
     this.catchupRunning = false;
     this.curriculum = new VideoCurriculum(this, options.curriculum);
     this.curriculumRetry = new VideoCurriculumRetry(this);
@@ -227,7 +236,9 @@ export class VideoLearningCoordinator {
     const key = topicKey(topic);
     if (!key) return null;
     const task = this.store.findLatestTask(key, 'completed');
-    return task?.result?.found ? task.result.entry : null;
+    const cached = this.memeKnowledge?.lookupExact?.(topic);
+    if (cached?.confidence === 'high') return cached;
+    return task?.result?.found && task.result.entry?.confidence === 'high' ? task.result.entry : null;
   }
 
   needsCatchup(topic) {
@@ -279,6 +290,9 @@ export class VideoLearningCoordinator {
     preferredBvid = '',
     directLink = false,
     background = false,
+    researchNeeded = false,
+    researchContext = [],
+    evidenceSources = [],
   } = {}) {
     if (directLink) {
       return this.queueDirectLink({ question, waiter, preferredUrl, preferredBvid });
@@ -287,10 +301,16 @@ export class VideoLearningCoordinator {
     const key = topicKey(topic);
     if (!key || key.length < 2) return null;
     const learned = this.knowledgeFor(topic);
-    if (learned) return { action: 'use', entry: learned };
-    if (KNOWN_EVIDENCE.has(evidenceQuality) || this.corpusKnows(topic)) return null;
+    if (learned && !researchNeeded) return { action: 'use', entry: learned };
+    if (!researchNeeded && (KNOWN_EVIDENCE.has(evidenceQuality) || this.corpusKnows(topic))) return null;
     const now = this.now();
-    if (this.store.findLatestTask(key, 'failed', now - this.limits.failureCooldownMs)) return null;
+    const failed = this.store.findLatestTask(key, 'failed', now - this.limits.failureCooldownMs);
+    if (failed && !this.research) return null;
+    if (failed && this.research && !this.store.findActiveTask(key)) {
+      this.store.updateTask(failed.taskKey, { status: 'queued', error: '', metadata: {
+        ...failed.metadata, research: true, watchRetryAt: 0,
+      } });
+    }
     const active = this.store.findActiveTask(key);
     if (!active) {
       const dayStart = startOfShanghaiDay(now);
@@ -305,8 +325,15 @@ export class VideoLearningCoordinator {
         topicKey: key,
         topic,
         question,
-        metadata: { waiters: [], background: true, preferredBvid: bvid },
+        metadata: { waiters: [], background: true, preferredBvid: bvid, research: Boolean(this.research),
+          researchInputs: [{ question: clean(question, 1200), context: researchContext.slice(-6) }],
+          evidenceSources: evidenceSources.slice(0, 8) },
       }).task;
+      if (active && question && !(active.metadata?.researchInputs || []).some(i => i.question === clean(question, 1200))) {
+        this.store.updateTask(active.taskKey, { metadata: { ...active.metadata,
+          researchInputs: [...(active.metadata?.researchInputs || []), { question: clean(question, 1200), context: researchContext.slice(-6) }].slice(-8),
+          evidenceSources: evidenceSources.slice(0, 8), watchRetryAt: 0 } });
+      }
       if (!active) this.logger.log?.(`视频学梗：后台学习来源视频 topic=${topic} bvid=${bvid || '-'} task=${queued.taskKey}`);
       void this.tick();
       return { action: 'background', taskKey: queued.taskKey, topic };
@@ -320,14 +347,20 @@ export class VideoLearningCoordinator {
       messageId: waiter.messageId,
       conversationId: waiter.conversationId,
       question,
-      metadata: { waiters: [], ...(bvid ? { preferredBvid: bvid } : {}) },
+      metadata: { waiters: [], research: Boolean(this.research), ...(bvid ? { preferredBvid: bvid } : {}) },
     });
     const waiters = Array.isArray(task.metadata?.waiters) ? task.metadata.waiters : [];
     const sameChat = waiters.some((item) => item.chatType === waiter.chatType
       && item.groupId === waiter.groupId && (waiter.chatType === 'group' || item.userId === waiter.userId));
-    if (!waiters.some((item) => item.key === entry.key)) {
-      this.store.updateTask(task.taskKey, { metadata: { ...task.metadata, waiters: [...waiters, entry] } });
-    }
+    const inputs = task.metadata?.researchInputs || [];
+    const newInput = question && !inputs.some(i => i.question === clean(question, 1200));
+    this.store.updateTask(task.taskKey, { metadata: { ...task.metadata,
+      research: Boolean(this.research),
+      evidenceSources: evidenceSources.length ? evidenceSources.slice(0, 8) : task.metadata?.evidenceSources || [],
+      ...(newInput ? { researchInputs: [...inputs, { question: clean(question, 1200),
+        context: researchContext.slice(-6) }].slice(-8), watchRetryAt: 0 } : {}),
+      waiters: waiters.some(item => item.key === entry.key) ? waiters : [...waiters, entry],
+    } });
     this.logger.log?.(`视频学梗：${joined ? '加入' : '新建'}任务 topic=${topic} task=${task.taskKey}`);
     void this.tick();
     return { action: joined && sameChat ? 'silent' : 'remind', taskKey: task.taskKey, topic };
@@ -593,6 +626,9 @@ export class VideoLearningCoordinator {
 
   async processTask(task) {
     if (Number(task.metadata?.watchRetryAt) > this.now()) return;
+    if (this.research && task.metadata?.research && !task.metadata?.directLink) {
+      return this.processResearchTask(task);
+    }
     // Catch-up tasks have nobody waiting, so they are not held to the wait limit.
     const catchup = Boolean(task.metadata?.catchup || task.metadata?.background);
     const budget = { modelCalls: 0, deadline: (catchup ? this.now() : task.createdAt) + this.limits.waitMs };
@@ -655,10 +691,11 @@ export class VideoLearningCoordinator {
       const grounded = task.metadata?.directLink
         ? Boolean(groundingTopic)
         : this.mentionsTopic(groundingTopic, watched);
-      const entry = merged?.found && grounded ? this.toEntry(task, merged, watched) : null;
+      let entry = merged?.found && grounded ? this.toEntry(task, merged, watched) : null;
       if (entry && merged.confidence === 'high') {
         try {
-          this.memeKnowledge?.put?.(entry, { ttlMs: KNOWLEDGE_TTL_MS });
+          const saved = this.memeKnowledge?.put?.(entry, { ttlMs: KNOWLEDGE_TTL_MS });
+          if (saved === false) throw new Error('梗库拒绝写入');
           if (merged.mechanism && merged.usage?.length) {
             this.memeKnowledge?.putAssociation?.({
               trigger: merged.usage.join('；').slice(0, 240), target: entry.term,
@@ -668,6 +705,7 @@ export class VideoLearningCoordinator {
             });
           }
         } catch (error) {
+          entry = null;
           this.logger.warn?.(`视频学梗：写入梗库失败：${error.message}`);
         }
       }
@@ -705,6 +743,37 @@ export class VideoLearningCoordinator {
       this.logger.warn?.(`视频学梗：任务失败 topic=${task.topic}：${error.message}`);
       this.store.updateTask(task.taskKey, { status: 'failed', error: error.message });
       await this.notifyWaiters(this.store.getTask(task.taskKey), 'failure', null);
+    }
+  }
+
+  async processResearchTask(task) {
+    this.store.updateTask(task.taskKey, { status: 'searching' });
+    let outcome;
+    try { outcome = await this.research.run(task); }
+    catch (error) { outcome = { pending: true, retryAt: this.now() + 10 * 60_000,
+      state: { error: clean(error.message, 240) } }; }
+    const latest = this.store.getTask(task.taskKey);
+    const metadata = { ...latest.metadata, watchRetryAt: outcome.pending ? outcome.retryAt : 0 };
+    // New clues arriving during this pass remain durable and get their own pass.
+    const changed = JSON.stringify(latest.metadata.researchInputs) !== JSON.stringify(task.metadata.researchInputs);
+    if (changed) metadata.watchRetryAt = 0;
+    const entry = outcome.entry || outcome.state?.entry;
+    const updated = this.store.updateTask(task.taskKey, {
+      status: outcome.pending || changed ? 'queued' : 'completed', metadata,
+      result: { found: Boolean(entry), entry: entry || null, research: true,
+        videoComplete: outcome.state?.videoComplete === true,
+        materialSeconds: (Number(latest.result?.materialSeconds) || 0) + (outcome.materialSeconds || 0),
+        uncertainties: outcome.state?.uncertainties || [] },
+      error: outcome.state?.error || outcome.state?.videoError || '',
+    });
+    // Deliver once per waiter; retries must not repeatedly send "still learning".
+    const notified = new Set(latest.metadata.researchNotified || []);
+    const waiters = (updated.metadata.waiters || []).filter(w => !notified.has(`${entry ? 'result' : 'pending'}:${w.key}`));
+    if (waiters.length) {
+      await this.notifyWaiters({ ...updated, metadata: { ...updated.metadata, waiters } }, entry ? 'result' : 'failure', entry);
+      for (const w of waiters) notified.add(`${entry ? 'result' : 'pending'}:${w.key}`);
+      const fresh = this.store.getTask(task.taskKey);
+      this.store.updateTask(task.taskKey, { metadata: { ...fresh.metadata, researchNotified: [...notified] } });
     }
   }
 
@@ -1075,10 +1144,12 @@ export class VideoLearningCoordinator {
       if (!textValue) {
         textValue = entry
           ? `查到了：${topic}，${entry.meaning}`.slice(0, 300)
-          : `${topic} 我去看了一圈，还是没弄准，不瞎说了。`;
+          : task.metadata?.research ? `${topic} 这轮证据还不够，线索已经记下了，后面会接着查。`
+            : `${topic} 我去看了一圈，还是没弄准，不瞎说了。`;
       }
       this.store.enqueueDelivery(task.taskKey, kind, {
         waiterKey: waiter.key,
+        persistentResearch: task.metadata?.research === true,
         chatType: waiter.chatType,
         groupId: waiter.groupId,
         userId: waiter.userId,
@@ -1100,10 +1171,12 @@ export class VideoLearningCoordinator {
         '按你的人设直接回答原问题，1～3 句。不要说“根据视频”“我看了几个视频”“评论区说”之类的过程，不要贴链接；还没确认的部分直接略过，不要提核实、音频或“别当定论”。',
       ]
       : [
-        '【本轮：查梗没查到】你之前说去 B 站看视频查这个梗，结果没弄明白。',
+        task.metadata?.research ? '【本轮：查梗仍在继续】本轮证据不足，已保存线索并排队继续查询。'
+          : '【本轮：查梗没查到】你之前说去 B 站看视频查这个梗，结果没弄明白。',
         `梗：${topic}`,
         `对方原话：${waiter.question || task.question}`,
-        '按你的人设回一句，说这个梗暂时没整明白、不瞎编，8～40 字。不要猜梗义，不要反问。',
+        task.metadata?.research ? '按人设简短说明这轮尚未查准，已记下线索，会接着找。不要猜梗义、编造查证进度或承诺完成时间。'
+          : '按你的人设回一句，说这个梗暂时没整明白、不瞎编，8～40 字。不要猜梗义，不要反问。',
       ];
     const answer = await this.chatClient.complete([], instruction.filter(Boolean).join('\n'), {
       prioritySystemPrompt: this.personaPrompt(waiter),

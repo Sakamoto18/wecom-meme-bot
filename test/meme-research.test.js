@@ -1,0 +1,149 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { MemeResearch, assessMemeResearch } from '../src/meme-research.js';
+import { recallMeme, reviewMemeUse } from '../src/meme-recall.js';
+import { MemeKnowledgeStore } from '../src/meme-knowledge.js';
+import { VideoLearningStore } from '../src/video-learning-store.js';
+import { VideoLearningCoordinator } from '../src/video-learning.js';
+import { validateWebMemeReview } from '../src/web-meme-learning.js';
+
+const bodies = [
+  '这个测试梗由直播语音倒放产生，网友将空耳编成忍术并配上忍者图像进行二创，受到惊吓时可以用“吓我一跳我释放忍术”接话。',
+  '在这个测试梗中，忍者表情配合倒放直播语音，构成一系列空耳忍术；朋友吓到自己时，用“吓我一跳我释放忍术”夸张接梗。',
+];
+const rows = bodies.map((description, i) => ({ title: '公开梗资料', description, url: `https://source${i}.example${i}.org/article` }));
+const draft = { claims: [
+  { kind: 'meaning', text: '把倒放直播语音空耳成忍术的二创梗。', evidence: bodies.map((quote, i) => ({ sourceId: i + 1, quote })) },
+  { kind: 'usage', text: '受惊时以释放忍术夸张接话。', evidence: [{ sourceId: 2, quote: bodies[1] }] },
+], uncertainties: ['未核实具体原句声音对应'] };
+const review = { confidence: 'high', approvedClaims: [0, 1], independentSources: true };
+const quiet = { warn() {}, log() {} };
+function fixture(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'meme-research-'));
+  let now = Date.UTC(2026, 11, 6, 10);
+  const options = { databaseFilePath: path.join(dir, 'tasks.sqlite'), now: () => now };
+  const store = new VideoLearningStore(options);
+  const memoryOptions = { databaseFilePath: path.join(dir, 'knowledge.sqlite'), now: () => now };
+  const memory = new MemeKnowledgeStore(memoryOptions);
+  const closables = [store, memory];
+  t.after(() => { for (const c of closables) c.close(); rmSync(dir, { recursive: true, force: true }); });
+  const calls = [], searches = [];
+  const client = { isConfigured: true, async complete(_h, input, o) {
+    calls.push({ input: JSON.parse(input), source: o.usageSource });
+    if (o.usageSource.endsWith('-plan')) return JSON.stringify({ queries: [calls.filter(c => c.source.endsWith('-plan')).length === 1 ? '测试梗 倒放线索' : '测试梗 忍术二创机制'], videoQuery: '倒放忍术' });
+    if (o.usageSource.endsWith('-pick-video')) return JSON.stringify({ bvid: 'BV1aa411c7xx' });
+    if (o.usageSource.endsWith('-draft')) return JSON.stringify(draft);
+    if (o.usageSource.endsWith('-review')) return JSON.stringify(review);
+    if (o.usageSource.endsWith('-usage')) return JSON.stringify({ aliases: [], hooks: [{ text: '吓我一跳我释放忍术', sourceId: 1, quote: '吓我一跳我释放忍术' }] });
+    throw new Error(o.usageSource);
+  } };
+  const webSearch = { async search(term, options) { searches.push(options.query);return { results: rows }; } };
+  const learner = new MemeResearch({ store, chatClient: client, memeKnowledge: memory, webSearch,
+    now: () => now, logger: quiet, searchVideos: async () => [{ bvid: 'BV1aa411c7xx', title: '忍术二创' }],
+    watchVideo: async () => ({ seconds: 20, observations: [{ events: '忍者配合字幕做动作' }], audioStatus: 'unavailable' }) });
+  const task = store.createOrJoinTask({ topic: '测试梗', question: '这个倒放空耳梗怎么用',
+    metadata: { research: true, researchInputs: [{ question: '直播语音倒放空耳成忍术' }], waiters: [] } }).task;
+  return { dir, closables, store, memory, memoryOptions, options, learner, client, calls, searches, task, webSearch, now: () => now, advance: ms => { now += ms; } };
+}
+
+test('从用户线索检索、实际观看、独立审核、保存接法，重启后语义召回与接梗', async t => {
+  const f = fixture(t);
+  const out = await f.learner.run(f.task);
+  assert.equal(out.pending, false); assert.equal(out.entry.confidence, 'high');
+  assert.ok(f.calls.find(c => c.source.endsWith('-plan')).input.clues[0].question.includes('倒放'));
+  assert.equal(out.state.videos[0].seconds, 20);
+  assert.equal(out.entry.replyHooks[0], '吓我一跳我释放忍术');
+  f.memory.close();
+  const restarted = new MemeKnowledgeStore(f.memoryOptions); f.closables.push(restarted);
+  const recalled = await recallMeme({ store: restarted, text: '你突然蹦出来，吓我一跳',
+    chatClient: { isConfigured: true, complete: async () => JSON.stringify({ term: '测试梗', intent: 'default' }) } });
+  assert.equal(recalled.semanticIntent, 'default');assert.equal(recalled.replyHooks[0], out.entry.replyHooks[0]);
+  const answer = await reviewMemeUse({ entry: recalled, text: '吓我一跳', answer: '你好无聊',
+    chatClient: { complete: async () => JSON.stringify({ ok: false, answer: '吓我一跳我释放忍术！' }) } });
+  assert.equal(answer, '吓我一跳我释放忍术！');
+});
+
+test('不足的证据会用于下一轮换查询，不把用户说法入库', async t => {
+  const f = fixture(t); let reviews = 0;
+  const complete = f.client.complete;
+  f.client.complete = async (h, i, o) => o.usageSource.endsWith('-review') && ++reviews === 1
+    ? JSON.stringify({ confidence: 'low', approvedClaims: [], uncertainties: ['尚需独立二创实例'] }) : complete(h, i, o);
+  const out = await f.learner.run(f.task);
+  assert.equal(out.entry.confidence, 'high');assert.equal(f.searches.length, 2);
+  assert.notEqual(f.searches[0], f.searches[1]);
+  assert.ok(f.calls.filter(c => c.source.endsWith('-plan'))[1].input.uncertainties.includes('尚需独立二创实例'));
+});
+
+test('格式错误与断网保留进度，重启继续；每天预算限制重试，线索不升级为事实', async t => {
+  const f = fixture(t);
+  f.client.complete = async () => 'bad json';
+  let out = await f.learner.run(f.task);
+  assert.equal(out.pending, true); assert.equal(f.memory.lookupExact('测试梗'), null);
+  assert.ok(f.store.getProgress(`meme-research:${f.task.taskKey}`).error);
+  f.store.close();
+  const restarted = new VideoLearningStore(f.options);f.closables.push(restarted);
+  f.learner.store = restarted;
+  await f.learner.run(f.task); await f.learner.run(f.task);
+  const calls = f.calls.length;out = await f.learner.run(f.task);
+  assert.equal(f.calls.length, calls);assert.ok(out.retryAt > f.now());
+  assert.equal(f.learner.state(f.task).passes, 3);
+  f.advance(86_400_000);await f.learner.run(f.task);assert.equal(f.learner.state(f.task).passes, 4);
+});
+
+test('新线索唤醒旧失败任务、合并活跃任务；重试不重复通知且保存后不再丢失', async t => {
+  const f = fixture(t);
+  f.store.updateTask(f.task.taskKey, { status: 'failed' });
+  const coordinator = new VideoLearningCoordinator({ store: f.store, chatClient: f.client, memeKnowledge: f.memory,
+    webSearch: f.webSearch, now: f.now, logger: quiet });
+  coordinator.running = true; // control scheduler in this test
+  coordinator.research = f.learner;
+  coordinator.composeReply = async (_t, _w, entry) => entry ? entry.meaning : '还在继续查';
+  const waiter = { chatType: 'private', userId: '1', messageId: '2' };
+  const g = coordinator.gate({ term: '测试梗', researchNeeded: true, question: '新线索：Lex倒放', waiter });
+  assert.equal(g.taskKey, f.task.taskKey);
+  coordinator.gate({ term: '测试梗', researchNeeded: true, question: '第二条线索', waiter });
+  const task = f.store.getTask(g.taskKey);
+  assert.ok(task.metadata.researchInputs.some(i => i.question === '第二条线索'));
+  assert.equal(task.metadata.waiters.length, 1);
+  await coordinator.processTask(task);
+  assert.equal(f.store.getTask(task.taskKey).status, 'completed');
+  assert.equal(coordinator.knowledgeFor('测试梗').confidence, 'high');
+  assert.equal(coordinator.gate({ term: '测试梗', waiter }).action, 'use');
+  const deliveries = f.store.ensureOpen().prepare('select count(*) as n from video_learning_deliveries').get().n;
+  await coordinator.processTask(f.store.getTask(task.taskKey));
+  assert.equal(f.store.ensureOpen().prepare('select count(*) as n from video_learning_deliveries').get().n, deliveries);
+});
+
+test('空语义选择不强行套旧梗；搜索命中数不能替代证据判断', async t => {
+  const f = fixture(t);await f.learner.run(f.task);
+  const chatClient = { isConfigured: true, complete: async () => JSON.stringify({ term: null }) };
+  assert.equal(await recallMeme({ store: f.memory, chatClient, text: '测试梗同名人物是我同学，别玩梗' }), null);
+  const assessment = await assessMemeResearch({ chatClient, term: '未知梗', question: '这是啥', sources: rows });
+  assert.equal(assessment.needsResearch, true);
+});
+
+test('同平台只有实际观看且独立审核确认的两个一手来源才能互证', () => {
+  const sources = rows.map((r, i) => ({ id: i + 1, text: r.description, url: `https://www.bilibili.com/video/${i}`,
+    domain: 'bilibili.com', researchObservation: true }));
+  assert.equal(validateWebMemeReview(draft, review, sources).confidence, 'medium');
+  assert.equal(validateWebMemeReview(draft, { ...review, independentVideoSources: [1, 2] }, sources).confidence, 'high');
+  assert.notEqual(validateWebMemeReview(draft, { ...review, independentVideoSources: [1, 2] },
+    sources.map(s => ({ ...s, researchObservation: false }))).confidence, 'high');
+});
+
+test('续查任务已送达回执跨重启去重，不把待核实记忆当成学会', async t => {
+  const f = fixture(t);
+  const payload = { persistentResearch: true, waiterKey: 'private:1:2', text: '继续查' };
+  const delivery = f.store.enqueueDelivery(f.task.taskKey, 'failure', payload);
+  assert.ok(delivery.deliveryId);
+  f.store.completeDelivery(delivery.deliveryId);
+  assert.equal(f.store.getDelivery(delivery.deliveryId).status, 'sent');
+  assert.equal(f.store.enqueueDelivery(f.task.taskKey, 'failure', payload).deliveryId, delivery.deliveryId);
+  f.store.updateTask(f.task.taskKey, { status: 'completed', result: { found: true,
+    entry: { term: '测试梗', confidence: 'medium', meaning: '还只是一个猜测' } } });
+  const coordinator = new VideoLearningCoordinator({ store: f.store, memeKnowledge: f.memory });
+  assert.equal(coordinator.knowledgeFor('测试梗'), null);
+});

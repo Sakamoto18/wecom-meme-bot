@@ -10,10 +10,22 @@ from browser_asr_worker import worker as asr_worker
 
 WATCH_SLOTS = asyncio.Semaphore(1)
 QUEUE_SECONDS = 45
+SETUP_COMMAND_SECONDS = 20
 
 
 class WatchBusyError(ValueError):
     pass
+
+
+class WatchSetupError(ValueError):
+    pass
+
+
+async def setup_command(operation, stage):
+    try:
+        return await asyncio.wait_for(operation, SETUP_COMMAND_SECONDS)
+    except TimeoutError as error:
+        raise WatchSetupError(f'浏览器操作无响应：{stage}') from error
 
 
 VIDEO = 'video, bwp-video'
@@ -106,7 +118,7 @@ async def screenshot_frame(page, session, box=None):
         except Exception as error:
             if attempt or page.is_closed():
                 raise ValueError('截图阶段失败（已重试一次）：' + (str(error) or type(error).__name__)[:180]) from error
-            await page.bring_to_front()
+            await setup_command(page.bring_to_front(), '激活播放页面')
 
 
 async def watch_page(context, url, seconds, disconnected):
@@ -145,9 +157,9 @@ async def _watch_page(context, url, seconds, disconnected):
     stage = '打开网页'
     try:
         async with asyncio.timeout(seconds + 180):
-            page = await context.new_page()
+            page = await setup_command(context.new_page(), '新建页面')
             page._learning_capture_method = 'page-screenshot'
-            await page.set_viewport_size({'width': 960, 'height': 720})
+            await setup_command(page.set_viewport_size({'width': 960, 'height': 720}), '设置页面尺寸')
             async def resources(route):
                 # Video pixels arrive as media, not page images. Decorative
                 # avatars, recommendations and webfonts waste renderer CPU.
@@ -155,11 +167,11 @@ async def _watch_page(context, url, seconds, disconnected):
                     await route.abort()
                 else:
                     await route.continue_()
-            await page.route('**/*', resources)
+            await setup_command(page.route('**/*', resources), '设置页面资源')
             await page.goto(url, wait_until='domcontentloaded', timeout=30000)
             watch_url(page.url)
             await page.locator(VIDEO).first.wait_for(state='attached', timeout=25000)
-            await page.bring_to_front()
+            await setup_command(page.bring_to_front(), '激活播放页面')
             # The website owns playback and streaming. Muting permits autoplay;
             # rendered pixels and optional tab audio are used for learning.
             # Hidden/animating controls failed actionability checks despite a
@@ -201,16 +213,16 @@ async def _watch_page(context, url, seconds, disconnected):
               const v = document.querySelector('video, bwp-video');
               return v?.readyState >= 2 && Number.isFinite(v.duration);
             }""", timeout=15000, polling=250)
-            metadata = await page.evaluate("""() => {
+            metadata = await setup_command(page.evaluate("""() => {
               const d = window.__INITIAL_STATE__?.videoData || {};
               return {bvid: d.bvid || location.pathname.match(/BV[0-9A-Za-z]{10}/)?.[0],
                 aid: d.aid || 0, cid: d.cid || 0, title: document.querySelector('h1')?.innerText || document.title,
                 description: document.querySelector('.basic-desc-info')?.innerText || d.desc || ''};
-            }""")
+            }"""), '读取视频信息')
             source_url = page.url
-            state = await page.evaluate(STATE)
+            state = await setup_command(page.evaluate(STATE), '读取播放状态')
             asr_worker.warmup()
-            session = await context.new_cdp_session(page)
+            session = await setup_command(context.new_cdp_session(page), '建立截图会话')
             stage = '截图预热'
             await screenshot_frame(page, session)
             # Ignore account watch history: only reset once at the beginning.

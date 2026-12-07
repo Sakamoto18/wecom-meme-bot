@@ -1368,6 +1368,7 @@ export async function createQqRuntime() {
   });
   const videoLearning = parseBoolean(process.env.QQ_VIDEO_LEARNING_ENABLED, true)
     ? new VideoLearningCoordinator({
+      webSearch: webSearchEnabled ? usageTracker.wrapWebSearch(webSearch) : null,
       limits: {
         dailyTasks: parsePositiveInteger(process.env.QQ_VIDEO_LEARNING_DAILY_TASKS) ?? 20,
         dailyMaterialSeconds: parsePositiveInteger(process.env.QQ_VIDEO_LEARNING_DAILY_SECONDS) ?? 4800,

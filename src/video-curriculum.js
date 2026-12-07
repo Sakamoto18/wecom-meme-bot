@@ -99,6 +99,8 @@ export class VideoCurriculum {
     try {
       if (!await this.refreshHead(state, save)) return;
       while (run.items.length < videoLimit && run.seconds < this.dailySeconds - 20) {
+        // Yield between videos so an addressed question does not wait for the whole daily batch.
+        if (this.store.nextQueuedTask({ excludeTopicPrefix: `curriculum:${this.mid}:` })) { save(); return; }
         if (!state.queue.length) {
           // At most three pages per day; duplicate BV IDs never become work.
           if ((run.pages ?? 0) >= 3) break;
