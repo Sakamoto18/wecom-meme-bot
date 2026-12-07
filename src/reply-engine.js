@@ -1,5 +1,5 @@
 import { answerRocoQuestion } from './roco-knowledge.js';
-import { selectReplyStyle, replyStylePrompt } from './tieba-style-learning.js';
+import { selectReplyStyle, replyStylePrompt, reviewReplyStyle } from './tieba-style-learning.js';
 import { ASSOCIATION_SCOPE, learnTextAssociation, taughtAssociationPrompt, selectLearnedAssociation, associationTransferPrompt } from './association-learning.js';
 import { REPLY_EXPRESSION_PROMPT, stripReplyActing, hasReplyProcessNarration, removeReplyProcessNarration, hasBrokenReplyParentheses, guardFinalReply } from './reply-expression.js';
 import {
@@ -803,6 +803,25 @@ function buildVideoLearningReminderPrompt(topic, { directLink = false, topicExpl
 }
 
 export async function generateConversationReply(options) {
+  const styleEligible = !options.recordSummary && !options.gameKnowledge && !options.videoLearningRequest
+    && !options.requiredIdentityRole && !options.hasImageContext && !options.imageBlocks?.length
+    && !options.videoBlocks?.length && !options.hasQuotedContent;
+  const selection = styleEligible ? await selectReplyStyle({store:options.tiebaStyleStore,
+    chatClient:options.chatClient,text:String(options.currentQuestion || options.content || ''),
+    history:options.history,turnPlan:options.turnPlan}) : null;
+  const result = await generateConversationReplyDraft({...options,replyStyleSelection:selection});
+  if (!selection || !['model','generated-attack','idle-mention','pure-mention'].includes(result.mode)
+    || result.searchAttempted || result.memeKnowledgeUsed) return result;
+  const checked = await reviewReplyStyle({selection,chatClient:options.chatClient,
+    text:String(options.currentQuestion || options.content || ''),history:options.history,answer:result.answer});
+  const cleaned = removeForbiddenProtectedRoleSentences(
+    redactSensitivePoliticalNames(removeInternalParticipantIds(guardFinalReply(checked.answer))),
+    options.forbiddenProtectedRoleTerms || [],
+  );
+  return {...result,answer:cleaned || result.answer,tiebaStyleId:selection.card.id,tiebaStyleReview:checked.status};
+}
+
+async function generateConversationReplyDraft(options) {
   const {
     content,
     currentQuestion = content,
@@ -861,8 +880,7 @@ export async function generateConversationReply(options) {
     turnPlan = null,
   } = options;
 
-  const learnedReplyStyle = replyStylePrompt(await selectReplyStyle({ store:options.tiebaStyleStore,
-    chatClient, text:String(currentQuestion || content || ''), history, turnPlan }));
+  const learnedReplyStyle = replyStylePrompt(options.replyStyleSelection);
   if (options.gameKnowledge && !recordSummary && !videoLearningRequest) {
     return answerRocoQuestion({ knowledge: options.gameKnowledge, chatClient,
       query: currentQuestion || content, history, personaContext, priorityPersonaContext,

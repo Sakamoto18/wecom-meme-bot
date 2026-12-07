@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
 export const TIEBA_FORUMS = ['抗压背锅', '孙笑川'];
+export const STYLE_VERSION = 2;
 const hash = value => createHash('sha256').update(value).digest('hex');
 export class TiebaStyleStore {
   constructor({ databaseFilePath, now = Date.now }) {
@@ -31,8 +32,12 @@ export class TiebaStyleStore {
         id TEXT PRIMARY KEY, comment TEXT NOT NULL, digest TEXT NOT NULL, forum TEXT NOT NULL,
         thread TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS tieba_card_forum ON tieba_cards(forum,created);
+      CREATE INDEX IF NOT EXISTS tieba_card_comment ON tieba_cards(comment);
       CREATE TABLE IF NOT EXISTS tieba_terms (term TEXT PRIMARY KEY, body TEXT NOT NULL, updated INTEGER NOT NULL);
     `);
+    if (!this.db.prepare('PRAGMA table_info(tieba_comments)').all().some(c => c.name === 'learning_version')) {
+      this.db.exec('ALTER TABLE tieba_comments ADD COLUMN learning_version INTEGER NOT NULL DEFAULT 1');
+    }
     return this.db;
   }
   transaction(fn) {
@@ -95,23 +100,32 @@ export class TiebaStyleStore {
     this.open().prepare('UPDATE tieba_threads SET failures=?,error=?,due=? WHERE id=?')
       .run(attempts, String(reason).slice(0,300), this.now() + Math.min(24 * 3600_000, 600_000 * 2 ** Math.min(attempts,8)), task.id);
   }
-  learningBatch(limit = 36) {
+  learningBatch(limit = 12) {
     // Separate the forums during extraction: otherwise the model repeatedly
     // picks the first forum's eight examples and silently discards the other.
+    const pending = `context_known=1 AND (digest<>learned OR learning_version<${STYLE_VERSION})`;
     const next = this.state('learningNextForum',0);
     const forum = [TIEBA_FORUMS[next],TIEBA_FORUMS[1-next]].find(value => this.open()
-      .prepare('SELECT 1 FROM tieba_comments WHERE forum=? AND digest<>learned AND context_known=1 LIMIT 1').get(value));
+      .prepare(`SELECT 1 FROM tieba_comments WHERE forum=? AND ${pending} LIMIT 1`).get(value));
     if (!forum) return [];
-    return this.open().prepare(`WITH pending AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY thread ORDER BY fetched,id) AS n
-      FROM tieba_comments WHERE forum=? AND digest<>learned AND context_known=1)
-      SELECT * FROM pending ORDER BY n,fetched,id LIMIT ?`).all(forum,limit);
+    // Revisit admitted legacy cards before expanding the library. Raw comments
+    // and old cards remain available for audit/rollback; only v2 is served.
+    return this.open().prepare(`WITH pending AS (SELECT *,
+      EXISTS(SELECT 1 FROM tieba_cards WHERE comment=tieba_comments.id) AS revisit,
+      ROW_NUMBER() OVER(PARTITION BY thread ORDER BY fetched,id) AS n
+      FROM tieba_comments WHERE forum=? AND ${pending})
+      SELECT * FROM pending ORDER BY revisit DESC,n,fetched,id LIMIT ?`).all(forum,limit);
   }
   saveLearning(batch, cards) {
     this.transaction(() => {
+      const current = batch.filter(row => this.db.prepare('SELECT digest FROM tieba_comments WHERE id=?').get(row.id)?.digest === row.digest);
+      for (const row of current) this.db.prepare("DELETE FROM tieba_cards WHERE comment=? AND json_extract(body,'$.schemaVersion')=?")
+        .run(row.id,STYLE_VERSION);
       for (const c of cards) {
         const source = batch.find(row => row.id === c.commentId);
         if (!source) throw new Error('unknown learning evidence');
-        const id = hash(JSON.stringify([source.id, source.digest, c.mechanism])).slice(0,24);
+        if (!current.includes(source)) continue; // Edited while model calls were in flight.
+        const id = hash(JSON.stringify([source.id, source.digest, STYLE_VERSION, c.mechanism])).slice(0,24);
         const body = { ...c, id, forum: source.forum, thread: source.thread,
           context: source.context, reply: source.text, url: `https://tieba.baidu.com/p/${source.thread}?pid=${source.id}` };
         this.db.prepare('INSERT OR REPLACE INTO tieba_cards VALUES(?,?,?,?,?,?,?)')
@@ -119,24 +133,32 @@ export class TiebaStyleStore {
         for (const term of c.terms || []) this.db.prepare('INSERT OR REPLACE INTO tieba_terms VALUES(?,?,?)')
           .run(term.term, JSON.stringify({ ...term, exampleId:id }), this.now());
       }
-      for (const row of batch) this.db.prepare('UPDATE tieba_comments SET learned=? WHERE id=? AND digest=?')
-        .run(row.digest, row.id, row.digest);
+      for (const row of current) this.db.prepare('UPDATE tieba_comments SET learned=?,learning_version=? WHERE id=? AND digest=?')
+        .run(row.digest, STYLE_VERSION, row.id, row.digest);
       if (batch.length) this.setState('learningNextForum',1-TIEBA_FORUMS.indexOf(batch[0].forum));
     });
   }
   candidates(limit = 64) {
-    // Scene matching happens in the model. This shortlist balances both forums
-    // and independent source threads, without any query-word matching.
+    // Balanced audit/API examples only. Runtime recall uses catalogue().
     return this.open().prepare(`WITH ranked AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY thread ORDER BY created DESC,id) AS n
-      FROM tieba_cards WHERE digest=(SELECT digest FROM tieba_comments WHERE id=comment)),
+      FROM tieba_cards WHERE json_extract(body,'$.schemaVersion')=${STYLE_VERSION}
+        AND digest=(SELECT digest FROM tieba_comments WHERE id=comment)),
       balanced AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY forum ORDER BY n,created DESC,id) AS f FROM ranked)
       SELECT body FROM balanced ORDER BY f,forum LIMIT ?`).all(limit).map(r => JSON.parse(r.body));
+  }
+  catalogue() {
+    // Full reviewed library, stable ordering for model prompt caching. No
+    // recency/topic/keyword gate can hide an older reply mechanism.
+    return this.open().prepare(`SELECT body FROM tieba_cards WHERE json_extract(body,'$.schemaVersion')=?
+      AND digest=(SELECT digest FROM tieba_comments WHERE id=comment) ORDER BY id`)
+      .all(STYLE_VERSION).map(r => JSON.parse(r.body));
   }
   vocabulary(limit = 30) {
     return this.open().prepare(`SELECT t.term,t.body,COUNT(DISTINCT c.thread) threads,
       COUNT(DISTINCT c.text) distinctReplies,COUNT(*) occurrences
       FROM tieba_terms t JOIN tieba_comments c ON instr(c.text,t.term)>0
-      WHERE EXISTS(SELECT 1 FROM tieba_cards k WHERE k.id=json_extract(t.body,'$.exampleId'))
+      WHERE EXISTS(SELECT 1 FROM tieba_cards k WHERE k.id=json_extract(t.body,'$.exampleId')
+        AND json_extract(k.body,'$.schemaVersion')=${STYLE_VERSION})
       GROUP BY t.term ORDER BY threads DESC,distinctReplies DESC,t.updated DESC LIMIT ?`)
       .all(limit).map(({body,...row}) => ({ ...JSON.parse(body), ...row, countType:'literal substring occurrences',
         recurrent:row.threads >= 3 && row.distinctReplies >= 3 }));
@@ -146,10 +168,15 @@ export class TiebaStyleStore {
     return { forums:TIEBA_FORUMS.map(forum => ({ forum,
       ...db.prepare(`SELECT COUNT(*) threads,SUM(fetched>0) fetched,SUM(failures>0) failed,
         SUM(coverage IN ('partial','restricted')) incomplete FROM tieba_threads WHERE forum=?`).get(forum),
-      ...db.prepare('SELECT COUNT(*) comments,SUM(digest<>learned AND context_known=1) pending,SUM(context_known=0) unresolved FROM tieba_comments WHERE forum=?').get(forum),
-      cards:db.prepare('SELECT COUNT(*) n FROM tieba_cards WHERE forum=?').get(forum).n,
+      ...db.prepare(`SELECT COUNT(*) comments,
+        SUM((digest<>learned OR learning_version<${STYLE_VERSION}) AND context_known=1) pending,
+        SUM(digest=learned AND learning_version<${STYLE_VERSION} AND context_known=1) relearningPending,
+        SUM(context_known=0) unresolved FROM tieba_comments WHERE forum=?`).get(forum),
+      cards:db.prepare("SELECT COUNT(*) n FROM tieba_cards WHERE forum=? AND json_extract(body,'$.schemaVersion')=?").get(forum,STYLE_VERSION).n,
+      legacyPending:db.prepare(`SELECT COUNT(*) n FROM tieba_comments WHERE forum=? AND context_known=1
+        AND learning_version<? AND EXISTS(SELECT 1 FROM tieba_cards WHERE comment=tieba_comments.id)`).get(forum,STYLE_VERSION).n,
       cursors:this.state(`crawl:${forum}`),
-    })), lastRun:this.state('lastRun'), learning:this.state('learning'), coverage:'observed public replies; not full-forum coverage' };
+    })), styleVersion:STYLE_VERSION, lastRun:this.state('lastRun'), learning:this.state('learning'), coverage:'observed public replies; not full-forum coverage' };
   }
   close() { this.db?.close(); this.db = null; }
 }
