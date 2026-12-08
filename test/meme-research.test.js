@@ -32,6 +32,7 @@ function fixture(t) {
   t.after(() => { for (const c of closables) c.close(); rmSync(dir, { recursive: true, force: true }); });
   const calls = [], searches = [];
   const client = { isConfigured: true, async complete(_h, input, o) {
+    if (o.usageSource === 'meme-research-assess') return JSON.stringify({ kind: 'meme', needsResearch: true, term: '测试梗' });
     calls.push({ input: JSON.parse(input), source: o.usageSource });
     if (o.usageSource.endsWith('-plan')) return JSON.stringify({ queries: [calls.filter(c => c.source.endsWith('-plan')).length === 1 ? '测试梗 倒放线索' : '测试梗 忍术二创机制'], videoQuery: '倒放忍术' });
     if (o.usageSource.endsWith('-pick-video')) return JSON.stringify({ bvid: 'BV1aa411c7xx' });
@@ -79,7 +80,8 @@ test('不足的证据会用于下一轮换查询，不把用户说法入库', as
 
 test('格式错误与断网保留进度，重启继续；每天预算限制重试，线索不升级为事实', async t => {
   const f = fixture(t);
-  f.client.complete = async () => 'bad json';
+  f.client.complete = async (_h, _i, o) => o.usageSource === 'meme-research-assess'
+    ? JSON.stringify({ kind: 'meme', needsResearch: true, term: '测试梗' }) : 'bad json';
   let out = await f.learner.run(f.task);
   assert.equal(out.pending, true); assert.equal(f.memory.lookupExact('测试梗'), null);
   assert.ok(f.store.getProgress(`meme-research:${f.task.taskKey}`).error);
@@ -122,7 +124,7 @@ test('空语义选择不强行套旧梗；搜索命中数不能替代证据判�
   const chatClient = { isConfigured: true, complete: async () => JSON.stringify({ term: null }) };
   assert.equal(await recallMeme({ store: f.memory, chatClient, text: '测试梗同名人物是我同学，别玩梗' }), null);
   const assessment = await assessMemeResearch({ chatClient, term: '未知梗', question: '这是啥', sources: rows });
-  assert.equal(assessment.needsResearch, true);
+  assert.equal(assessment.needsResearch, false); assert.equal(assessment.kind, 'unclear');
 });
 
 test('同平台只有实际观看且独立审核确认的两个一手来源才能互证', () => {
@@ -146,4 +148,19 @@ test('续查任务已送达回执跨重启去重，不把待核实记忆当成�
     entry: { term: '测试梗', confidence: 'medium', meaning: '还只是一个猜测' } } });
   const coordinator = new VideoLearningCoordinator({ store: f.store, memeKnowledge: f.memory });
   assert.equal(coordinator.knowledgeFor('测试梗'), null);
+});
+
+test('历史误入队的游戏配置改走事实回答，完成后不伪造已学梗条目', async t => {
+  const f = fixture(t);
+  f.learner.chatClient = { async complete(_h, _i, o) {
+    if (o.usageSource === 'meme-research-assess') return '{"kind":"fact","needsResearch":false,"term":"测试角色"}';
+    if (o.usageSource === 'knowledge-coverage') return '{"sufficient":true}';
+    if (o.usageSource === 'knowledge-review') return '{"supported":true}';
+    return '{"answer":"按已经查明的机制选择礼装。","sourceIds":[]}';
+  } };
+  const outcome = await f.learner.run(f.task);
+  assert.equal(outcome.pending, false); assert.equal(outcome.resolution.checked, true);
+  assert.equal(outcome.entry, undefined);
+  assert.equal(f.memory.lookup('测试梗'), null);
+  assert.equal(f.store.getProgress(`meme-research:${f.task.taskKey}`).resolution.answer, outcome.resolution.answer);
 });

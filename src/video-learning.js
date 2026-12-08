@@ -56,7 +56,7 @@ const DIRECT_SEGMENT_PROMPT = [
 const CATCHUP_PROMPT = [
   '下面是 QQ 群最近 24 小时的聊天记录，每行前面是匿名发言人编号。',
   '找出群友在用、但不是常用词的网络梗、黑话、谐音梗或圈内说法，要至少两个不同的人用过或者反复出现。',
-  '只要公共网络梗：不要人名、群友外号、群内私事、普通词语、新闻事件、品牌或游戏名本身。',
+  '只要公共网络梗：不要人名、群友外号、群内私事、普通词语、新闻事件、品牌或游戏名本身。群友已说明的局部谐音/错字/临时替换、看上下文就能懂的现编玩笑不进入联网补课；游戏角色技能、礼装配置等普通攻略问题也不列为梗选题。',
   '严格只输出 JSON：{"memes":[{"term":"梗原文","count":出现次数,"speakers":不同发言人数,"why":"一句话说明为什么像梗"}]}，最多 8 个，按出现次数排序；没有就返回空数组。',
 ].join('\n');
 
@@ -760,7 +760,8 @@ export class VideoLearningCoordinator {
     const entry = outcome.entry || outcome.state?.entry;
     const updated = this.store.updateTask(task.taskKey, {
       status: outcome.pending || changed ? 'queued' : 'completed', metadata,
-      result: { found: Boolean(entry), entry: entry || null, research: true,
+      result: { found: Boolean(entry || outcome.resolution?.checked), entry: entry || null, research: true,
+        resolution: outcome.resolution || null,
         videoComplete: outcome.state?.videoComplete === true,
         materialSeconds: (Number(latest.result?.materialSeconds) || 0) + (outcome.materialSeconds || 0),
         uncertainties: outcome.state?.uncertainties || [] },
@@ -768,10 +769,11 @@ export class VideoLearningCoordinator {
     });
     // Deliver once per waiter; retries must not repeatedly send "still learning".
     const notified = new Set(latest.metadata.researchNotified || []);
-    const waiters = (updated.metadata.waiters || []).filter(w => !notified.has(`${entry ? 'result' : 'pending'}:${w.key}`));
+    const resultReady = Boolean(entry || outcome.resolution?.checked);
+    const waiters = (updated.metadata.waiters || []).filter(w => !notified.has(`${resultReady ? 'result' : 'pending'}:${w.key}`));
     if (waiters.length) {
-      await this.notifyWaiters({ ...updated, metadata: { ...updated.metadata, waiters } }, entry ? 'result' : 'failure', entry);
-      for (const w of waiters) notified.add(`${entry ? 'result' : 'pending'}:${w.key}`);
+      await this.notifyWaiters({ ...updated, metadata: { ...updated.metadata, waiters } }, resultReady ? 'result' : 'failure', entry);
+      for (const w of waiters) notified.add(`${resultReady ? 'result' : 'pending'}:${w.key}`);
       const fresh = this.store.getTask(task.taskKey);
       this.store.updateTask(task.taskKey, { metadata: { ...fresh.metadata, researchNotified: [...notified] } });
     }
@@ -1161,6 +1163,7 @@ export class VideoLearningCoordinator {
   }
 
   async composeReply(task, waiter, entry) {
+    if (task.result?.resolution?.answer) return task.result.resolution.answer;
     const topic = entry?.term || task.topic;
     const question = waiter.question || task.question;
     const instruction = entry

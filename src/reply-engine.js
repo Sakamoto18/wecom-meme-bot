@@ -1,4 +1,6 @@
 import { assessMemeResearch } from './meme-research.js';
+import { CHARACTER_FOUNDATION } from './character-foundation.js';
+import { answerKnowledgeQuestion } from './knowledge-answer.js';
 import { recallMeme, reviewMemeUse } from './meme-recall.js';
 import { answerRocoQuestion } from './roco-knowledge.js';
 import { selectReplyStyle, replyStylePrompt, reviewReplyStyle } from './tieba-style-learning.js';
@@ -805,13 +807,14 @@ function buildVideoLearningReminderPrompt(topic, { directLink = false, topicExpl
 }
 
 export async function generateConversationReply(options) {
-  const styleEligible = !options.recordSummary && !options.gameKnowledge && !options.videoLearningRequest
+  const factualTask = options.turnPlan?.knowledgeKind === 'fact';
+  const styleEligible = !factualTask && !options.recordSummary && !options.gameKnowledge && !options.videoLearningRequest
     && !options.requiredIdentityRole && !options.hasImageContext && !options.imageBlocks?.length
     && !options.videoBlocks?.length && !options.hasQuotedContent;
   const selection = styleEligible ? await selectReplyStyle({store:options.tiebaStyleStore,
     chatClient:options.chatClient,text:String(options.currentQuestion || options.content || ''),
     history:options.history,turnPlan:options.turnPlan}) : null;
-  const recalledMeme = !options.recordSummary && !options.activeReply && !options.passiveImageComment
+  const recalledMeme = !factualTask && !options.recordSummary && !options.activeReply && !options.passiveImageComment
     && !options.videoLearningRequest && !options.gameKnowledge
     ? await recallMeme({ store: options.memeKnowledge, chatClient: options.chatClient,
       text: String(options.currentQuestion || options.content || ''), history: options.history }) : null;
@@ -894,11 +897,44 @@ async function generateConversationReplyDraft(options) {
     turnPlan = null,
   } = options;
 
+  const continueKnowledgeAfterFailure = async resolved => {
+    if (typeof videoLearningGate !== 'function' || !resolved.errors?.length || resolved.evidence?.length
+      || ['persona', 'banter'].includes(resolved.kind)) return;
+    // Transient retrieval failures keep a durable waiter, without requiring
+    // a factual question to become a meme. The worker reclassifies the task.
+    try { await videoLearningGate({ term: String(currentQuestion || content).slice(0, 60),
+      question: currentQuestion || content, researchNeeded: true,
+      researchContext: history.slice(-6), evidenceSources: [] }); } catch { /* preserve honest answer */ }
+  };
+
+  if (turnPlan?.localLanguage?.understood && turnPlan.localLanguage.meaning
+    && !recordSummary && !videoLearningRequest?.directLink) {
+    const resolved = await answerKnowledgeQuestion({ chatClient, question: currentQuestion || content,
+      history, kind: 'banter', webSearchEnabled: false, personaContext, priorityPersonaContext,
+      knowledgeContext: `本轮局部语言理解：${turnPlan.localLanguage.meaning}。只在当前语境使用，不声称全网通用，不编出处，不播报检索或学习状态。` });
+    return { answer: removeInternalParticipantIds(redactSensitivePoliticalNames(
+      removeForbiddenProtectedRoleSentences(resolved.answer, options.forbiddenProtectedRoleTerms || []))),
+      references: [], mode: 'local-language', usedModel: true, searchAttempted: false };
+  }
+
   const learnedReplyStyle = replyStylePrompt(options.replyStyleSelection);
   if (options.gameKnowledge && !recordSummary && !videoLearningRequest) {
     return answerRocoQuestion({ knowledge: options.gameKnowledge, chatClient,
       query: currentQuestion || content, history, personaContext, priorityPersonaContext,
       protectedIdentityContext, groupStyleProvider, webSearch, webSearchEnabled, learnedReplyStyle });
+  }
+
+  if (['persona', 'fact'].includes(turnPlan?.knowledgeKind) && !recordSummary
+    && !activeReply && !passiveImageComment && !hasImageContext && !videoLearningRequest?.directLink) {
+    const resolved = await answerKnowledgeQuestion({ chatClient, webSearch, webSearchEnabled,
+      question: currentQuestion || content, history, kind: turnPlan.knowledgeKind,
+      initialQueries: turnPlan.search?.factQueries || [], personaContext, priorityPersonaContext, knowledgeContext });
+    await continueKnowledgeAfterFailure(resolved);
+    return { answer: removeInternalParticipantIds(redactSensitivePoliticalNames(
+      removeForbiddenProtectedRoleSentences(resolved.answer, options.forbiddenProtectedRoleTerms || []))),
+      references: resolved.references, mode: 'grounded-knowledge', usedModel: true,
+      searchAttempted: resolved.searched.length > 0, knowledgeChecked: resolved.checked,
+      knowledgeKind: resolved.kind };
   }
 
   // The runtime planner is a second opinion, not a replacement for the image
@@ -1125,6 +1161,7 @@ async function generateConversationReplyDraft(options) {
     ...personaPhrasesFromContext(personaContext),
   ]);
   const cachePrefixSystemPrompt = [
+    CHARACTER_FOUNDATION,
     knowledgeContext,
     '【稳定人格能力前缀】保留龙玉涛的嘴欠、反差、文化联想和短句群聊语感；本前缀只提供能力背景，不替当前轮次判断称呼、攻击对象、笑点或回复方式。',
     POLITICAL_NAME_AVOIDANCE_PROMPT,
@@ -2120,9 +2157,25 @@ async function generateConversationReplyDraft(options) {
     && (forcedVideoLearning || plannedCultureSearchRequested || unknownConcept || lyricTemplateMode);
   const researchAssessment = eligibleLearning && !forcedVideoLearning && videoLearningTerm
     ? await assessMemeResearch({ chatClient, question: currentQuestion || content, history,
-      term: videoLearningTerm, sources: exaResults, entry: memeKnowledgeEntry }) : null;
+      term: videoLearningTerm, sources: exaResults, entry: memeKnowledgeEntry, knowledgeContext }) : null;
+  // A nickname/unknown term is not proof of a meme. Ordinary knowledge must
+  // use factual sources and return an answer, not wait for meme-origin proof.
+  if (!forcedVideoLearning && ((researchAssessment && ['fact', 'unclear', 'persona', 'banter'].includes(researchAssessment.kind))
+    || (!recordSummary && !activeReply && !passiveImageComment && ['fact', 'persona'].includes(turnPlan?.knowledgeKind)))) {
+    const resolved = await answerKnowledgeQuestion({ chatClient, webSearch, webSearchEnabled,
+      question: currentQuestion || content, history, sources: exaResults,
+      kind: researchAssessment?.kind || turnPlan?.knowledgeKind || 'fact', initialQueries: researchAssessment?.queries || plannedFactQueries,
+      personaContext, priorityPersonaContext, knowledgeContext });
+    await continueKnowledgeAfterFailure(resolved);
+    return { answer: removeInternalParticipantIds(redactSensitivePoliticalNames(
+      removeForbiddenProtectedRoleSentences(resolved.answer, options.forbiddenProtectedRoleTerms || []))),
+      references: resolved.references, mode: 'grounded-knowledge', usedModel: true,
+      searchAttempted: searchAttempted || resolved.searched.length > 0, searchResult: factSearchResult,
+      knowledgeChecked: resolved.checked, knowledgeKind: resolved.kind };
+  }
   const videoLearning = eligibleLearning
-    && (forcedVideoLearning || researchAssessment?.needsResearch || (researchAssessment && memeKnowledgeEntry?.confidence !== 'high'))
+    && (forcedVideoLearning || researchAssessment?.kind === 'meme'
+      && (researchAssessment.needsResearch || memeKnowledgeEntry?.confidence !== 'high'))
     ? await Promise.resolve(videoLearningGate({
       term: researchAssessment?.term || videoLearningTerm,
       question: currentQuestion || content,

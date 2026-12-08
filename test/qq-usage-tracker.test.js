@@ -993,3 +993,28 @@ test('Exa 搜索把实际使用的 key 序号和失败状态写进用量记录',
     f.close();
   }
 });
+
+test('全部用途费用与总额对平，后台、群聊、Jev、搜索、未知价格与验收不遗漏', async () => {
+  const f = createTracker();
+  try {
+    const client = f.tracker.wrapChatClient({ model: 'deepseek-flash', isConfigured: true,
+      async complete(_h, _i, o) { o.onUsage({ usage: { prompt_tokens: 1000, completion_tokens: 100, prompt_cache_hit_tokens: 800 } }); return 'ok'; } });
+    for (const usageSource of ['tieba-style-extract', 'meme-research-draft', 'video-learning-watch', 'conversation-reply', 'evaluation/test']) {
+      await client.complete([], 'x', { usageSource });
+    }
+    await f.tracker.runWithContext({ groupId: 'g' }, () => client.complete([], 'x', { usageSource: 'conversation-reply' }));
+    f.tracker.recordJevUsage({ source: 'jev-style', model: 'jev-1.14.0', usage: { input_tokens: 1000, output_tokens: 100 }, succeeded: true });
+    for (const info of [{ source: 'meme-research-search', provider: 'exa' }, { source: 'unknown-search' }]) {
+      const id = f.tracker.startSearchCall({ ...info, usageSource: info.source, searchType: 'auto', requestedResults: 4 });
+      f.tracker.finishSearchCall(id, { succeeded: true, resultCount: 1 });
+    }
+    const report = f.tracker.getReport({ allGroups: true });
+    const items = report.costBreakdown.items;
+    assert.ok(items.find(i => i.id === 'tieba').modelCostCny > 0);
+    assert.ok(items.find(i => i.id === 'evaluation').modelCostCny > 0);
+    assert.ok(items.some(i => i.unpricedCalls > 0));
+    assert.equal(items.reduce((n,i) => n + i.llmCalls, 0), 7);
+    assert.ok(Math.abs(items.reduce((n,i) => n + i.totalCostCny, 0) - report.pricing.combined.estimatedCostCny) < 1e-8);
+    assert.equal(report.costBreakdown.totalCostCny, report.pricing.combined.estimatedCostCny);
+  } finally { f.close(); }
+});

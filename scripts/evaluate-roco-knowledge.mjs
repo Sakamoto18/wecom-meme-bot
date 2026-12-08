@@ -14,6 +14,7 @@ const configRoot = opt('--config-root', 'C:/longtu-qq-bot');
 const output = opt('--output', 'roco-eval.json');
 const env = { ...parse(readFileSync(path.join(configRoot,'.env.qq'))),
   ...parse(readFileSync(path.join(configRoot,'.env.windows'))) };
+env.LLM_EVAL_USAGE_DATABASE_FILE ||= path.join(configRoot, 'data/qq-usage.sqlite');
 const client = createEvaluationClient({ env, output,
   systemPrompt:readFileSync(path.join(configRoot,'config/system-prompt.md'),'utf8') });
 const db = new DatabaseSync(path.join(configRoot,'data/qq-persona.sqlite'), {readOnly:true});

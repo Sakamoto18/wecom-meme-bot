@@ -158,6 +158,35 @@ export class QqMemoryStore {
     this.lastMaintenanceAt = 0;
   }
 
+  // A small group-scoped language notebook. All candidates reach the existing
+  // semantic planner; no substring retrieval and no extra model/search calls.
+  getLocalLanguage(groupId) {
+    if (!groupId) return [];
+    const row = this.ensureOpen().prepare('SELECT value FROM qq_memory_metadata WHERE key = ?')
+      .get(`local-language:${groupId}`);
+    let entries;
+    try { entries = JSON.parse(row?.value || '[]'); } catch { return []; }
+    return (Array.isArray(entries) ? entries : []).filter(e => e.at > this.now() - 90 * 86400_000).slice(-48);
+  }
+
+  rememberLocalLanguage(groupId, updates, { text = '', quote = '', messageId = '', userId = '' } = {}) {
+    if (!groupId) return [];
+    const entries = this.getLocalLanguage(groupId);
+    for (const row of (Array.isArray(updates) ? updates : []).slice(0, 2)) {
+      // Exact evidence containment verifies provenance, never decides meaning.
+      if (!['upsert', 'forget'].includes(row?.action) || !row.phrase || !row.evidence
+        || ![text, quote].some(s => String(s).includes(row.evidence))) continue;
+      const index = entries.findIndex(e => e.phrase === row.phrase);
+      if (index >= 0) entries.splice(index, 1);
+      if (row.action === 'upsert' && row.meaning) entries.push({ phrase: row.phrase.slice(0, 60),
+        meaning: row.meaning.slice(0, 240), evidence: row.evidence.slice(0, 500),
+        messageId: String(messageId), userId: String(userId), at: this.now() });
+    }
+    this.ensureOpen().prepare('INSERT INTO qq_memory_metadata(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run(`local-language:${groupId}`, JSON.stringify(entries.slice(-48)));
+    return entries.slice(-48);
+  }
+
   ensureOpen() {
     if (this.database) return this.database;
     if (!this.databaseFilePath) {

@@ -57,12 +57,26 @@ class RenderTests(unittest.TestCase):
         names = {str(i): '很长的群名称📸' * 12 for i in range(30)}
         rows = report_rows(report, names)
         self.assertEqual(len(rows), 36)
-        self.assertEqual(rows[-1]['label'], '私聊 / 未归属群')
+        self.assertEqual(rows[-1]['label'], '私聊 / 后台学习 / 未归属群')
         for row in rows:
             self.assertAlmostEqual(sum(parts(row)), total(row))
         pngs = render_usage_report(report, names)
         self.assertEqual(len(pngs), 3)
         self.assertTrue(all(Image.open(io.BytesIO(png)).height < 2500 for png in pngs))
+
+    def test_cost_panel_includes_every_purpose_on_last_page(self):
+        report = sample()
+        names = {str(i): f'群 {i}' for i in range(20)}
+        plain = render_usage_report(report, names)
+        report['costBreakdown'] = dict(totalCostCny=7, items=[
+            dict(id=str(i), label=label, modelCostCny=.8, searchCostCny=.2,
+                 totalCostCny=1, llmCalls=4, searchCalls=1, tokens=300, unpricedCalls=1)
+            for i, label in enumerate(['贴吧学习与审核','梗研究与续查','视频学习与每日补课',
+                                      '梗与风格召回、选图','知识问答与联网检索','调试验收','聊天、上下文与其他'])])
+        result = render_usage_report(report, names)
+        self.assertEqual(len(result), len(plain))
+        self.assertEqual(Image.open(io.BytesIO(result[0])).height, Image.open(io.BytesIO(plain[0])).height)
+        self.assertEqual(Image.open(io.BytesIO(result[-1])).height - Image.open(io.BytesIO(plain[-1])).height, 136 + 7 * 76)
 
     def test_private_summary_does_not_create_its_own_page_at_group_boundary(self):
         for count, expected in ((0, 1), (12, 1), (24, 2)):

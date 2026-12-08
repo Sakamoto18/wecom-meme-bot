@@ -1,0 +1,32 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { QqMemoryStore } from '../src/qq-memory-store.js';
+import { normalizeTurnPlan, ReplyTurnPlanner } from '../src/reply-turn-planner.js';
+test('群用法持久保存、隔离、纠正/遗忘与来源校验', t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'local-language-'));
+  const opts = { databaseFilePath: path.join(dir, 'memory.sqlite') };
+  let store = new QqMemoryStore(opts);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const update = { action: 'upsert', phrase: '头猪', meaning: '头绪的谐音', evidence: '头猪就是头绪啊' };
+  store.rememberLocalLanguage('g1', [update], { text: '头猪就是头绪啊', messageId: 'm1', userId: 'u1' });
+  store.close(); store = new QqMemoryStore(opts);
+  assert.equal(store.getLocalLanguage('g1')[0].meaning, '头绪的谐音');
+  assert.equal(store.getLocalLanguage('g2').length, 0);
+  store.rememberLocalLanguage('g1', [{ ...update, meaning: '幻觉', evidence: '不存在的原话' }], { text: 'hello' });
+  assert.equal(store.getLocalLanguage('g1')[0].meaning, '头绪的谐音');
+  store.rememberLocalLanguage('g1', [{ ...update, meaning: '本轮另一个用法', evidence: '改个说法' }], { text: '改个说法' });
+  assert.equal(store.getLocalLanguage('g1').length, 1);
+  store.rememberLocalLanguage('g1', [{ ...update, action: 'forget', evidence: '忘了这个叫法' }], { text: '忘了这个叫法' });
+  assert.equal(store.getLocalLanguage('g1').length, 0);
+});
+test('群内候选交给语义规划，保留理解和记忆指令', async () => {
+  const plan = normalizeTurnPlan({ local_language: { understood: true, meaning: '谐音', updates: [{ action: 'upsert', phrase: '头猪', meaning: '头绪', evidence: '头猪就是头绪' }] } });
+  assert.equal(plan.localLanguage.updates.length, 1);
+  let context = '';
+  const planner = new ReplyTurnPlanner({ chatClient: { isConfigured: true, async complete(_h,_i,o) { context = o.sharedContext; return '{}'; } } });
+  await planner.plan({ content: '一点头猪没有', localLanguageEntries: [{ phrase: '头猪', meaning: '头绪' }] });
+  assert.match(context, /头绪/);
+});

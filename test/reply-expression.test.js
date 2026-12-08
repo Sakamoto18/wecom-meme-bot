@@ -61,6 +61,7 @@ for (const scenario of [
     const result = await generateConversationReply({
       ...scenario, modelInput: scenario.content, webSearchEnabled: false,
       chatClient: { isConfigured: true, async complete(_history, _input, options) {
+        if (options.usageSource === 'meme-research-assess') return JSON.stringify({ kind: 'meme', needsResearch: true, term: '测试梗' });
         if (options.usageSource === 'reply-expression-repair') {
           repairs++;
           assert.equal(options.thinking.type, 'disabled');
@@ -117,6 +118,7 @@ for (const scenario of [
         ...scenario, roleplayImmersion, modelInput: scenario.content,
         priorityPersonaContext: '人格补充：可以带一个动作。', webSearchEnabled: false,
         chatClient: { isConfigured: true, async complete(history, input, options) {
+          if (options.usageSource === 'meme-research-assess') return JSON.stringify({ kind: 'meme', needsResearch: true, term: '测试梗' });
           calls.push(options);
           const messages = buildMessages(history, input, options);
           assert.ok(messages.at(-2).content.endsWith(REPLY_EXPRESSION_PROMPT));
@@ -156,6 +158,7 @@ test('纠错重写仍带最终表达约束并清理新生成的动作', async ()
     history: [{ role: 'user', content: '传文件为什么慢？' }, { role: 'assistant', content: oldAnswer }],
     turnPlan: normalizeTurnPlan({ current_task: '解释上传速度', topic_relation: 'correction', speech_act: 'correction_with_banter' }),
     chatClient: { isConfigured: true, async complete(history, input, options) {
+      if (options.usageSource === 'meme-research-assess') return JSON.stringify({ kind: 'meme', needsResearch: true, term: '测试梗' });
       calls.push(options);
       assert.ok(buildMessages(history, input, options).at(-2).content.endsWith(REPLY_EXPRESSION_PROMPT));
       return calls.length === 1 ? oldAnswer : '（扶额）上传要看上行带宽，下载快不代表上传也快。';

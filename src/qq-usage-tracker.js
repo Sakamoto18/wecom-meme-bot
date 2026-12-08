@@ -226,10 +226,13 @@ function serializeCostSummary(summary) {
 function calculateDeepSeekCosts(rows) {
   const total = emptyCostSummary();
   const byGroup = new Map();
+  const bySource = new Map();
   for (const row of rows) {
     const groupId = String(row.groupId ?? '').trim();
     const group = byGroup.get(groupId) ?? emptyCostSummary();
     byGroup.set(groupId, group);
+    const source = bySource.get(row.source) ?? emptyCostSummary();
+    bySource.set(row.source, source);
     const model = String(row.model ?? '').trim();
     const inputTokens = usageNumber(row.inputTokens);
     const cachedInputTokens = Math.min(
@@ -241,7 +244,7 @@ function calculateDeepSeekCosts(rows) {
     const totalTokens = inputTokens + outputTokens;
     const modelPrices = DEEPSEEK_PRICES_CNY.get(model);
     if (!modelPrices) {
-      for (const target of [total, group]) {
+      for (const target of [total, group, source]) {
         target.unpricedCalls += 1;
         target.unpricedTokens += totalTokens;
         if (model) target.models.add(model);
@@ -258,7 +261,7 @@ function calculateDeepSeekCosts(rows) {
     const estimatedCostCny = cachedInputCostCny
       + uncachedInputCostCny
       + outputCostCny;
-    for (const target of [total, group]) {
+    for (const target of [total, group, source]) {
       target.models.add(model);
       target.pricedCalls += 1;
       addCost(target, 'estimatedCostCny', estimatedCostCny);
@@ -270,6 +273,7 @@ function calculateDeepSeekCosts(rows) {
   }
   return {
     total: serializeCostSummary(total),
+    bySource: new Map([...bySource].map(([id, summary]) => [id, serializeCostSummary(summary)])),
     byGroup: new Map([...byGroup].map(([groupId, summary]) => (
       [groupId, serializeCostSummary(summary)]
     ))),
@@ -1432,6 +1436,7 @@ export class QqUsageTracker {
     `).get();
     const costRows = database.prepare(`
       SELECT
+        source,
         group_id AS groupId,
         created_at AS createdAt,
         model,
@@ -1443,11 +1448,13 @@ export class QqUsageTracker {
         AND created_at >= ? AND created_at < ?
     `).all(start, end);
     const costs = calculateDeepSeekCosts(costRows);
-    const searchCosts = calculateSearchCosts(database.prepare(`SELECT group_id AS groupId,
+    const searchRows = database.prepare(`SELECT group_id AS groupId, source,
       estimated_cost_usd AS estimatedCostUsd, estimated_cost_cny AS estimatedCostCny,
       usd_to_cny AS usdToCny, search_billing_status AS searchBillingStatus
       FROM qq_usage_events WHERE kind = 'search' AND allowed = 1 AND search_cache = 0
-      AND created_at >= ? AND created_at < ?`).all(start, end));
+      AND created_at >= ? AND created_at < ?`).all(start, end);
+    const searchCosts = calculateSearchCosts(searchRows);
+    const searchBySource = calculateSearchCosts(searchRows.map(r => ({ ...r, groupId: r.source }))).byGroup;
     const jevRows = database.prepare(`
       SELECT
         group_id AS groupId,
@@ -1666,10 +1673,37 @@ export class QqUsageTracker {
       cachedInputTokens: Number(row.cachedInputTokens || 0),
       totalTokens: Number(row.totalTokens || 0),
       searchCalls: Number(row.searchCalls || 0),
+      ...(costs.bySource.get(row.source) ?? serializeCostSummary(emptyCostSummary())),
+      ...(searchBySource.get(row.source) ?? emptySearchCosts()),
       ...(jevCosts.bySource.get(String(row.source ?? '').trim())
         ?? serializeJevCostSummary(emptyJevCostSummary())),
     }));
     const jevTotals = jevCosts.total;
+    const category = source => {
+      // These are internal stage identifiers, never natural-language routing.
+      if (source.startsWith('evaluation/')) return ['evaluation', '调试验收'];
+      if (['tieba-style-extract','tieba-style-review','tieba-style-blind-review','tieba-style-evidence-repair'].includes(source)) return ['tieba', '贴吧学习与审核'];
+      if (source.startsWith('meme-research-') || source.startsWith('web-meme-learning-')) return ['research', '梗研究与续查'];
+      if (source.startsWith('video-learning-')) return ['video', '视频学习与每日补课'];
+      if (source.startsWith('longtu-semantic-') || source.startsWith('meme-recall') || ['tieba-style-recall','tieba-style-select','association-transfer'].includes(source)) return ['retrieval', '梗与风格召回、选图'];
+      if (source.startsWith('web-search-') || source.startsWith('knowledge-') || source.startsWith('roco-')) return ['knowledge', '知识问答与联网检索'];
+      return ['chat', '聊天、上下文与其他'];
+    };
+    const purposes = new Map();
+    for (const source of sources) {
+      const [id, label] = category(source.source);
+      const item = purposes.get(id) ?? { id, label, modelCostCny: 0, searchCostCny: 0, totalCostCny: 0,
+        llmCalls: 0, searchCalls: 0, tokens: 0, unpricedCalls: 0, sources: [] };
+      item.modelCostCny += source.estimatedCostCny + source.jevEstimatedCostCny;
+      item.searchCostCny += source.searchEstimatedCostCny;
+      item.totalCostCny = item.modelCostCny + item.searchCostCny;
+      item.llmCalls += source.llmCalls + source.jevCalls;
+      item.searchCalls += source.searchCalls;
+      item.tokens += source.totalTokens + source.jevTotalTokens;
+      item.unpricedCalls += source.unpricedCalls + source.jevUnpricedCalls + source.searchUnpricedCalls + source.searchUnknownCalls;
+      item.sources.push(source.source);
+      purposes.set(id, item);
+    }
     return {
       startAt: start,
       endAt: end,
@@ -1733,6 +1767,10 @@ export class QqUsageTracker {
       groups,
       privateUsage,
       sources,
+      costBreakdown: { basis: 'recorded-usage', includesBackground: true, includesSearch: true,
+        totalCostCny: costs.total.estimatedCostCny + jevTotals.jevEstimatedCostCny + searchCosts.total.searchEstimatedCostCny,
+        items: [...purposes.values()].sort((a, b) => b.totalCostCny - a.totalCostCny),
+        note: '含后台无群号任务与已接入记账的验收。按实际 token 和搜索调用估算；平台未对账、外部未记账调用不在此表，未知费用单列。' },
       totals: {
         requests: Number(totals.requests || 0),
         blockedLlmCalls: Number(totals.blockedLlmCalls || 0),

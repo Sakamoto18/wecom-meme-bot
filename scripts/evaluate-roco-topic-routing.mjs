@@ -17,6 +17,7 @@ const root = opt('--config-root', 'C:/longtu-qq-bot');
 const output = opt('--output', 'roco-topic-routing-eval.json');
 const env = nativeEnvironment(root, parse(readFileSync(path.join(root, '.env.qq'))),
   parse(readFileSync(path.join(root, '.env.windows'))), process.env);
+env.LLM_EVAL_USAGE_DATABASE_FILE ||= path.join(root, 'data/qq-usage.sqlite');
 const client = createEvaluationClient({ env, output,
   systemPrompt: readFileSync(path.resolve(root, env.LLM_SYSTEM_PROMPT_FILE || 'config/system-prompt.md'), 'utf8') });
 const search = new LongtuWebSearch({ provider: env.WEB_SEARCH_PROVIDER,

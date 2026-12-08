@@ -30,3 +30,23 @@ test('真实评测拒绝生产密钥，逐轮计量、限制 HTTP 次数，账�
   assert.equal(ledger.trim().split('\n').map(JSON.parse).filter(x => x.kind === 'usage').length, 2);
   assert.throws(() => createEvaluationClient({ output, env }), /EEXIST/);
 });
+
+test('验收预算拒绝未发出的请求，实际两轮费用归入日报验收类别', async t => {
+  const { QqUsageTracker } = await import('../src/qq-usage-tracker.js');
+  const dir = mkdtempSync(path.join(tmpdir(), 'evaluation-meter-'));
+  const file = path.join(dir, 'usage.sqlite');
+  const client = createEvaluationClient({ output: path.join(dir, 'eval.json'), env: {
+    LLM_EVAL_API_KEY: 'evaluation-secret', LLM_EVAL_MAX_REQUESTS: '2', LLM_EVAL_USAGE_DATABASE_FILE: file,
+  }, fetchImpl: async () => Response.json({ usage: { prompt_tokens: 100, completion_tokens: 10 }, choices: [{ message: { content: 'ok' } }] }) });
+  t.after(() => { client.close(); rmSync(dir, { recursive: true, force: true }); });
+  await client.complete([], 'x', { usageSource: 'case' });
+  await client.complete([], 'y', { usageSource: 'case' });
+  await assert.rejects(client.complete([], 'over budget'), /budget exhausted/);
+  const tracker = new QqUsageTracker({ databaseFilePath: file });
+  try {
+    const report = tracker.getReport();
+    assert.equal(report.totals.totalTokens, 220);
+    assert.equal(report.totals.llmCalls, 2);
+    assert.equal(report.costBreakdown.items.find(i => i.id === 'evaluation').llmCalls, 2);
+  } finally { tracker.close(); }
+});

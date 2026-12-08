@@ -18,6 +18,7 @@ const output = path.resolve(option('--output', 'persona-voice-eval.json'));
 const overlay = path.join(configRoot, '.env.windows');
 const env = { ...parse(readFileSync(path.join(configRoot, '.env.qq'))),
   ...(existsSync(overlay) ? parse(readFileSync(overlay)) : {}) };
+env.LLM_EVAL_USAGE_DATABASE_FILE ||= path.join(configRoot, 'data/qq-usage.sqlite');
 const load = (file) => import(pathToFileURL(path.join(root, file)).href);
 const { ReplyTurnPlanner } = await load('src/reply-turn-planner.js');
 const { QqPersonaStore } = await load('src/qq-persona-store.js');

@@ -3973,12 +3973,14 @@ export class QqBotService {
       // branches (commands, repeats, pure character art, record summaries and
       // pure mentions) have already returned above or are explicitly skipped.
       let turnPlan = null;
+      const localLanguageEntries = message.chattype === 'group'
+        ? this.conversationStore.getLocalLanguage?.(message.chatid) || [] : [];
       if (this.replyTurnPlanner?.enabled
         && !recordSummary
         && !options.pureBotMention
         && String(content ?? '').trim()) {
         turnPlan = await this.replyTurnPlanner.plan({
-          content,
+          content, localLanguageEntries,
           currentQuestion: imageQuestion,
           now: Date.now(),
           history,
@@ -3991,6 +3993,12 @@ export class QqBotService {
           imageAnalysis: searchImageAnalysis,
           imageInformationPolicy: searchImageInformationPolicy,
         });
+        if (message.chattype === 'group' && turnPlan?.localLanguage?.updates?.length) {
+          this.conversationStore.rememberLocalLanguage?.(message.chatid, turnPlan.localLanguage.updates, {
+            text: content, quote: extractMessageText(message?.quote), messageId: message.msgid,
+            userId: message.from?.userid,
+          });
+        }
         this.logger.log?.(
           `QQ 回合战术卡：mode=${turnPlan?.mode || 'fallback'}`
           + ` answer=${turnPlan?.answerRequired === false ? 'no' : 'yes'}`
@@ -4147,7 +4155,7 @@ export class QqBotService {
           conversationId,
         }
         : null;
-      const gameKnowledge = !hasImageContext && !recordSummary && !options.videoLearningRequest
+      const gameKnowledge = !turnPlan?.localLanguage?.understood && !hasImageContext && !recordSummary && !options.videoLearningRequest
         ? await this.rocoKnowledge?.retrieve(content, {
           sessionKey: `${conversationId}:${message.from?.userid ?? ''}`,
           quote: extractMessageText(message?.quote), history, chatClient: this.chatClient,

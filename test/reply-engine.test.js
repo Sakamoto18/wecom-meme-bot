@@ -2873,6 +2873,7 @@ test('陌生梗进入视频学习时只回一句去查的提醒，不调用正�
       isConfigured: true,
       async complete(_history, _input, options) {
         calls.push(options);
+        if (options.usageSource === 'meme-research-assess') return JSON.stringify({ kind: 'meme', term: '似了', needsResearch: true });
         return '似了？等我去 B 站翻翻。';
       },
     },
@@ -2994,6 +2995,7 @@ test('视频学过的梗直接作为梗知识用于回答', async () => {
       isConfigured: true,
       async complete(_history, _input, options) {
         calls.push(options);
+        if (options.usageSource === 'meme-research-assess') return JSON.stringify({ kind: 'meme', term: '似了', needsResearch: false });
         return '死了的谐音，装可爱用的。';
       },
     },
@@ -3032,7 +3034,7 @@ function learningTurn({ results = [], gate, assessed = true, reply = '许飞和�
       isConfigured: true,
       async complete(_history, _input, options) {
         calls.push(options);
-        if (options.usageSource === 'meme-research-assess') return JSON.stringify({ term: '许飞 厉娜', needsResearch: assessed });
+        if (options.usageSource === 'meme-research-assess') return JSON.stringify({ kind: 'meme', term: '许飞 厉娜', needsResearch: assessed });
         return options.usageSource === 'video-learning-reminder' ? '行，我去瞅瞅。' : reply;
       },
     },
@@ -3081,6 +3083,7 @@ test('沉浸模式下提醒和改写这类不开思考的调用不带沉浸指�
       isConfigured: true,
       async complete(_history, input, options) {
         inputs.push({ input: String(input), options });
+        if (options.usageSource === 'meme-research-assess') return JSON.stringify({ kind: 'meme', term: '许飞 厉娜', needsResearch: true });
         return '（心想：这俩名字我真没印象，装懂就露馅了，先去看一眼再回来损他。）行，我去瞅瞅这俩到底什么来头。';
       },
     },
