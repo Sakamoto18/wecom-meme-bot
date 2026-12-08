@@ -22,6 +22,7 @@ import {
 } from './longtu-tag-relations.js';
 import { QqMemoryStore } from './qq-memory-store.js';
 import { QqGroupMemory } from './group-memory.js';
+import { createSwitchableChatClient } from './chat-provider-switch.js';
 import { QqPersonaStore } from './qq-persona-store.js';
 import { QqPersonaManager } from './qq-persona-manager.js';
 import { QqBotService } from './qq-service.js';
@@ -910,12 +911,7 @@ export async function createQqRuntime() {
   // every restart by merging the read-only defaults back in.
   const longtuTagRelations = customLongtuTagRelations ?? configuredLongtuTagRelations;
 
-  const chatClient = usageTracker.wrapChatClient(new OpenAICompatibleChatClient({
-    apiKey: process.env.LLM_API_KEY,
-    baseUrl: process.env.LLM_BASE_URL || 'https://api.deepseek.com',
-    model: process.env.LLM_MODEL || 'deepseek-chat',
-    systemPrompt,
-  }));
+  const chatClient = createSwitchableChatClient({ env: process.env, tracker: usageTracker, systemPrompt });
   // A cheap, text-only tactical planner runs before each real generation
   // turn. It restores attack/search/meme routing without re-enabling Jev.
   const replyTurnPlanner = parseBoolean(
@@ -1522,6 +1518,7 @@ export async function startQqApi() {
         ok: true,
         platform: 'qq',
         model_configured: runtime.chatClient.isConfigured,
+        chat_provider_route: runtime.chatClient.route,
         web_search_enabled: runtime.webSearchEnabled,
         web_search_provider: runtime.webSearch.provider,
         web_search_exa_keys: runtime.webSearch.exaKeyPool.getStatus(),
