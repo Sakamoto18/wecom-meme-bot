@@ -45,7 +45,7 @@ test('无法支持的答案不发布，搜索轮次有界', async () => {
 });
 test('群内已解释的谐音直接接话，不访问网页或梗学习队列', async () => {
   const result = await generateConversationReply({ content: '头猪就是头绪啊', currentQuestion: '头猪就是头绪啊',
-    turnPlan: { localLanguage: { understood: true, meaning: '头猪在本轮是头绪的谐音替换' } },
+    turnPlan: { knowledgeKind: 'banter', localLanguage: { understood: true, answersCurrentRequest: true, meaning: '头猪在本轮是头绪的谐音替换' } },
     chatClient: { isConfigured: true, async complete(_h, _i, o) {
       if (o.usageSource === 'knowledge-review') return '{"supported":true}';
       return '{"answer":"行，这回有头猪了。","sourceIds":[]}';

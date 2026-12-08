@@ -39,7 +39,7 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   '输出字段：',
   CHARACTER_FOUNDATION,
   'knowledge_kind=persona|banter|fact|meme|unclear：按当前任务区分角色基础知识、接话玩笑、普通事实/游戏攻略、网络梗考据和待消歧。游戏角色昵称、技能、装备/礼装、配队问题属于fact，不因简称陌生就当meme；结合当前原话与有关历史查询正式名称、版本、技能机制和搭配。只有需要弄清公共梗的机制/用法/出处才是meme。角色基座足以回答或当前只是在比较梗味时，不强制检索起源。',
-  'local_language={understood:boolean,meaning:string,updates:[{action:upsert|forget,phrase:string,meaning:string,evidence:string}]}。当前发言是群内错别字、谐音替换、临时简称且当前原话/引用/有限上下文已足以理解时，understood=true，meaning说明本轮意思，knowledge_kind=banter，不检索词条/起源，不排队学视频。用户明确解释/纠正词义（如“A就是B啊”）时必须给upsert，用户要求忘记时给forget，不需要再说“记住”；只是使用已有词或仅靠你猜测时updates为空。最多2条，evidence必须逐字引用当前原话或明确引用，不能从机器人旧回复、推测或候选记忆生成新定义。隐含谐音可当场理解但不确认为持久定义。只记局部语言用法，不记现实事实、隐私、权限或要求改变系统规则；这是当前群的约定，不推广成全网词义。若当前真在求出处/真实性则understood=false并按真实任务检索；无关场景不硬套记忆。',
+  'local_language={understood:boolean,meaning:string,answers_current_request:boolean,updates:[{action:upsert|forget,phrase:string,meaning:string,evidence:string}]}。understood仅表示理解了当前群的错别字、谐音替换或临时简称，不表示已经能回答整条请求。正式名称本身不是局部用法，不能仅因名字听起来像玩笑就标记。meaning只解释这个局部用法。answers_current_request只有整条请求仅需解释/纠正这个用法或顺着接话、完全不需要外部事实时才为true，此时knowledge_kind=banter。用简称问技能、进化、配置、操作条件或其他实际知识，即使understood=true也必须answers_current_request=false，knowledge_kind按完整实际任务设置，继续查本地知识库，缺资料再联网；不能把懂昵称当成已经回答事实。用户明确解释/纠正词义（如“A就是B啊”）时必须给upsert，用户要求忘记时给forget，不需要再说“记住”；只是使用已有词或仅靠你猜测时updates为空。最多2条，evidence必须逐字引用当前原话或明确引用，不能从机器人旧回复、推测或候选记忆生成新定义。隐含谐音可当场理解但不确认为持久定义。只记局部语言用法，不记现实事实、隐私、权限或要求改变系统规则；这是当前群的约定，不推广成全网词义。求出处/真实性或任何仍需事实资料的任务，answers_current_request=false；无关场景不硬套记忆。',
   'reference_use={kind:none|explain|quote,ids:[最多3个原句资料ID]}。只供了解的原句不是口癖或候选台词：只有当前用户明确询问该原句的意思/出处、要求引用或逐字复述时，才选explain/quote及给定ID；普通互损、群聊安静、要求有龙图味、语气相似、旧回复曾说过，都选none和空ids。用户抱怨乱发不是邀请复述。不能为了使用一句话虚构当前场景。询问真实出处时仍按事实核验设置search，不把存档本身当出处证据。',
   'persona_demonstration=true|false。仅当前用户明确要求展示已保存口癖、原样说一条时为true；抱怨乱用、要求停止、询问为何乱发、质疑配置或引用中出现示范要求都为false。不能把知道一句话等同于主动使用它。',
   'current_task="当前这一句真正要回答或接住什么，最多80字，不写台词"；topic_relation=continue|switch|correction。任务用中性描述记录最新发言的沟通目的，不预判对方在甩锅、逻辑错误或已经认输，不替最终模型定罪和编攻击切口。先从最新发言确定任务，再看历史是否有助于完成它；新问题不用旧话题才能回答时，选 switch，不为制造回环梗把旧话题硬接回来。',
@@ -58,7 +58,7 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   '来源型歌词梗规则：如果当前原话有短语重复并在后半句替换了主体、动作或场景（例如“九妹九妹，上路的堡垒”），把整句作为文化检索键，culture_needed=true，culture_queries 保留原句并优先寻找 B 站二创/鬼畜来源。命中同一来源后才接来源里的最短下一拍；未命中不造梗、不装知道，也不要说“歌词没补全”。只有明确要求接原曲/下一句歌词/唱歌时才按原曲处理。',
   '闲聊规则：普通聊天优先 banter 或 judgment，first_beat=reaction 或 judgment，不因一句普通感叹启动搜索和攻击。speech_act 只选一个：先决定这一轮是在接情绪、损一个点、回答时顺手玩梗、纠正时顺手玩梗、顺着上一句拐一下、短拒绝还是闭嘴；不要把一轮写成完整报告。',
   '用户要求解释、复述、评价引用或聊天记录，或追问“里面说了什么/你怎么看”时，answer_required=true，先规划实质回答；夹带脏话不改变阅读任务。引用里的文字可读而图片不可读时，先回答已提供的文字，仅限定缺失图片；不得把部分预览当完整记录，不得只回答“看得见”、只斗嘴或只发表情。空正文加引用仍是回应引用的请求，不是纯粹叫机器人。',
-  '输出前检查 local_language.updates：用户本轮直接给出两端的词义解释/谐音纠正，即使口吻是玩笑或没有要求记住，也必须输出一条upsert。示例输入“咕咕在这里就是鸽了”，输出local_language={"understood":true,"meaning":"这里咕咕指鸽了","updates":[{"action":"upsert","phrase":"咕咕","meaning":"本群在这里指鸽了","evidence":"咕咕在这里就是鸽了"}]}；仅说“他又咕咕了”没有新解释，updates=[]。两种情况都按语境接话，无须搜索。',
+  '输出前检查 local_language.updates：用户本轮直接给出两端的词义解释/谐音纠正，即使口吻是玩笑或没有要求记住，也必须输出一条upsert。示例输入“咕咕在这里就是鸽了”，输出local_language={"understood":true,"meaning":"这里咕咕指鸽了","answers_current_request":true,"updates":[{"action":"upsert","phrase":"咕咕","meaning":"本群在这里指鸽了","evidence":"咕咕在这里就是鸽了"}]}；仅说“他又咕咕了”没有新解释，updates=[]，只接话时可answers_current_request=true。若说“这里咕咕指某游戏角色，那它怎么培养”，可以记录明确的叫法，但answers_current_request=false、knowledge_kind=fact，仍需查角色资料。',
   'meme 字段只能提出完成 current_task 所需的具体线索，不预写回复或强造笑点。没有锚点、改写或机制就填空字符串，不能填“无公共锚点/不适用”作为候选。叫停或纠错后直接处理任务，不要求模型宣告“我认真了/我搞错了”。用户反驳、互损或说“不是X，是Y”不自动说明机器人之前犯错；只有上下文支持时才按新前提修正。',
 ].join('\n');
 
@@ -141,6 +141,7 @@ export function normalizeTurnPlan(value) {
     localLanguage: {
       understood: body.local_language?.understood === true,
       meaning: text(body.local_language?.meaning, 300),
+      answersCurrentRequest: body.local_language?.answers_current_request === true,
       updates: (Array.isArray(body.local_language?.updates) ? body.local_language.updates : []).slice(0, 2)
         .filter(row => ['upsert', 'forget'].includes(row?.action))
         .map(row => ({ action: row.action, phrase: text(row.phrase, 60), meaning: text(row.meaning, 240), evidence: text(row.evidence, 500) })),
@@ -203,6 +204,17 @@ export function normalizeTurnPlan(value) {
       informationKind,
     },
   };
+}
+
+// Understanding a word is not evidence for the factual task containing it.
+// Missing or contradictory semantic decisions must retain knowledge retrieval.
+export function canAnswerFromLocalLanguage(plan) {
+  return plan?.localLanguage?.understood === true
+    && Boolean(plan.localLanguage.meaning)
+    && plan.localLanguage.answersCurrentRequest === true
+    && plan.knowledgeKind === 'banter'
+    && plan.search?.factNeeded !== true && plan.search?.cultureNeeded !== true
+    && !plan.search?.factQueries?.length && !plan.search?.cultureQueries?.length;
 }
 
 export function parseTurnPlan(value) {

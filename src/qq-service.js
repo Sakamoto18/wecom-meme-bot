@@ -22,6 +22,7 @@ import { generateConversationReply, removeInternalReplyMetadata } from './reply-
 import { shouldRequestDetailedAnswer } from './response-style.js';
 import { guardFinalReply } from './reply-expression.js';
 import { safeLogger, optionalReplyEffect } from './reply-resilience.js';
+import { canAnswerFromLocalLanguage } from './reply-turn-planner.js';
 import {
   isAdminStopCommand,
   isExplicitEngagementEnd,
@@ -4158,11 +4159,16 @@ export class QqBotService {
           conversationId,
         }
         : null;
-      const gameKnowledge = !turnPlan?.localLanguage?.understood && !hasImageContext && !recordSummary && !options.videoLearningRequest
+      const localAnswer = canAnswerFromLocalLanguage(turnPlan);
+      const lookupGameKnowledge = !localAnswer && !hasImageContext && !recordSummary && !options.videoLearningRequest;
+      const gameKnowledge = lookupGameKnowledge
         ? await this.rocoKnowledge?.retrieve(content, {
           sessionKey: `${conversationId}:${message.from?.userid ?? ''}`,
           quote: extractMessageText(message?.quote), history, chatClient: this.chatClient,
         }) : null;
+      this.logger.log(`QQ 知识路由：local_understood=${turnPlan?.localLanguage?.understood ? 'yes' : 'no'}`
+        + `，local_answer=${localAnswer ? 'yes' : 'no'}，game_lookup=${lookupGameKnowledge && this.rocoKnowledge ? 'attempted' : 'skipped'}`
+        + `，selected=${gameKnowledge?.ids?.length ?? 0}，records=${gameKnowledge?.records?.length ?? 0}`);
       const generateReply = (input, blocks) => generateConversationReply({
         gameKnowledge, personaReferences,
         content,

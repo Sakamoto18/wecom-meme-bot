@@ -92,7 +92,7 @@ import {
   repairRelativeDateAnswer,
 } from './relative-time.js';
 import { buildStyleAnchorPrompt, selectStyleAnchors } from './style-anchors.js';
-import { buildTurnPlanPrompt, isConcretePlannerQuery } from './reply-turn-planner.js';
+import { buildTurnPlanPrompt, isConcretePlannerQuery, canAnswerFromLocalLanguage } from './reply-turn-planner.js';
 
 const PURE_MENTION_FALLBACK = '叫我有事？';
 const WEB_SEARCH_TOOL = {
@@ -821,7 +821,7 @@ export async function generateConversationReply(options) {
     && options.personaReferences?.some(row => options.turnPlan.referenceUse.ids?.includes(row.id));
   // These early answer paths do not consume style or meme selections. Do not
   // scan the catalogues only to discard the results in the draft function.
-  const localAnswer = options.turnPlan?.localLanguage?.understood && options.turnPlan.localLanguage.meaning
+  const localAnswer = canAnswerFromLocalLanguage(options.turnPlan)
     && !options.recordSummary && !options.videoLearningRequest?.directLink;
   const personaAnswer = options.turnPlan?.knowledgeKind === 'persona' && !options.recordSummary
     && !options.activeReply && !options.passiveImageComment && !options.hasImageContext
@@ -940,7 +940,7 @@ async function generateConversationReplyDraft(options) {
       mode: 'reference-answer', usedModel: true, references: resolved.references, ...knowledgeSearchMetadata(resolved) };
   }
 
-  if (turnPlan?.localLanguage?.understood && turnPlan.localLanguage.meaning
+  if (canAnswerFromLocalLanguage(turnPlan)
     && !recordSummary && !videoLearningRequest?.directLink) {
     const resolved = await answerKnowledgeQuestion({ chatClient, question: currentQuestion || content,
       history, kind: 'banter', webSearchEnabled: false, personaContext, priorityPersonaContext,
