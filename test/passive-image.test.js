@@ -48,7 +48,7 @@ async function fixture({ low = false, visionFailed = false } = {}) {
 test('密集信息图走 OCR→语义→视觉候选平台→场景检索→人格短评且同图 OCR 只执行一次', async () => {
   const f = await fixture();
   const result = await f.send();
-  assert.equal(result.messages[0].text, answer);
+  assert.equal(result.messages.filter(message => message.type === 'text').map(message => message.text).join(''), answer);
   assert.equal(f.ocrCalls(), 1);
   // 视觉摘要没有固定梗名时，仍用正文场景线索做一次公开语境核对。
   assert.ok(f.searches.length > 0);
@@ -58,7 +58,7 @@ test('密集信息图走 OCR→语义→视觉候选平台→场景检索→人�
   assert.match(prompt.additionalSystemPrompt, /保留会改变含义的主体、关键数字及单位/);
   assert.match(prompt.additionalSystemPrompt, /原帖未核实/);
   assert.deepEqual(prompt.thinking, { type: 'disabled' });
-  assert.match(prompt.stableSystemPrompt, /100～220/);
+  assert.match(prompt.stableSystemPrompt, /只保留影响判断的事实、数字、条件与不确定性/);
   assert.doesNotMatch(prompt.stableSystemPrompt, /只写 1～2 句/);
   const again = await f.send();
   assert.equal(again.messages.length, 0);
@@ -87,7 +87,7 @@ test('明确要求看图时，低 OCR 图片进入视觉筛选而不是直接静
   assert.equal(f.decider.isExplicitQuestion({ text: '看看这幅图片' }), true);
   assert.equal(f.decider.isExplicitQuestion({ text: '这张图的解析是啥' }), true);
   const result = await f.send({ text: '看下这张图，是什么意思' });
-  assert.equal(result.messages[0].text, answer);
+  assert.equal(result.messages.filter(message => message.type === 'text').map(message => message.text).join(''), answer);
   assert.equal(f.ocrCalls(), 1);
   assert.equal(f.calls.filter(call => call.options.usageSource === 'active-image-triage').length, 1);
 });
@@ -115,7 +115,7 @@ test('热聊中的低 OCR 图片进入一次快速视觉筛选，并复用筛选
     { timestamp: now - 500, userId: 'u2', isPeerBot: false },
   ]);
   const result = await f.send({ text: '这个也和刚才讨论的升级有关' });
-  assert.equal(result.messages[0].text, answer);
+  assert.equal(result.messages.filter(message => message.type === 'text').map(message => message.text).join(''), answer);
   assert.equal(f.ocrCalls(), 1);
   assert.equal(f.calls.filter(call => call.options.usageSource === 'active-image-triage').length, 1);
   assert.equal(f.calls.filter(call => call.options.usageSource === 'image-understanding').length, 0);

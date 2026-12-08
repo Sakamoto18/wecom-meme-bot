@@ -7,6 +7,28 @@ export class ChatProviderError extends Error {
 }
 export const CHAT_CONTINUATION = Symbol('chat-continuation');
 
+function invalidResponse(message) {
+  return Object.assign(new ChatProviderError(message), { code: 'invalid_provider_response' });
+}
+
+// Validate a whole batch before invoking any handler. In particular, malformed
+// JSON must never become an empty-argument action with unintended defaults.
+function parseToolCalls(calls, tools, messages) {
+  const names = new Set((tools || []).map(tool => tool.function?.name));
+  const ids = new Set(messages.flatMap(message => (message.tool_calls || []).map(call => call.id)));
+  return calls.map(call => {
+    if (!call || call.type !== 'function' || typeof call.id !== 'string' || !call.id.trim()
+      || ids.has(call.id) || typeof call.function?.name !== 'string' || !names.has(call.function.name)
+      || typeof call.function.arguments !== 'string') throw invalidResponse('大模型返回了无效工具调用');
+    ids.add(call.id);
+    let args;
+    try { args = JSON.parse(call.function.arguments); }
+    catch { throw invalidResponse('大模型返回了无效工具参数'); }
+    if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalidResponse('大模型工具参数必须是对象');
+    return { name: call.function.name, arguments: args, id: call.id };
+  });
+}
+
 export function buildMessages(history = [], userContent, options = {}) {
   return [
     ...(!options.deferSystemPromptAfterSharedContext
@@ -95,10 +117,12 @@ export class OpenAICompatibleChatClient {
     const maxToolRounds = Math.max(0, Number(options.maxToolRounds ?? 2));
     const maxToolCalls = Math.max(0, Number(options.maxToolCalls ?? 3));
     const deadlineAt = Number(options.deadlineAt) || 0;
+    let requestAllowsTools = false;
 
     const send = async (useTools) => {
       const deadlineSoon = deadlineAt > 0 && deadlineAt - Date.now() < 12_000;
       const toolBudgetExhausted = toolRounds >= maxToolRounds || toolCallsUsed >= maxToolCalls;
+      requestAllowsTools = Boolean(tools && useTools && !deadlineSoon && !toolBudgetExhausted && options.toolChoice !== 'none');
       if (tools && useTools && !budgetNoticeAdded && (deadlineSoon || toolBudgetExhausted)) {
         messages.push({
           role: 'system',
@@ -173,17 +197,32 @@ export class OpenAICompatibleChatClient {
           }
           throw error;
         }
-      options.onUsage?.({
-        model: body?.model ?? this.model,
-        usage: body?.usage ?? {},
-      });
-        const message = body?.choices?.[0]?.message;
-        const content = message?.content?.trim();
-        const toolCalls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
-        if (!toolCalls.length || !toolsEnabled) {
+        options.onUsage?.({
+          model: body?.model ?? this.model,
+          usage: body?.usage ?? {},
+        });
+        const choice = body?.choices?.[0];
+        const message = choice?.message;
+        if (!message || typeof message !== 'object' || Array.isArray(message)
+          || (message.content != null && typeof message.content !== 'string')
+          || (message.tool_calls != null && !Array.isArray(message.tool_calls))) {
+          throw invalidResponse('大模型响应字段格式无效');
+        }
+        if (choice.finish_reason != null && !['stop', 'tool_calls'].includes(choice.finish_reason)) {
+          throw invalidResponse('大模型未返回完整回答');
+        }
+        const content = message.content?.trim();
+        const toolCalls = message.tool_calls || [];
+        if (!toolCalls.length) {
+          if (choice.finish_reason === 'tool_calls') throw invalidResponse('大模型缺少工具调用内容');
           if (!content) throw new ChatProviderError('大模型返回了空内容');
+          // Only an explicit validator's ChatProviderError is eligible for
+          // fallback. Accounting/caller exceptions remain caller failures.
+          options.validateResponse?.(content);
           return content;
         }
+        if (!requestAllowsTools) throw invalidResponse('大模型在工具已禁用时返回了工具调用');
+        const parsedCalls = parseToolCalls(toolCalls, tools, messages);
         if (typeof options.onToolCall !== 'function') {
           throw new Error('大模型返回了工具调用，但未配置工具处理器');
         }
@@ -192,39 +231,37 @@ export class OpenAICompatibleChatClient {
           content: message.content ?? '',
           tool_calls: toolCalls,
         });
-        for (const call of toolCalls) {
-          const toolName = String(call?.function?.name ?? '');
-          let toolArgs = {};
-          try {
-            toolArgs = JSON.parse(String(call?.function?.arguments ?? '{}'));
-          } catch {
-            toolArgs = {};
-          }
+        for (const call of parsedCalls) {
           let toolResult;
           if (toolCallsUsed >= maxToolCalls || toolRounds >= maxToolRounds) {
             toolResult = '工具调用预算已用完，请直接使用已有信息回答。';
           } else {
             toolCallsUsed += 1;
             try {
-              toolResult = await options.onToolCall({
-                name: toolName,
-                arguments: toolArgs,
-                id: call?.id,
-              });
+              toolResult = await options.onToolCall(call);
             } catch (error) {
               // A tool failure must never become a failed reply turn.
               toolResult = `工具调用失败：${String(error?.message ?? error)}`;
             }
           }
+          let toolContent;
+          try {
+            toolContent = typeof toolResult === 'string' ? toolResult : JSON.stringify(toolResult ?? '');
+            if (typeof toolContent !== 'string') throw new Error('nonserializable tool result');
+          } catch {
+            // The action already ran. Preserve that fact in the continuation
+            // even when its return value cannot be represented as JSON.
+            toolContent = '工具已执行，但结果无法序列化；不可重复执行该操作，也不能猜测其结果。';
+          }
           messages.push({
             role: 'tool',
-            tool_call_id: call?.id,
-            content: typeof toolResult === 'string' ? toolResult : JSON.stringify(toolResult ?? ''),
+            tool_call_id: call.id,
+            content: toolContent,
           });
         }
         toolRounds += 1;
       }
-      throw new Error('大模型工具调用轮次超限');
+      throw invalidResponse('大模型工具调用轮次超限');
     } catch (error) {
       // Internal, non-enumerable continuation keeps completed tool results and
       // budgets without logging prompts or replaying tool handlers on fallback.

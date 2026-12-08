@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { safeLogger } from './reply-resilience.js';
 import { OpenAICompatibleChatClient, ChatProviderError, CHAT_CONTINUATION, buildMessages } from './chat-client.js';
 
 export const COMMANDCODE_MODEL = 'commandcode-cli/deepseek-v4.1-flash';
@@ -38,6 +39,7 @@ export function httpEligible(history, input, options = {}) {
 export class SwitchableChatClient {
   constructor({ official, trial, httpTrial, routeFile = '', systemPrompt, logger = console }) {
     Object.assign(this, { official, trial, httpTrial, routeFile, systemPrompt, logger });
+    this.logger = safeLogger(logger);
     this.httpCooldownUntil = 0;
     this.httpProbeActive = false;
   }

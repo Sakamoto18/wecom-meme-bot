@@ -1,3 +1,4 @@
+import { normalizeReplyResult } from './reply-resilience.js';
 import { assessMemeResearch } from './meme-research.js';
 import { CHARACTER_FOUNDATION } from './character-foundation.js';
 import { answerKnowledgeQuestion } from './knowledge-answer.js';
@@ -836,7 +837,7 @@ export async function generateConversationReply(options) {
     && !options.videoLearningRequest && !options.gameKnowledge
     ? await recallMeme({ store: options.memeKnowledge, chatClient: options.chatClient,
       text: String(options.currentQuestion || options.content || ''), history: options.history }) : null;
-  let result = await generateConversationReplyDraft({...options, recalledMeme, replyStyleSelection:selection});
+  let result = normalizeReplyResult(await generateConversationReplyDraft({...options, recalledMeme, replyStyleSelection:selection}));
   if (recalledMeme && result.memeKnowledgeUsed && result.answer) {
     const answer = await reviewMemeUse({ chatClient: options.chatClient, entry: recalledMeme,
       text: String(options.currentQuestion || options.content || ''), answer: result.answer });
@@ -853,7 +854,7 @@ export async function generateConversationReply(options) {
     redactSensitivePoliticalNames(removeInternalParticipantIds(guardFinalReply(checked.answer))),
     options.forbiddenProtectedRoleTerms || [],
   );
-  return {...result,answer:cleaned || result.answer,tiebaStyleId:selection.card.id,tiebaStyleReview:checked.status};
+  return normalizeReplyResult({...result,answer:cleaned || result.answer,tiebaStyleId:selection.card.id,tiebaStyleReview:checked.status});
 }
 
 async function generateConversationReplyDraft(options) {

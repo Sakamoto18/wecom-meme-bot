@@ -21,6 +21,7 @@ import { QqUsageLimitError, isDeepSeekPeakTime } from './qq-usage-tracker.js';
 import { generateConversationReply, removeInternalReplyMetadata } from './reply-engine.js';
 import { shouldRequestDetailedAnswer } from './response-style.js';
 import { guardFinalReply } from './reply-expression.js';
+import { safeLogger, optionalReplyEffect } from './reply-resilience.js';
 import {
   isAdminStopCommand,
   isExplicitEngagementEnd,
@@ -1855,6 +1856,7 @@ function imageMessage(meme) {
 export function splitReplyText(value, options = {}) {
   const normalized = String(value ?? '').replace(/\r\n?/g, '\n').trim();
   if (!normalized) return [];
+  if (options.preserveFormatting === true) return [normalized];
   const maxPartCharacters = Math.max(1, Number(options.maxPartCharacters ?? 180));
   const maxParts = Math.max(1, Number(options.maxParts ?? 4));
   const splitSentences = options.splitSentences === true;
@@ -2518,7 +2520,7 @@ export class QqBotService {
       this.identityContextSafetyPrompt,
       buildProtectedIdentityContext(this.protectedRoles),
     ].filter(Boolean).join('\n\n');
-    this.logger = options.logger ?? console;
+    this.logger = safeLogger(options.logger ?? console);
     // 疯狂星期四直接复用公开文案库原文，不让模型改写成泛泛的项目周报。
     // URL 由 qq-api 通过环境变量配置；抓取失败时退回本地同类原文兜底。
     this.crazyThursdayStyleSourceUrl = String(
@@ -4386,7 +4388,8 @@ export class QqBotService {
       }
 
       if (options.followupStale?.()) return { mode: 'superseded', messages: [] };
-      if (generated.mode === 'game-knowledge') this.rocoKnowledge?.remember(gameKnowledge);
+      if (generated.mode === 'game-knowledge') await optionalReplyEffect(this.logger, '游戏知识缓存',
+        () => this.rocoKnowledge?.remember(gameKnowledge));
       // Every generated mode, including game knowledge's early return, must
       // shed the internal history envelope before persistence or QQ splitting.
       if (generated.answer) {
@@ -4397,11 +4400,11 @@ export class QqBotService {
       if (generated.mode === 'learning-pending') {
         this.logger.log(`QQ 对话回复模式：learning-pending，task=${generated.learningTaskKey || '-'}，reminder=${generated.answer ? 'yes' : 'no'}`);
         if (generated.answer) {
-          this.conversationStore.appendExchange(
+          await optionalReplyEffect(this.logger, '学习提醒历史', () => this.conversationStore.appendExchange(
             conversationId,
             buildStoredUserTurn(content, imageAnalysis, message, aliases),
             buildStoredAssistantReply(message, interactionContext, generated.answer),
-          );
+          ));
         }
         return {
           mode: 'learning-pending',
@@ -4410,11 +4413,11 @@ export class QqBotService {
         };
       }
       const answer = generated.answer;
-      this.rememberAbstractAssociationFeedback(
+      await optionalReplyEffect(this.logger, '联想反馈', () => this.rememberAbstractAssociationFeedback(
         conversationId,
         generated.abstractAssociations,
         answer,
-      );
+      ));
       this.logger.log(
         `QQ 对话回复模式：${generated.mode}`
         + `，thinking=${Boolean(generated.thinkingEnabled)}`
@@ -4442,34 +4445,28 @@ export class QqBotService {
           + ` rule_route=${generated.mode === 'generated-attack' ? 'attack' : 'normal'}`,
         );
       }
-      this.conversationStore.appendExchange(
+      await optionalReplyEffect(this.logger, '对话历史', () => this.conversationStore.appendExchange(
         conversationId,
         buildStoredUserTurn(content, imageAnalysis, message, aliases),
         buildStoredAssistantReply(message, interactionContext, answer),
-      );
-      try {
-        this.groupMemory?.recordOwnReply?.({
+      ));
+      await optionalReplyEffect(this.logger, '群话题自回复', () => this.groupMemory?.recordOwnReply?.({
           groupId: message.chattype === 'group' ? message.chatid : '',
           topicId: options.topicContext?.topicId || null,
           text: answer,
           messageId: `bot:${message.chatid || conversationId}:${message.msgid || this.now()}`,
-        });
-      } catch (error) {
-        this.logger.warn(
-          `QQ 群话题自回复回写失败：group=${message.chatid || '-'}`
-          + ` error=${error.message}`,
-        );
-      }
+      }));
       if (this.backgroundSummariesEnabled(
         message.chattype === 'group' ? message.chatid : '',
       )) {
-        this.scheduleMemorySummary(conversationId);
+        void optionalReplyEffect(this.logger, '会话摘要调度', () => this.scheduleMemorySummary(conversationId));
       }
       // 普通闲聊按完整句子拆成几条更像群友接话；代码块和列表仍保持单条，
       // 避免把结构化内容切碎。阈值保持在一整句以上，不退回碎片式发言。
       const structuredReply = /```|(?:^|\n)\s*(?:[-*]|\d+\.)\s/u.test(answer)
         || shouldRequestDetailedAnswer(content);
       const messages = splitReplyText(answer, {
+        preserveFormatting: structuredReply,
         splitSentences: !structuredReply,
         splitLineBreaks: !structuredReply,
         splitClauses: false,
@@ -4574,10 +4571,9 @@ export class QqBotService {
   }
 
   scheduleMemorySummary(conversationId) {
-    if (this.usageTracker?.costControl?.enabled) {
-      return this.usageTracker.costControl.run('proactive', () => this.scheduleMemorySummaryCore(conversationId));
-    }
-    return this.scheduleMemorySummaryCore(conversationId);
+    return optionalReplyEffect(this.logger, '会话摘要', () => this.usageTracker?.costControl?.enabled
+      ? this.usageTracker.costControl.run('proactive', () => this.scheduleMemorySummaryCore(conversationId))
+      : this.scheduleMemorySummaryCore(conversationId));
   }
 
   scheduleMemorySummaryCore(conversationId) {
@@ -4600,18 +4596,18 @@ export class QqBotService {
       ),
     );
     if (summaryTask) {
-      void summaryTask.then((updated) => {
+      return Promise.resolve(summaryTask).then((updated) => {
         if (updated) this.logger.log(`QQ 会话滚动摘要已更新：${conversationId}`);
+        return updated;
       });
     }
     return summaryTask;
   }
 
   scheduleMemberMemorySummary(groupId, userId) {
-    if (this.usageTracker?.costControl?.enabled) {
-      return this.usageTracker.costControl.run('proactive', () => this.scheduleMemberMemorySummaryCore(groupId, userId));
-    }
-    return this.scheduleMemberMemorySummaryCore(groupId, userId);
+    return optionalReplyEffect(this.logger, '群成员摘要', () => this.usageTracker?.costControl?.enabled
+      ? this.usageTracker.costControl.run('proactive', () => this.scheduleMemberMemorySummaryCore(groupId, userId))
+      : this.scheduleMemberMemorySummaryCore(groupId, userId));
   }
 
   scheduleMemberMemorySummaryCore(groupId, userId) {
@@ -4635,10 +4631,11 @@ export class QqBotService {
       ),
     );
     if (summaryTask) {
-      void summaryTask.then((updated) => {
+      return Promise.resolve(summaryTask).then((updated) => {
         if (updated) {
           this.logger.log(`QQ 群成员持久画像已更新：${groupId}/${userId}`);
         }
+        return updated;
       });
     }
     return summaryTask;
