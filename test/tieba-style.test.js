@@ -274,3 +274,18 @@ test('盲审看不到提炼解释，拒绝普通直答后不再用草稿说服�
     assert.equal(result.cards,0);assert.equal(reviewed,false);
   }finally{f.close();}
 });
+
+test('后台费用额度耗尽仍保留采集和待学评论，不标记学会', async () => {
+  const f=fixture();try {
+    add(f.store);
+    let calls=0;
+    const learner=new TiebaStyleLearner({store:f.store,chatClient:{isConfigured:true,async complete(){calls++;}},requestGapMs:0,
+      costControl:{async run(){return {ran:false,reason:'background-budget',retryAt:12345};}},
+      fetchImpl:async()=>{throw Error('provider offline');}});
+    const report=await learner.pass();
+    assert.equal(calls,0);
+    assert.equal(report.budgetWait.reason,'background-budget');
+    assert.equal(f.store.learningBatch().length,1);
+    assert.equal(f.store.catalogue().length,0);
+  }finally{f.close();}
+});

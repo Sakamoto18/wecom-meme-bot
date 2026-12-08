@@ -680,6 +680,7 @@ export async function createQqRuntime() {
   const jevConfig = resolveJevConfig();
 
   const usageTracker = new QqUsageTracker({
+    costControl: { monthlyTargetCny: parsePositiveNumber(process.env.QQ_MONTHLY_COST_TARGET_CNY) ?? 0 },
     databaseFilePath: path.resolve(
       projectRoot,
       process.env.QQ_USAGE_DATABASE_FILE?.trim() || 'data/qq-usage.sqlite',
@@ -933,6 +934,7 @@ export async function createQqRuntime() {
     process.env.QQ_GROUP_STYLE_GROUPS,
   );
   const groupMemory = new QqGroupMemory({
+    costControl: usageTracker.costControl,
     databaseFilePath: path.resolve(
       projectRoot,
       process.env.QQ_GROUP_MEMORY_DATABASE_FILE?.trim() || 'data/qq-group-memory.sqlite',
@@ -1368,6 +1370,7 @@ export async function createQqRuntime() {
   });
   const videoLearning = parseBoolean(process.env.QQ_VIDEO_LEARNING_ENABLED, true)
     ? new VideoLearningCoordinator({
+      costControl: usageTracker.costControl,
       webSearch: webSearchEnabled ? usageTracker.wrapWebSearch(webSearch) : null,
       limits: {
         dailyTasks: parsePositiveInteger(process.env.QQ_VIDEO_LEARNING_DAILY_TASKS) ?? 20,
@@ -1417,7 +1420,7 @@ export async function createQqRuntime() {
     })
     : null;
   service.videoLearning = videoLearning;
-  const tiebaStyleLearner = tiebaStyleStore ? new TiebaStyleLearner({ store:tiebaStyleStore, chatClient,
+  const tiebaStyleLearner = tiebaStyleStore ? new TiebaStyleLearner({ store:tiebaStyleStore, chatClient, costControl:usageTracker.costControl,
     providerUrl:process.env.QQ_TIEBA_PROVIDER_URL?.trim() || 'http://127.0.0.1:9001',
     intervalMs:Math.max(300_000,parsePositiveInteger(process.env.QQ_TIEBA_INTERVAL_MS) || 1200_000),
     pagesPerForum:Math.min(20,parsePositiveInteger(process.env.QQ_TIEBA_PAGES_PER_FORUM) || 6),

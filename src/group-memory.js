@@ -295,6 +295,7 @@ export class QqGroupMemory {
       }
     }
     this.chatClient = options.chatClient ?? null;
+    this.costControl = options.costControl ?? null;
     this.logger = options.logger ?? console;
     this.now = options.now ?? Date.now;
     this.topicIdleMs = Number(options.topicIdleMs ?? DEFAULT_TOPIC_IDLE_MS);
@@ -1014,6 +1015,12 @@ export class QqGroupMemory {
   }
 
   async summarizeTopic(topicId) {
+    if (!this.costControl?.enabled) return this.summarizeTopicCore(topicId);
+    const outcome = await this.costControl.run('proactive', () => this.summarizeTopicCore(topicId));
+    return outcome.ran ? outcome.value : false;
+  }
+
+  async summarizeTopicCore(topicId) {
     if (!this.chatClient || this.pendingSummaries.has(topicId)) return false;
     const database = this.ensureOpen();
     const topic = database.prepare(`
@@ -1405,6 +1412,12 @@ export class QqGroupMemory {
   }
 
   async refreshStyleProfile(groupId) {
+    if (!this.costControl?.enabled) return this.refreshStyleProfileCore(groupId);
+    const outcome = await this.costControl.run('proactive', () => this.refreshStyleProfileCore(groupId));
+    return outcome.ran ? outcome.value : false;
+  }
+
+  async refreshStyleProfileCore(groupId) {
     if (!this.rebuildStyleProfile(groupId)) return false;
     const profile = this.loadStyleProfile(groupId);
     if (!profile) return false;

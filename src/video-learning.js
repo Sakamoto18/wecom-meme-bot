@@ -168,6 +168,7 @@ function waiterKey(waiter = {}) {
 export class VideoLearningCoordinator {
   constructor(options = {}) {
     this.store = options.store;
+    this.costControl = options.costControl ?? null;
     this.chatClient = options.chatClient;
     this.memeKnowledge = options.memeKnowledge ?? null;
     this.memeCorpus = options.memeCorpus ?? null;
@@ -355,7 +356,7 @@ export class VideoLearningCoordinator {
     const inputs = task.metadata?.researchInputs || [];
     const newInput = question && !inputs.some(i => i.question === clean(question, 1200));
     this.store.updateTask(task.taskKey, { metadata: { ...task.metadata,
-      research: Boolean(this.research),
+      research: Boolean(this.research), costDemandPending: true, watchRetryAt: 0,
       evidenceSources: evidenceSources.length ? evidenceSources.slice(0, 8) : task.metadata?.evidenceSources || [],
       ...(newInput ? { researchInputs: [...inputs, { question: clean(question, 1200),
         context: researchContext.slice(-6) }].slice(-8), watchRetryAt: 0 } : {}),
@@ -393,6 +394,7 @@ export class VideoLearningCoordinator {
       metadata: {
         waiters: [],
         directLink: true,
+        costDemandPending: true,
         topicExplicit: false,
         preferredUrl: url,
         preferredBvid: bvid,
@@ -402,7 +404,7 @@ export class VideoLearningCoordinator {
     const sameChat = waiters.some((item) => item.chatType === waiter.chatType
       && item.groupId === waiter.groupId && (waiter.chatType === 'group' || item.userId === waiter.userId));
     if (!waiters.some((item) => item.key === entry.key)) {
-      this.store.updateTask(task.taskKey, { metadata: { ...task.metadata, waiters: [...waiters, entry] } });
+      this.store.updateTask(task.taskKey, { metadata: { ...task.metadata, costDemandPending: true, watchRetryAt: 0, waiters: [...waiters, entry] } });
     }
     this.logger.log?.(`视频学梗：${joined ? '加入' : '新建'}指定链接任务 bvid=${bvid || '-'} task=${task.taskKey}`);
     void this.tick();
@@ -575,7 +577,7 @@ export class VideoLearningCoordinator {
         run.items.push({
           term: item.term,
           source: item.source,
-          status: done?.status === 'completed' ? 'learned' : 'failed',
+          status: done?.status === 'completed' ? 'learned' : done?.metadata?.budgetWait ? 'queued' : 'failed',
           meaning: clean(done?.result?.entry?.meaning, 120),
           error: clean(done?.error, 80),
           seconds: Number(done?.result?.materialSeconds) || 0,
@@ -616,7 +618,10 @@ export class VideoLearningCoordinator {
       // On-demand learning goes first; catch-up runs once the queue is empty.
       await this.curriculumRetry.tick();
       await this.curriculum.tick();
-      if (this.catchupDue()) await this.runCatchup();
+      if (this.catchupDue() && (!this.costControl || this.costControl.check('video').allowed)) {
+        if (this.costControl) await this.costControl.run('video', () => this.runCatchup());
+        else await this.runCatchup();
+      }
     } catch (error) {
       this.logger.warn?.(`视频学梗调度失败：${error.message}`);
     } finally {
@@ -625,6 +630,27 @@ export class VideoLearningCoordinator {
   }
 
   async processTask(task) {
+    if (Number(task.metadata?.watchRetryAt) > this.now()) return;
+    if (!this.costControl?.enabled) return this.processTaskCore(task);
+    const state = task.metadata?.research ? this.research?.state(task) : null;
+    const firstDemand = task.metadata?.costDemandPending === true
+      || (!task.metadata?.background && !task.metadata?.catchup && !task.metadata?.costAttempted && !state?.passes);
+    const lane = firstDemand ? 'on-demand' : task.metadata?.research ? 'research' : 'video';
+    const outcome = await this.costControl.run(lane, async () => {
+      const fresh = this.store.getTask(task.taskKey) || task;
+      const ready = this.store.updateTask(task.taskKey, { metadata: { ...fresh.metadata,
+        costDemandPending: false, costAttempted: true, budgetWait: null } });
+      return this.processTaskCore(ready);
+    });
+    if (!outcome.ran) {
+      const fresh = this.store.getTask(task.taskKey) || task;
+      this.store.updateTask(task.taskKey, { status: 'queued', metadata: { ...fresh.metadata,
+        watchRetryAt: outcome.retryAt, budgetWait: { reason: outcome.reason, retryAt: outcome.retryAt } } });
+    }
+    return outcome.value;
+  }
+
+  async processTaskCore(task) {
     if (Number(task.metadata?.watchRetryAt) > this.now()) return;
     if (this.research && task.metadata?.research && !task.metadata?.directLink) {
       return this.processResearchTask(task);

@@ -4569,6 +4569,13 @@ export class QqBotService {
   }
 
   scheduleMemorySummary(conversationId) {
+    if (this.usageTracker?.costControl?.enabled) {
+      return this.usageTracker.costControl.run('proactive', () => this.scheduleMemorySummaryCore(conversationId));
+    }
+    return this.scheduleMemorySummaryCore(conversationId);
+  }
+
+  scheduleMemorySummaryCore(conversationId) {
     const summaryTask = this.conversationStore.scheduleSummary?.(
       conversationId,
       async (snapshot) => this.chatClient.complete(
@@ -4592,9 +4599,17 @@ export class QqBotService {
         if (updated) this.logger.log(`QQ 会话滚动摘要已更新：${conversationId}`);
       });
     }
+    return summaryTask;
   }
 
   scheduleMemberMemorySummary(groupId, userId) {
+    if (this.usageTracker?.costControl?.enabled) {
+      return this.usageTracker.costControl.run('proactive', () => this.scheduleMemberMemorySummaryCore(groupId, userId));
+    }
+    return this.scheduleMemberMemorySummaryCore(groupId, userId);
+  }
+
+  scheduleMemberMemorySummaryCore(groupId, userId) {
     const summaryTask = this.conversationStore.scheduleMemberMemory?.(
       groupId,
       userId,
@@ -4621,6 +4636,7 @@ export class QqBotService {
         }
       });
     }
+    return summaryTask;
   }
 
   recordMemberObservation(payload, message) {
@@ -4879,7 +4895,7 @@ export class QqBotService {
     return inferred;
   }
 
-  async observeMessage(payload, message) {
+  async observeMessage(payload, message, { allowModelWork = true } = {}) {
     const conversationId = getConversationId(message);
     const recordedAliases = this.conversationStore.getGroupMemberAliases?.(
       payload.groupId,
@@ -4899,7 +4915,7 @@ export class QqBotService {
       buildModelInput(message, observationContent, aliases),
     ].join('\n');
     this.conversationStore.appendObservation?.(conversationId, modelInput);
-    if (this.backgroundSummariesEnabled(payload.groupId, {
+    if (allowModelWork && this.backgroundSummariesEnabled(payload.groupId, {
       passive: payload.observeOnly,
     })) {
       this.scheduleMemorySummary(conversationId);
@@ -6388,6 +6404,11 @@ export class QqBotService {
       }
     }
     if (payload.observeOnly) {
+      if (this.usageTracker?.costControl?.enabled) {
+        const outcome = await this.usageTracker.costControl.run('proactive',
+          () => this.handleObservedMessage(payload, message, conversationContent));
+        return outcome.ran ? outcome.value : this.observeMessage(payload, message, { allowModelWork: false });
+      }
       return this.handleObservedMessage(payload, message, conversationContent);
     }
 

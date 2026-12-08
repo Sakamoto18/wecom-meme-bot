@@ -3246,3 +3246,17 @@ test('明确询问留存原句可解释或引用，问出处仍能检索', async
     assert.deepEqual(result.references, needsEvidence ? ['https://example.com/quote'] : []);
   }
 });
+
+test('已确定的局部用法与人格答案不执行随后会丢弃的全库召回', async () => {
+  for (const turnPlan of [normalizeTurnPlan({knowledge_kind:'persona'}), normalizeTurnPlan({knowledge_kind:'banter',local_language:{understood:true,meaning:'头猪是头绪的谐音'}})]) {
+    const calls=[];
+    const result=await generateConversationReply({content:'这题有头猪吗',turnPlan,webSearchEnabled:false,
+      tiebaStyleStore:{catalogue(){assert.fail('早返回路径不能扫风格库');}},
+      memeKnowledge:{recallCatalogue(){assert.fail('早返回路径不能扫梗库');}},
+      chatClient:{isConfigured:true,async complete(h,i,o){calls.push(o.usageSource);
+        return o.usageSource==='knowledge-review' ? '{"supported":true}' : '{"answer":"先看题目给了什么条件。","sourceIds":[]}';}},
+    });
+    assert.equal(result.answer,'先看题目给了什么条件。');
+    assert.deepEqual(calls,['knowledge-answer','knowledge-review']);
+  }
+});

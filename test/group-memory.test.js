@@ -20,6 +20,35 @@ function memberId(userId) {
   return createHash('sha256').update(String(userId)).digest('hex').slice(0, 6);
 }
 
+test('预算暂停独立话题摘要与语气卡，保留原记录并可恢复整理', async () => {
+  await withTemporaryDirectory(async directory => {
+    let allowed = false, calls = 0;
+    const { memory } = createMemory(directory, {
+      costControl: { enabled: true, async run(lane, task) {
+        assert.equal(lane, 'proactive');
+        return allowed ? { ran: true, value: await task() } : { ran: false };
+      } },
+      chatClient: { async complete() { calls++;
+        return JSON.stringify({ title: '更新问题', summary: '群友讨论版本更新卡顿。', keywords: ['更新'], status: 'open' });
+      } },
+    });
+    try {
+      const event = memory.recordEvent({ groupId: 'g1', userId: 'u1', messageId: 'budget-memory',
+        text: '版本更新后卡顿，想试试回滚', scheduleSummary: false });
+      const before = memory.ensureOpen().prepare('SELECT * FROM qq_group_topics WHERE id=?').get(event.topicId);
+      assert.equal(await memory.summarizeTopic(event.topicId), false);
+      assert.equal(await memory.refreshStyleProfile('g1'), false);
+      assert.equal(calls, 0);
+      assert.deepEqual(memory.ensureOpen().prepare('SELECT * FROM qq_group_topics WHERE id=?').get(event.topicId), before);
+      assert.equal(memory.ensureOpen().prepare('SELECT count(*) n FROM qq_group_events').get().n, 1);
+      allowed = true;
+      assert.equal(await memory.summarizeTopic(event.topicId), true);
+      assert.equal(calls, 1);
+      assert.match(memory.ensureOpen().prepare('SELECT summary FROM qq_group_topics WHERE id=?').get(event.topicId).summary, /卡顿/);
+    } finally { memory.close(); }
+  });
+});
+
 function createMemory(directory, overrides = {}) {
   let now = 1_000_000;
   const memory = new QqGroupMemory({

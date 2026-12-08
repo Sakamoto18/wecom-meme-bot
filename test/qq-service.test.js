@@ -5389,3 +5389,30 @@ test('自然补学句子走受限分类和真实任务入口，不交给人格�
     assert.equal(requested.length, 1);assert.equal(calls.length, 1);
   }
 });
+
+test('月度节流暂停主动插话但保留旁观记忆，不影响被艾特的入口', async () => {
+  const {service}=createService();
+  const lanes=[],observed=[];
+  service.usageTracker={runWithContext(_context,fn){return fn();},recordRequest(){},
+    costControl:{enabled:true,async run(lane){lanes.push(lane);return {ran:false,reason:'daily-target'};}}};
+  service.handleObservedMessage=async()=>assert.fail('主动插话已暂缓');
+  service.observeMessage=async(payload,message,options)=>{observed.push(options);return {mode:'observed',messages:[]};};
+  const result=await service.handleMessage({message_type:'group',group_id:'cost-g',user_id:'member',bot_user_id:'bot',
+    message_id:'cost-observe',text:'周末出门吃饭',observe_only:true});
+  assert.equal(result.mode,'observed');
+  assert.deepEqual(lanes,['proactive']);
+  assert.deepEqual(observed,[{allowModelWork:false}]);
+});
+
+test('月度节流在写入摘要前拦截会话与成员自动整理', async () => {
+  const { service } = createService();
+  const lanes = [];
+  service.usageTracker = { costControl: { enabled: true, async run(lane) {
+    lanes.push(lane); return { ran: false };
+  } } };
+  service.conversationStore.scheduleSummary = () => assert.fail('不能推进会话整理游标');
+  service.conversationStore.scheduleMemberMemory = () => assert.fail('不能删除尚未整理的成员发言');
+  await service.scheduleMemorySummary('group:g');
+  await service.scheduleMemberMemorySummary('g', 'u');
+  assert.deepEqual(lanes, ['proactive', 'proactive']);
+});

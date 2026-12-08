@@ -127,7 +127,7 @@ export class VideoCurriculumRetry {
           // Deterministic key closes the crash window between creating a task and saving its pointer.
           task = this.store.createOrJoinTask({ taskKey, topicKey: taskKey,
             topic: video.title, question: '学习这个视频中的梗、出处、接法和适用场景',
-            metadata: { waiters: [], background: true, directLink: true, preferredBvid: video.bvid,
+            metadata: { waiters: [], background: true, costDemandPending: true, directLink: true, preferredBvid: video.bvid,
               preferredUrl: `https://www.bilibili.com/video/${video.bvid}`,
               materialLimitSeconds: Math.min(this.c.limits.taskMaterialSeconds, remaining) },
           }).task;

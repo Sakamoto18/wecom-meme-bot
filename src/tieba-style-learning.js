@@ -237,9 +237,9 @@ export async function reviewReplyStyle({selection,chatClient,text,history=[],ans
 }
 
 export class TiebaStyleLearner {
-  constructor({store,chatClient,providerUrl='http://127.0.0.1:9001',intervalMs=20*60_000,
+  constructor({store,chatClient,costControl=null,providerUrl='http://127.0.0.1:9001',intervalMs=20*60_000,
     pagesPerForum=6,learningBatches=8,requestGapMs=5000,fetchImpl=fetch,logger=console}) {
-    Object.assign(this,{store,chatClient,providerUrl,intervalMs,pagesPerForum,learningBatches,requestGapMs,fetchImpl,logger});
+    Object.assign(this,{store,chatClient,costControl,providerUrl,intervalMs,pagesPerForum,learningBatches,requestGapMs,fetchImpl,logger});
   }
   async request(body) {
     if (this.stopped) throw new Error('stopped');
@@ -302,7 +302,12 @@ export class TiebaStyleLearner {
     }
     // Existing collected evidence remains learnable during a source outage.
     for (let i=0;i<this.learningBatches&&!this.stopped;i++) {
-      try {if (!(await learnReplyStyles(this.store,this.chatClient)).comments) break;}
+      try {
+        const run = () => learnReplyStyles(this.store,this.chatClient);
+        const outcome = this.costControl ? await this.costControl.run('tieba', run) : {ran:true,value:await run()};
+        if (!outcome.ran) { report.budgetWait = { reason:outcome.reason, retryAt:outcome.retryAt }; break; }
+        if (!outcome.value.comments) break;
+      }
       catch(error) {this.store.setState('learning',{at:Date.now(),error:error.message});report.errors.push({learning:error.message});break;}
     }
     report.finished=Date.now();this.store.setState('lastRun',report);return report;

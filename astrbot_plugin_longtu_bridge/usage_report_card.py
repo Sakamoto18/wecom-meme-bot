@@ -186,6 +186,12 @@ def render_usage_report(report, names=None):
     if number(report.get('dataAvailableFrom')) > number(report.get('startAt')):
         available = datetime.fromtimestamp(number(report['dataAvailableFrom']) / 1000, TZ)
         notes.append(f'记录始于 {available:%m-%d %H:%M}，本时段数据不完整。')
+    budget = report.get('costBudget') or {}
+    if budget.get('enabled'):
+        notes.append(f"月目标 {money(budget.get('monthlyTargetCny'))} · 本月累计估算 {money(budget.get('monthCny'))} · 剩余 {money(budget.get('monthRemainingCny'))}")
+        notes.append(f"后台日额度 {money(budget.get('backgroundDailyCny'))} · 今日后台 {money(budget.get('backgroundCny'))} · 正常提问优先")
+        if budget.get('optionalPaused'):
+            notes.append('预算节流中：后台学习及主动插话暂缓；正常提问继续，月费可能超过目标。')
     exa = report.get('exaKeys') or {}
     exa_rows = exa_key_lines(exa)
     catchup_title, catchup_rows = catchup_lines(report.get('videoLearningCatchup'))

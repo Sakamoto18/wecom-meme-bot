@@ -1,3 +1,4 @@
+import { QqCostControl, costClassFor } from './qq-cost-control.js';
 import { searchCharge, calculateSearchCosts, emptySearchCosts, EXA_PRICE_SOURCE, EXA_PRICE_VERSION } from './search-pricing.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync } from 'node:fs';
@@ -169,6 +170,7 @@ function normalizeContext(context = {}) {
     messageType: context.messageType === 'private' ? 'private' : 'group',
     largeGroup: context.largeGroup === true,
     source: String(context.source ?? '').trim() || 'unknown',
+    costClass: String(context.costClass || ''),
   };
 }
 
@@ -648,6 +650,7 @@ export class QqUsageTracker {
     this.database = null;
     this.contextStorage = new AsyncLocalStorage();
     this.activityProfileCache = new Map();
+    this.costControl = new QqCostControl(this, options.costControl);
   }
 
   ensureOpen() {
@@ -754,6 +757,7 @@ export class QqUsageTracker {
       );
     }
     for (const [name, definition] of Object.entries({
+      cost_class: "TEXT NOT NULL DEFAULT ''",
       search_type: "TEXT NOT NULL DEFAULT ''",
       search_requested_results: 'INTEGER NOT NULL DEFAULT 0',
       search_billing_status: "TEXT NOT NULL DEFAULT ''",
@@ -776,6 +780,48 @@ export class QqUsageTracker {
 
   currentContext() {
     return this.contextStorage.getStore() ?? normalizeContext();
+  }
+
+  tagCostClass(id, source) {
+    this.costRevision = (this.costRevision || 0) + 1;
+    this.ensureOpen().prepare('UPDATE qq_usage_events SET cost_class = ? WHERE id = ?')
+      .run(costClassFor(String(source || ''), this.currentContext()), id);
+  }
+
+  getCostControlUsage(at = this.now()) {
+    const database = this.ensureOpen();
+    const changes = this.costRevision || 0;
+    const version = database.prepare('PRAGMA data_version').get().data_version;
+    const cacheKey = `${Math.floor(at / 5000)}:${changes}:${version}`;
+    const cacheable = Math.abs(this.now() - at) < 1000;
+    if (cacheable && this.costUsageSnapshot?.key === cacheKey) return this.costUsageSnapshot.value;
+    const d = new Date(at + SHANGHAI_OFFSET_MS);
+    const monthStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) - SHANGHAI_OFFSET_MS;
+    const dayStart = startOfShanghaiDay(at);
+    const rows = this.ensureOpen().prepare(`SELECT kind, source, cost_class AS costClass,
+      group_id AS originalGroup, created_at AS createdAt, model, input_tokens AS inputTokens,
+      output_tokens AS outputTokens, cached_input_tokens AS cachedInputTokens, total_tokens AS totalTokens,
+      estimated_cost_cny AS estimatedCostCny, estimated_cost_usd AS estimatedCostUsd,
+      usd_to_cny AS usdToCny, search_billing_status AS searchBillingStatus, succeeded
+      FROM qq_usage_events WHERE allowed=1 AND kind IN ('llm','search','jev') AND search_cache=0
+      AND created_at>=? AND created_at<=?`).all(monthStart, at).map(row => ({ ...row,
+        groupId: row.createdAt < dayStart ? 'previous-days'
+          : row.costClass || costClassFor(row.source, { groupId: row.originalGroup }) }));
+    const llm = calculateDeepSeekCosts(rows.filter(r => r.kind === 'llm'));
+    const search = calculateSearchCosts(rows.filter(r => r.kind === 'search'));
+    const jev = calculateJevCosts(rows.filter(r => r.kind === 'jev'), this.jevPricing);
+    const byClass = {};
+    for (const [result, field] of [[llm,'estimatedCostCny'],[search,'searchEstimatedCostCny'],[jev,'jevEstimatedCostCny']]) {
+      for (const [lane, value] of result.byGroup) byClass[lane] = (byClass[lane] || 0) + value[field];
+    }
+    const monthCny = Object.values(byClass).reduce((a,b) => a+b, 0);
+    const todayCny = monthCny - (byClass['previous-days'] || 0);
+    delete byClass['previous-days'];
+    const value = { month: d.toISOString().slice(0,7), monthCny, todayCny, byClass,
+      backgroundCny: ['tieba','video','research'].reduce((sum,key) => sum + (byClass[key] || 0), 0),
+      peak: isDeepSeekPeakTime(at), basis: 'recorded-usage-estimate' };
+    if (cacheable) this.costUsageSnapshot = { key: cacheKey, value };
+    return value;
   }
 
   runWithContext(context, task) {
@@ -1182,12 +1228,14 @@ export class QqUsageTracker {
       String(model || '').trim(),
       context.largeGroup ? 1 : 0,
     );
+    this.tagCostClass(result.lastInsertRowid, source);
     this.prune(now);
     return Number(result.lastInsertRowid);
   }
 
   finishLlmCall(reservationId, { usage, succeeded = true } = {}) {
     if (!reservationId) return;
+    this.costRevision = (this.costRevision || 0) + 1;
     const normalizedUsage = usage?.usage ?? usage ?? {};
     const inputTokens = usageNumber(
       normalizedUsage.prompt_tokens ?? normalizedUsage.input_tokens,
@@ -1256,7 +1304,7 @@ export class QqUsageTracker {
       totalTokens,
     }, this.jevPricing);
     const normalizedError = String(error ?? '').trim().slice(0, 300);
-    this.ensureOpen().prepare(`
+    const result = this.ensureOpen().prepare(`
       INSERT INTO qq_usage_events(
         created_at, group_id, user_id, message_type, kind, source, model,
         provider, allowed, succeeded, input_tokens, output_tokens, total_tokens,
@@ -1285,6 +1333,7 @@ export class QqUsageTracker {
       context.largeGroup ? 1 : 0,
       normalizedError,
     );
+    this.tagCostClass(result.lastInsertRowid, source);
     this.prune();
   }
 
@@ -1342,11 +1391,13 @@ export class QqUsageTracker {
       search_price_version = ?, search_key_number = ? WHERE id = ?`).run(provider, searchType,
       usageNumber(requestedResults), this.searchUsdToCny, EXA_PRICE_VERSION,
       usageNumber(keyNumber), result.lastInsertRowid);
+    this.tagCostClass(result.lastInsertRowid, source);
     return Number(result.lastInsertRowid);
   }
 
   finishSearchCall(reservationId, { resultCount, succeeded = true, costDollars, errorStatus = 0 } = {}) {
     if (!reservationId) return;
+    this.costRevision = (this.costRevision || 0) + 1;
     const database = this.ensureOpen();
     const row = database.prepare(`SELECT provider, search_type AS searchType,
       search_requested_results AS requestedResults, usd_to_cny AS usdToCny
@@ -1767,6 +1818,7 @@ export class QqUsageTracker {
       groups,
       privateUsage,
       sources,
+      costBudget: this.costControl.status(Math.min(now, end - 1)),
       costBreakdown: { basis: 'recorded-usage', includesBackground: true, includesSearch: true,
         totalCostCny: costs.total.estimatedCostCny + jevTotals.jevEstimatedCostCny + searchCosts.total.searchEstimatedCostCny,
         items: [...purposes.values()].sort((a, b) => b.totalCostCny - a.totalCostCny),

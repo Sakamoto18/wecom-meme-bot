@@ -807,7 +807,14 @@ function buildVideoLearningReminderPrompt(topic, { directLink = false, topicExpl
 export async function generateConversationReply(options) {
   const referenceTask = ['explain', 'quote'].includes(options.turnPlan?.referenceUse?.kind)
     && options.personaReferences?.some(row => options.turnPlan.referenceUse.ids?.includes(row.id));
-  const factualTask = options.turnPlan?.knowledgeKind === 'fact' || referenceTask;
+  // These early answer paths do not consume style or meme selections. Do not
+  // scan the catalogues only to discard the results in the draft function.
+  const localAnswer = options.turnPlan?.localLanguage?.understood && options.turnPlan.localLanguage.meaning
+    && !options.recordSummary && !options.videoLearningRequest?.directLink;
+  const personaAnswer = options.turnPlan?.knowledgeKind === 'persona' && !options.recordSummary
+    && !options.activeReply && !options.passiveImageComment && !options.hasImageContext
+    && !options.imageBlocks?.length && !options.videoLearningRequest?.directLink;
+  const factualTask = options.turnPlan?.knowledgeKind === 'fact' || personaAnswer || referenceTask || localAnswer;
   const styleEligible = !factualTask && !options.recordSummary && !options.gameKnowledge && !options.videoLearningRequest
     && !options.requiredIdentityRole && !options.hasImageContext && !options.imageBlocks?.length
     && !options.videoBlocks?.length && !options.hasQuotedContent;

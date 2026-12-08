@@ -610,3 +610,21 @@ test('观看空位繁忙有界延后，保留原任务不发送虚假学习失�
     assert.equal(f.store.claimDeliveries().length, 0);
   } finally { f.close(); }
 });
+
+test('预算暂缓后台视频且保留队列，直接请求和新线索仍优先处理', async () => {
+  const f=fixture();try {
+    const lanes=[];
+    f.coordinator.costControl={enabled:true,async run(lane,task){lanes.push(lane);
+      return lane==='on-demand' ? {ran:true,value:await task()} : {ran:false,reason:'background-budget',retryAt:Date.UTC(2026,10,4)};}};
+    let work=0;
+    f.coordinator.processTaskCore=async()=>{work++;};
+    const {task}=f.store.createOrJoinTask({topicKey:'budget',topic:'测试',question:'测试是什么',metadata:{background:true,waiters:[]}});
+    await f.coordinator.processTask(task);
+    const deferred=f.store.getTask(task.taskKey);
+    assert.equal(deferred.status,'queued');assert.equal(work,0);assert.equal(deferred.metadata.budgetWait.reason,'background-budget');
+    f.store.updateTask(task.taskKey,{metadata:{...deferred.metadata,costDemandPending:true,watchRetryAt:0}});
+    await f.coordinator.processTask(f.store.getTask(task.taskKey));
+    assert.equal(work,1);assert.deepEqual(lanes,['video','on-demand']);
+    assert.equal(f.store.getTask(task.taskKey).metadata.budgetWait,null);
+  }finally{f.close();}
+});

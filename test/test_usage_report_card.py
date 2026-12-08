@@ -8,7 +8,7 @@ import unittest
 from datetime import datetime, timedelta, time as datetime_time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 from PIL import Image
 
@@ -41,6 +41,19 @@ class RenderTests(unittest.TestCase):
         row = report_rows(report, {})[0]
         self.assertEqual(row['label'], '官方 QQ 群')
         self.assertNotIn('OPENID', row['displayId'])
+
+    def test_monthly_soft_budget_is_visible_and_preserves_render(self):
+        import astrbot_plugin_longtu_bridge.usage_report_card as card
+        report = sample()
+        report['costBudget'] = dict(enabled=True, monthlyTargetCny=100, monthCny=51.69,
+            monthRemainingCny=48.31, backgroundDailyCny=.62, backgroundCny=8.15, optionalPaused=True)
+        with patch.object(card, 'draw_rich_text', wraps=card.draw_rich_text) as draw:
+            pages = render_usage_report(report)
+        Image.open(io.BytesIO(pages[0])).verify()
+        text = '\n'.join(str(call.args[2]) for call in draw.call_args_list)
+        self.assertIn('100.00', text)
+        self.assertIn('51.69', text)
+        self.assertIn('正常提问继续', text)
 
     def test_png_and_empty_report(self):
         for report in (sample(), {}):
