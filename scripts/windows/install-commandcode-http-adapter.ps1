@@ -9,7 +9,7 @@ $utf8=[Text.UTF8Encoding]::new($false)
 $settingsPath="$Root\config\http-adapter.json"
 if(!(Test-Path $settingsPath)) {
  function New-Token { $bytes=New-Object byte[] 32;[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes);return [Convert]::ToBase64String($bytes) }
- $settings=@{port=8796;token=(New-Token);evalToken=(New-Token);maxRequests=0;maxInflight=2;timeoutMs=25000;idleMs=12000;
+ $settings=@{port=8796;token=(New-Token);evalToken=(New-Token);maxRequests=0;productionMaxRequestsPerDay=0;maxInflight=2;timeoutMs=25000;idleMs=12000;
   workDir="$Root\work";ledger="$Root\data\http-usage.jsonl";
   credentialFile="$Root\config\commandcode-http.key";evalCredentialFile="$Root\config\commandcode-eval.key"}
  [IO.File]::WriteAllText($settingsPath,($settings|ConvertTo-Json),$utf8)

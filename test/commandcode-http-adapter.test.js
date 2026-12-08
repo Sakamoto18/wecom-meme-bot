@@ -138,6 +138,39 @@ test('空闲超时有界、单次尝试，不泄漏响应内容', async () => {
   assert.equal(calls, 1);
 });
 
+test('上游限额与 Retry-After 保留，HTTP 200 中的结构化限额也能识别', async () => {
+  await assert.rejects(requestUpstream({ body: body(), apiKey: 'secret', ...wireOptions, fetchImpl: async () =>
+    new Response('private', { status: 429, headers: { 'Retry-After': '7200' } }) }),
+  error => error.status === 429 && error.retryAfterSeconds === 7200 && !error.message.includes('private'));
+  for (const status of [401, 402, 403, 429]) {
+    assert.throws(() => createCollector().consume({ type: 'error', error: JSON.stringify({ status, message: 'private' }) }),
+      error => error.status === status && !error.message.includes('private'));
+  }
+});
+
+test('正式日限额与评测累计限额分开；重启保留已用次数，次日正式配额恢复', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'http-daily-budget-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settings = { token: 'p'.repeat(40), evalToken: 'e'.repeat(40), credentialFile: path.join(dir, 'prod.key'), evalCredentialFile: path.join(dir, 'eval.key'),
+    ledger: path.join(dir, 'ledger.jsonl'), workDir: dir, maxRequests: 1, productionMaxRequestsPerDay: 1, maxInflight: 1, timeoutMs: 25000, idleMs: 12000 };
+  writeFileSync(settings.credentialFile, 'prod-key'); writeFileSync(settings.evalCredentialFile, 'eval-key');
+  writeFileSync(settings.ledger, JSON.stringify({ kind: 'start', at: '2026-12-08T01:00:00Z', credentialKind: 'evaluation' }) + '\n');
+  let time = new Date('2026-12-08T23:59:00Z'), calls = 0;
+  const adapter = createHttpAdapter({ settings, now: () => time, upstream: async () => { calls++; throw Error('simulated failure'); } });
+  adapter.server.listen(0, '127.0.0.1'); await once(adapter.server, 'listening');
+  t.after(() => { adapter.server.closeAllConnections(); adapter.server.close(); });
+  const url = `http://127.0.0.1:${adapter.server.address().port}/v1/chat/completions`;
+  const send = key => fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: JSON.stringify(body()) });
+  assert.equal(adapter.state().evaluationReady, false); assert.equal(adapter.state().ready, true);
+  assert.equal((await send(settings.evalToken)).status, 503); assert.equal(calls, 0);
+  assert.equal((await send(settings.token)).status, 500); assert.equal(calls, 1);
+  const blocked = await send(settings.token); assert.equal(blocked.status, 429); assert.equal(blocked.headers.get('retry-after'), '60');
+  const resumed = createHttpAdapter({ settings, now: () => time });
+  assert.equal(resumed.state().ready, false); assert.equal(resumed.state().attempts, 2);
+  time = new Date('2026-12-09T00:00:01Z');
+  assert.equal(resumed.state().ready, true); assert.equal(resumed.state().evaluationReady, false);
+  assert.equal((await send(settings.token)).status, 500); assert.equal(calls, 2);
+});
+
 test('服务鉴权、前置校验、独立评测凭证、并发拒绝、持久次数和失败记账', async t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'http-adapter-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const settings = { token: 'p'.repeat(40), evalToken: 'e'.repeat(40), credentialFile: path.join(dir, 'prod.key'), evalCredentialFile: path.join(dir, 'eval.key'),

@@ -5,6 +5,7 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 export class ChatProviderError extends Error {
   constructor(message, options) { super(message, options); this.name = 'ChatProviderError'; }
 }
+export const CHAT_CONTINUATION = Symbol('chat-continuation');
 
 export function buildMessages(history = [], userContent, options = {}) {
   return [
@@ -79,17 +80,18 @@ export class OpenAICompatibleChatClient {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
-    const messages = buildMessages(history, userContent, {
+    const resume = options[CHAT_CONTINUATION];
+    const messages = resume ? structuredClone(resume.messages) : buildMessages(history, userContent, {
       ...options,
       systemPrompt: options.systemPrompt ?? this.systemPrompt,
     });
     const tools = Array.isArray(options.tools) && options.tools.length > 0
       ? options.tools
       : null;
-    let toolsEnabled = Boolean(tools);
-    let toolRounds = 0;
-    let toolCallsUsed = 0;
-    let budgetNoticeAdded = false;
+    let toolsEnabled = Boolean(tools) && (resume?.toolsEnabled ?? true);
+    let toolRounds = resume?.toolRounds ?? 0;
+    let toolCallsUsed = resume?.toolCallsUsed ?? 0;
+    let budgetNoticeAdded = resume?.budgetNoticeAdded ?? false;
     const maxToolRounds = Math.max(0, Number(options.maxToolRounds ?? 2));
     const maxToolCalls = Math.max(0, Number(options.maxToolCalls ?? 3));
     const deadlineAt = Number(options.deadlineAt) || 0;
@@ -134,16 +136,21 @@ export class OpenAICompatibleChatClient {
       }
 
       if (!response.ok) {
-        let detail = '';
+        let detail = '', code;
         try {
           const body = await response.json();
           detail = body?.error?.message ? `：${body.error.message}` : '';
+          code = body?.error?.code;
         } catch {
           // 非 JSON 错误页不写入日志，避免泄露上游信息。
         }
         const error = new ChatProviderError(`大模型请求失败（HTTP ${response.status}）${detail}`);
         error.status = response.status;
         error.detail = detail;
+        if (typeof code === 'string' && /^[a-z0-9_]{1,80}$/.test(code)) error.code = code;
+        const retry = response.headers.get('retry-after');
+        const retryMs = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
+        if (Number.isFinite(retryMs) && retryMs > 0) error.retryAfterMs = Math.min(retryMs, 7 * 86400_000);
         throw error;
       }
 
@@ -152,7 +159,7 @@ export class OpenAICompatibleChatClient {
     };
 
     try {
-      for (let round = 0; round <= maxToolRounds; round += 1) {
+      for (let round = toolRounds; round <= maxToolRounds; round += 1) {
         let body;
         try {
           body = await send(toolsEnabled);
@@ -219,6 +226,11 @@ export class OpenAICompatibleChatClient {
       }
       throw new Error('大模型工具调用轮次超限');
     } catch (error) {
+      // Internal, non-enumerable continuation keeps completed tool results and
+      // budgets without logging prompts or replaying tool handlers on fallback.
+      if (error instanceof ChatProviderError) Object.defineProperty(error, CHAT_CONTINUATION, {
+        value: { messages: structuredClone(messages), toolRounds, toolCallsUsed, toolsEnabled, budgetNoticeAdded },
+      });
       if (error.name === 'AbortError') {
         throw new Error(`大模型请求超时（${timeoutMs}ms）`);
       }

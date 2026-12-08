@@ -26,7 +26,7 @@ test('切换命令要求真实验收项与服务就绪，拒绝失败/过期报�
   const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
   const envFile = path.join(dir, 'adapter.env'), routeFile = path.join(dir, 'route.json'), reportFile = path.join(dir, 'report.json');
   writeFileSync(envFile, `QQ_LLM_ROUTE_FILE='${routeFile}'\nCOMMANDCODE_HTTP_BASE_URL=${baseUrl}\nCOMMANDCODE_HTTP_TOKEN=local-test-token\n`);
-  const run = mode => exec(process.execPath, [script, mode, envFile, reportFile], { timeout: 10000 });
+  const run = (mode, ...extra) => exec(process.execPath, [script, mode, envFile, reportFile, ...extra], { timeout: 10000 });
   const report = { schema: 'commandcode-http-trial-v1', at: Date.now(), baseUrl, passed: true, billingVerified: true,
     checks: [{ name: 'json-persona-and-format', passed: true }, { name: 'tool-evidence-roundtrip', passed: true }], usage: { requests: 2 } };
   await run('official'); assert.equal(reads, 0);
@@ -47,6 +47,17 @@ test('切换命令要求真实验收项与服务就绪，拒绝失败/过期报�
   }
   await run('commandcode-http-trial');
   assert.equal(JSON.parse(readFileSync(routeFile, 'utf8')).mode, 'commandcode-http-trial');
+  const incomplete = { ...report, passed: false, checks: [{ name: 'json-persona-and-format', passed: false }, report.checks[1]] };
+  writeFileSync(reportFile, JSON.stringify(incomplete));
+  await run('commandcode-http-trial', '--accept-incomplete-quality');
+  const approved = JSON.parse(readFileSync(routeFile, 'utf8'));
+  assert.equal(approved.validated, false); assert.equal(approved.userApprovedTrial, true);
+  assert.deepEqual(approved.pendingChecks, ['json-persona-and-format']);
+  assert.deepEqual(JSON.parse(readFileSync(reportFile, 'utf8')), incomplete);
+  for (const patch of [{ billingVerified: false }, { checks: [incomplete.checks[0], { name: 'tool-evidence-roundtrip', passed: false }] }]) {
+    writeFileSync(reportFile, JSON.stringify({ ...incomplete, ...patch }));
+    await assert.rejects(run('commandcode-http-trial', '--accept-incomplete-quality'));
+  }
   server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
   await run('official');
   assert.equal(JSON.parse(readFileSync(routeFile, 'utf8')).mode, 'official');

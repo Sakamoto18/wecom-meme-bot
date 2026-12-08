@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SwitchableChatClient, createSwitchableChatClient } from '../src/chat-provider-switch.js';
+import { SwitchableChatClient, createSwitchableChatClient, httpCooldownMs } from '../src/chat-provider-switch.js';
 import { QqUsageTracker, UsageTrackedChatClient } from '../src/qq-usage-tracker.js';
 import { ChatProviderError, OpenAICompatibleChatClient } from '../src/chat-client.js';
 
@@ -131,4 +131,53 @@ test('内部账本在预留或结算时报错，也不能触发官方收费请�
     await assert.rejects(client.complete([], 'question'), /ledger .* failed/);
     assert.equal(httpCalls, phase === 'start' ? 0 : 1); assert.equal(officialCalls, 0);
   }
+});
+
+test('Go 工具调用后限额，官方从已有结果续答，工具不重复且两家分别记账', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'http-continuation-'));
+  const tracker = new QqUsageTracker({ databaseFilePath: path.join(dir, 'usage.sqlite') });
+  t.after(() => { tracker.close(); rmSync(dir, { recursive: true, force: true }); });
+  const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', validated: false, userApprovedTrial: true }));
+  const seen = []; let tools = 0;
+  const client = createSwitchableChatClient({ env: { LLM_API_KEY: 'official-secret', LLM_MODEL: 'deepseek-flash', COMMANDCODE_HTTP_TOKEN: 'http-secret', QQ_LLM_ROUTE_FILE: routeFile },
+    tracker, logger: { warn() {} }, fetchImpl: async (url, options) => {
+      const go = url.includes(':8796/'), body = JSON.parse(options.body); seen.push(go ? 'go' : 'official');
+      if (seen.length === 1) return Response.json({ model: body.model, usage: { prompt_tokens: 10, completion_tokens: 2 }, choices: [{ message: { content: '',
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"term":"蕾忍"}' } }] } }] });
+      if (go) return Response.json({ error: { code: 'upstream_http_429', message: 'quota' } }, { status: 429, headers: { 'Retry-After': '3600' } });
+      assert.equal(body.messages.filter(m => m.role === 'user').length, 1);
+      assert.equal(body.messages.find(m => m.role === 'tool').content, 'verified-nonce-123');
+      assert.ok(body.messages.some(m => m.role === 'system' && m.content.includes('龙玉涛')));
+      assert.equal(body.tool_choice, 'none');
+      return Response.json({ model: body.model, usage: { prompt_tokens: 20, completion_tokens: 4 }, choices: [{ message: { content: 'verified answer' } }] });
+    } });
+  const reply = await client.complete([], '查资料', { systemPrompt: '你是龙玉涛', tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+    maxToolCalls: 1, maxToolRounds: 1, onToolCall: () => { tools++; return 'verified-nonce-123'; } });
+  assert.equal(reply, 'verified answer'); assert.equal(tools, 1); assert.deepEqual(seen, ['go', 'go', 'official']);
+  assert.ok(client.httpCooldownUntil - Date.now() > 3590_000);
+  const rows = tracker.ensureOpen().prepare("SELECT model,input_tokens FROM qq_usage_events WHERE kind='llm'").all();
+  assert.deepEqual(rows.map(r => [r.model, r.input_tokens]), [['commandcode-http/deepseek-v4.1-flash', 10], ['commandcode-http/deepseek-v4.1-flash', 0], ['deepseek-flash', 20]]);
+});
+
+test('限额冷却期间走官方，到期只有一个 Go 探测；给补答预留时间', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'http-recover-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', userApprovedTrial: true }));
+  let fail = true, release, goCalls = 0, officialCalls = 0;
+  const client = new SwitchableChatClient({ routeFile, logger: { warn() {} },
+    official: { isConfigured: true, async complete() { officialCalls++; return 'official'; } },
+    httpTrial: { isConfigured: true, async complete(_h, _u, options) {
+      goCalls++; assert.equal(options.timeoutMs, 30000);
+      if (fail) throw Object.assign(new ChatProviderError('quota'), { status: 429 });
+      await new Promise(resolve => { release = resolve; }); return 'go';
+    } } });
+  assert.equal(await client.complete([], 'first'), 'official');
+  assert.ok(client.httpCooldownUntil - Date.now() > 890000);
+  assert.equal(await client.complete([], 'second'), 'official'); assert.equal(goCalls, 1);
+  client.httpCooldownUntil = Date.now() - 1; fail = false;
+  const probe = client.complete([], 'probe');
+  assert.equal(await client.complete([], 'concurrent'), 'official'); assert.equal(goCalls, 2);
+  release(); assert.equal(await probe, 'go'); assert.equal(client.httpCooldownUntil, 0);
+  assert.equal(officialCalls, 3);
+  assert.equal(httpCooldownMs({ status: 502 }), 60000);
+  assert.equal(httpCooldownMs({ status: 429, retryAfterMs: 7200000 }), 7200000);
 });

@@ -1,6 +1,6 @@
 # Command Code Go 直连 HTTP 适配
 
-2026-12-08：按用户选择实施内部 HTTP 协议适配，已部署到 Windows。真实工具往返通过；人格名字与精确格式的联合检查未通过，生产主路由仍为 `official`。当前试验总上限 4 次，已耗尽，不能把本页理解为已启用 Go 主通道。
+2026-12-08 更新：用户明确要求先切到 Go 实际试用，并在限额时自动切回官方。现采用 **Go 优先、官方自动补答** 的混合路由，保留官方手动切换。之前人格名字与精确格式的联合检查仍为未通过，按明确的试用授权放行，没有篡改评测结果。独立评测累计上限仍为 4，未重置或新增收费评测。
 
 ## 实现与调研依据
 
@@ -15,7 +15,8 @@
 - 保留 bot 传入的 system 内容及各 system 之间的顺序，按上游单 system 字段合并；不添加编程助手提示词，不删除人格/资料。消息正文、工具参数和工具结果保持原文。
 - 支持文本、原生函数工具、`tool_choice=auto/none`、关闭思考；JSON 依靠模型遵守提示词，不宣称支持 `response_format` 强约束。
 - 图片、显式开启思考、必须/指定工具、超出 16 个工具或 4096 输出 token、少于 15 秒时限等不匹配能力的请求继续官方。路由不使用自然语言关键词。
-- 失败时仅对明确的上游错误尝试一次官方补答，遵守原始总截止时间；冷却 60 秒。工具处理器已经执行时不重放整轮，避免重复动作。本地额度或记账失败不能触发收费补答。
+- 失败时仅对明确的上游错误尝试一次官方补答。Go 每轮最多占用 30 秒，并至少为官方预留原始总时限中的 10 秒；没有延长调用方截止时间。工具已经执行时，把完整消息、工具结果和剩余工具预算交给官方继续回答，不重新执行已完成的工具；只有缺少可恢复状态时才拒绝重放。本地额度或记账失败不能触发收费补答。
+- 上游 `Retry-After` 优先（至少 1 分钟、最多 7 天）；没有该信息时，429 限额冷却 15 分钟、402 额度问题 1 小时、401/403 鉴权或访问问题 6 小时，其余故障 1 分钟。冷却期间直接官方，到期下一条兼容请求试一次 Go，成功自动恢复；并发恢复只允许一个试探请求。没有定时推理探测，不为恢复检测额外花 token。冷却保存在进程内，重启后可再次尝试 Go。
 - 每个上游请求总超时 25 秒、无事件超时 12 秒，最多同时 2 个请求，无队列、无自动重试；客户端断连即取消。
 - 接受标准 SSE 和当前接口的逐行 JSON；只执行完整、已声明的 `tool-call`。`provider-metadata` / `cache-write-tokens` 可以作为尾帧出现，但不能改变回答、工具、结束原因或总 token。缺少结束、用量、工具结果关联、截断或异常事件均报错。
 
@@ -27,15 +28,18 @@
 | 服务地址 | `http://127.0.0.1:8796/v1`，只监听 loopback |
 | 运行文件 | `C:\longtu-commandcode\http\app\` |
 | 配置 | `C:\longtu-commandcode\config\http-adapter.json`，含本地鉴权令牌，不得打印/提交 |
-| 正式上游 Key | `C:\longtu-commandcode\config\commandcode-http.key`，当前为空 |
+| 正式上游 Key | `C:\longtu-commandcode\config\commandcode-http.key`，独立正式凭证已配置 |
 | 独立评测 Key | `C:\longtu-commandcode\config\commandcode-eval.key` |
 | 累积请求账本 | `C:\longtu-commandcode\data\http-usage.jsonl` |
 | 管理报告 | `C:\longtu-commandcode\admin\http-trial-20261208-{a,b,c}.json` |
-| 本次部署备份 | `C:\migration-backup\commandcode-http-20261208-173806` |
+| HTTP 初次部署备份 | `C:\migration-backup\commandcode-http-20261208-173806` |
+| Go 优先部署备份 | `C:\migration-backup\go-priority-20261208-182237` |
 
 安装入口为 `scripts/windows/install-commandcode-http-adapter.ps1`，复用此前已建立的隔离服务账户与目录 ACL；不独立创建账户。首次配置 `maxRequests=0`。运行账户不能读取 bot `.env.qq`、AstrBot、NapCat、备份与管理报告目录。正式和评测两套本地令牌、上游凭证分离；上游凭证不发送到第三方代理。
 
-失败也计入 `start` 次数，重启从账本恢复计数。额度不足或密钥未配置时拒绝请求。`usage_snapshot` 是同一请求的用量快照，不能逐行累加；按请求 ID 使用最后快照/finish。原始提示词、回答、密钥不写运行日志。无明确账单依据时现金金额与套餐额度是 `null`，不能视为免费，也不能套用官方 DeepSeek 单价。
+失败也计入 `start` 次数，重启从账本恢复计数。`maxRequests=4` 现在只限制独立评测；正式请求采用 `productionMaxRequestsPerDay=1000` 的每日上限，按 UTC 日期计数，次日自动恢复，不清空累计账本。正式达到日限额时返回 429 和至次日的等待秒数，自动转官方；这是本地防异常上限，不代表套餐承诺。Go 自身套餐额度限制仍以上游返回为准。
+
+额度不足或密钥未配置时拒绝请求。`usage_snapshot` 是同一请求的用量快照，不能逐行累加；按请求 ID 使用最后快照/finish。原始提示词、回答、密钥不写运行日志。无明确账单依据时现金金额与套餐额度是 `null`，不能视为免费，也不能套用官方 DeepSeek 单价。Go 和官方补答分别进入 bot 用量账本。
 
 ## 真实验收记录
 
@@ -56,7 +60,7 @@
 
 ## 运维与切换
 
-官方配置 `LLM_API_KEY/LLM_BASE_URL/LLM_MODEL` 完整保留，热切换无需修改它们。当前选中 `official`，HTTP 服务已安装但正式凭证为空、试验次数耗尽。
+官方配置 `LLM_API_KEY/LLM_BASE_URL/LLM_MODEL` 完整保留，热切换无需修改它们。当前选择 `commandcode-http-trial`，按用户授权记录 `userApprovedTrial=true`、`validated=false` 和未通过项。正式凭证与评测凭证分开。
 
 ```powershell
 # 随时切回官方；不依赖 HTTP 适配器在线
@@ -64,10 +68,15 @@ node C:\longtu-qq-bot\scripts\switch-chat-provider.mjs official C:\longtu-qq-bot
 
 # 后续通过验收、核账并配置正式凭证后才能启用
 node C:\longtu-qq-bot\scripts\switch-chat-provider.mjs commandcode-http-trial C:\longtu-qq-bot\.env.qq C:\longtu-commandcode\admin\validated-report.json
+
+# 本次用户已明确要求试用：只接受已知的人格/格式未通过项，仍要求工具协议、核账和正式服务就绪
+node C:\longtu-qq-bot\scripts\switch-chat-provider.mjs commandcode-http-trial C:\longtu-qq-bot\.env.qq C:\longtu-commandcode\admin\http-trial-20261208-c.json --accept-incomplete-quality
 ```
 
-启用要求：匹配 URL 的 `commandcode-http-trial-v1` 报告在 7 天内；整体通过、人格格式与工具检查全部通过、实际请求数为 2 或 3、核账完成；服务具备正式凭证、未耗尽次数且模型匹配。当前报告不能启用。通过接口能力检查的请求才走 HTTP，其余官方，仍属于混合路由。
+默认启用要求：匹配 URL 的 `commandcode-http-trial-v1` 报告在 7 天内；整体通过、人格格式与工具检查全部通过、实际请求数为 2 或 3、核账完成；服务具备正式凭证、未耗尽次数且模型匹配。用户明确要求试用时，可以传入上面的接受质量未通过项参数；它不能忽略核账、工具往返、时效、模型或凭证检查，不会把失败报告改成通过。通过接口能力检查的请求才走 HTTP，其余官方。
 
 再次真实验收必须制定新的小批次预算、保留累积次数及旧报告，不重用报告路径或正式 Key。只重跑未通过的质量项与必要工具往返；先检查评测提示词是否明确，不把传输层保留空格与模型生成精确空格混为一谈。长期启用前还需将订阅现金支出、套餐额度和官方回退费用明确归入日报口径。
 
-最终本地 64 项相关离线检查、Windows 候选环境 54 项检查全部通过（两边既有测试集数量不同）。涵盖转换、格式、尾帧、异常断流、断连/超时、独立凭证、并发/请求上限、现有客户端工具往返、费用记录、回退防重放及切换命令验收门槛。Windows 最终部署完成，后端与 HTTP 服务正常，官方主路由保持不变；代码哈希与原官方配置另作核对。
+初次 HTTP 实现时，本地 64 项、Windows 54 项相关检查通过。本次 Go 优先改造后，本地 **68 项**、Windows **58 项**相关离线检查全部通过（两边既有测试集数量不同），新增限额等待、自动恢复、工具结果续答、独立日限额和明确试用授权的测试。未新增收费评测、未发送 QQ 测试消息。
+
+Windows 已切换 `commandcode-http-trial`，后端健康、正式通道就绪；4 次历史评测及未通过项完整保留。正式 Key 独立创建，经加密中转写入原受限配置文件，临时密钥文件已清理。未修改官方 Key、模型或人格配置。当前验证确认部署和自动切换逻辑，真实群聊的稳定性与回答质量仍以之后的实际使用记录为准。

@@ -1,8 +1,14 @@
 import { readFileSync } from 'node:fs';
-import { OpenAICompatibleChatClient, ChatProviderError, buildMessages } from './chat-client.js';
+import { OpenAICompatibleChatClient, ChatProviderError, CHAT_CONTINUATION, buildMessages } from './chat-client.js';
 
 export const COMMANDCODE_MODEL = 'commandcode-cli/deepseek-v4.1-flash';
 export const COMMANDCODE_HTTP_MODEL = 'commandcode-http/deepseek-v4.1-flash';
+
+export function httpCooldownMs(error) {
+  const defaultMs = error.status === 429 ? 15 * 60_000 : error.status === 402 ? 60 * 60_000
+    : [401, 403].includes(error.status) ? 6 * 60 * 60_000 : 60_000;
+  return Math.max(60_000, Math.min(7 * 86400_000, Number(error.retryAfterMs) || defaultMs));
+}
 
 // Capability decisions concern explicit protocol fields, never keywords in a
 // person's message. Each concrete client owns its own accounting wrapper.
@@ -33,6 +39,7 @@ export class SwitchableChatClient {
   constructor({ official, trial, httpTrial, routeFile = '', systemPrompt, logger = console }) {
     Object.assign(this, { official, trial, httpTrial, routeFile, systemPrompt, logger });
     this.httpCooldownUntil = 0;
+    this.httpProbeActive = false;
   }
   get isConfigured() { return this.official.isConfigured; }
   // Existing health and auxiliary DeepSeek routing continue to describe the
@@ -42,20 +49,24 @@ export class SwitchableChatClient {
     if (!this.routeFile) return 'official';
     try {
       const value = JSON.parse(readFileSync(this.routeFile, 'utf8').replace(/^\uFEFF/, ''));
-      return ['commandcode-trial', 'commandcode-http-trial'].includes(value.mode) && value.validated === true ? value.mode : 'official';
+      const approved = value.validated === true || (value.mode === 'commandcode-http-trial' && value.userApprovedTrial === true);
+      return ['commandcode-trial', 'commandcode-http-trial'].includes(value.mode) && approved ? value.mode : 'official';
     } catch { return 'official'; }
   }
   async complete(history, input, options = {}) {
     if (this.route === 'commandcode-http-trial') {
-      if (Date.now() < this.httpCooldownUntil || !this.httpTrial?.isConfigured
+      if (Date.now() < this.httpCooldownUntil || this.httpProbeActive || !this.httpTrial?.isConfigured
         || !httpEligible(history, input, { ...options, systemPrompt: options.systemPrompt ?? this.systemPrompt })) {
         return this.official.complete(history, input, options);
       }
       const started = Date.now();
       const deadlineAt = Math.min(Number(options.deadlineAt) || Infinity, started + Number(options.timeoutMs ?? 60_000));
+      const probe = this.httpCooldownUntil > 0;
+      if (probe) this.httpProbeActive = true;
       let toolExecuted = false, callerHookFailed = false;
       try {
-        return await this.httpTrial.complete(history, input, { ...options, deadlineAt, timeoutMs: deadlineAt - started,
+        const answer = await this.httpTrial.complete(history, input, { ...options, deadlineAt,
+          timeoutMs: Math.min(30_000, deadlineAt - started - 10_000),
           onBeforeUpstreamRequest: async info => {
             try { await options.onBeforeUpstreamRequest?.(info); } catch (error) { callerHookFailed = true; throw error; }
           },
@@ -65,15 +76,22 @@ export class SwitchableChatClient {
           ...(typeof options.onToolCall === 'function' ? { onToolCall: async call => {
             toolExecuted = true; return options.onToolCall(call);
           } } : {}) });
+        if (this.httpCooldownUntil <= started) this.httpCooldownUntil = 0;
+        return answer;
       } catch (error) {
         if (callerHookFailed || !(error instanceof ChatProviderError)) throw error;
-        // One provider fallback, counted by its own tracker. Never replay a
-        // turn after any tool handler ran, and never extend the caller's time.
-        this.httpCooldownUntil = Date.now() + 60_000;
+        // Resume from the failed HTTP turn, preserving completed tools and
+        // remaining budgets. Never replay a turn when no continuation exists.
+        const cooldownMs = httpCooldownMs(error);
+        this.httpCooldownUntil = Math.max(this.httpCooldownUntil, Date.now() + cooldownMs);
         const remaining = deadlineAt - Date.now();
-        if (toolExecuted || remaining < 2000) throw error;
-        this.logger.warn?.('[chat-provider] HTTP trial failed; using official once; cooling down 60s');
-        return this.official.complete(history, input, { ...options, deadlineAt, timeoutMs: remaining });
+        const continuation = error[CHAT_CONTINUATION];
+        if ((toolExecuted && !continuation) || remaining < 2000) throw error;
+        this.logger.warn?.(`[chat-provider] Go unavailable (${error.status || error.code || 'transport'}); official fallback; cooldown=${Math.ceil(cooldownMs / 1000)}s`);
+        return this.official.complete(history, input, { ...options, deadlineAt, timeoutMs: remaining,
+          ...(continuation ? { [CHAT_CONTINUATION]: continuation } : {}) });
+      } finally {
+        if (probe) this.httpProbeActive = false;
       }
     }
     if (this.route !== 'commandcode-trial' || !cliEligible(history, input,

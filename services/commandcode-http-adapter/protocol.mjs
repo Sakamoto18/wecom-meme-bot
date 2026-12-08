@@ -111,7 +111,13 @@ export function createCollector({ allowedTools = [], onUsage = () => {}, onEvent
     consume(event) {
       if (!object(event) || typeof event.type !== 'string') bad('invalid_upstream_event');
       onEvent(event.type);
-      if (event.type === 'error' || event.type === 'abort') bad('upstream_stream_error');
+      if (event.type === 'error' || event.type === 'abort') {
+        let detail = event.error;
+        if (typeof detail === 'string') { try { detail = JSON.parse(detail); } catch { detail = null; } }
+        const status = Number(event.statusCode ?? detail?.statusCode ?? detail?.status ?? detail?.error?.status);
+        if ([401, 402, 403, 429].includes(status)) throw new HttpAdapterError(status, `upstream_http_${status}`);
+        bad('upstream_stream_error');
+      }
       // The CLI protocol sends provider/cache metadata after the final answer.
       // These trailers cannot mutate text, tools, finish reason or token usage.
       if (['provider-metadata', 'cache-write-tokens'].includes(event.type)) return;

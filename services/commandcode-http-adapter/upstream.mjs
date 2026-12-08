@@ -28,7 +28,13 @@ export async function requestUpstream({ body, apiKey, sessionId, workingDir, sig
         'x-project-slug': 'longtu-bot', 'x-taste-learning': 'false', 'x-session-id': sessionId },
       body: JSON.stringify(wire) });
     metrics.headersMs = elapsed(); metrics.upstreamStatus = response.status;
-    if (!response.ok) { await response.body?.cancel(); throw new HttpAdapterError(response.status >= 400 && response.status < 600 ? response.status : 502, `upstream_http_${response.status}`); }
+    if (!response.ok) {
+      const error = new HttpAdapterError(response.status >= 400 && response.status < 600 ? response.status : 502, `upstream_http_${response.status}`);
+      const retry = response.headers.get('retry-after');
+      const seconds = retry && /^\d+$/.test(retry) ? Number(retry) : (Date.parse(retry) - Date.now()) / 1000;
+      if (Number.isFinite(seconds) && seconds > 0) error.retryAfterSeconds = Math.min(7 * 86400, Math.ceil(seconds));
+      await response.body?.cancel(); throw error;
+    }
     if (!response.headers.get('content-type')?.includes('text/event-stream') || !response.body) {
       await response.body?.cancel(); throw new HttpAdapterError(502, 'unexpected_upstream_content_type');
     }
