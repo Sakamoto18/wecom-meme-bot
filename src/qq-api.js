@@ -27,6 +27,7 @@ import { QqPersonaStore } from './qq-persona-store.js';
 import { QqPersonaManager } from './qq-persona-manager.js';
 import { QqBotService } from './qq-service.js';
 import { QqUsageTracker } from './qq-usage-tracker.js';
+import { createCommandCodeQuotaReader } from './commandcode-quota.js';
 import { LongtuWebSearch } from './web-search.js';
 import { MediaResolver } from './media-resolver.js';
 import { proxyRemoteMedia } from './media-stream-proxy.js';
@@ -284,6 +285,7 @@ export function createQqApiServer(options) {
   const usageReportUsers = options.usageReportUsers ?? adminUsers;
   const exaKeyStatus = options.exaKeyStatus ?? (() => null);
   const videoLearningReport = options.videoLearningReport ?? (() => null);
+  const commandCodeQuota = options.commandCodeQuota ?? (async () => null);
 
   const server = createServer(async (request, response) => {
     try {
@@ -323,6 +325,8 @@ export function createQqApiServer(options) {
           exaKeyStatus: exaKeyStatus(),
         });
         report.videoLearningCatchup = videoLearningReport(report.startAt, report.endAt);
+        try { report.commandCodeQuota = await commandCodeQuota(); }
+        catch { report.commandCodeQuota = { enabled: true, status: 'unavailable', windows: [] }; }
         sendJson(response, 200, {
           ok: true,
           admin_user_ids: [...adminUsers],
@@ -1498,6 +1502,7 @@ export async function startQqApi() {
     service: runtime.service,
     apiToken,
     usageTracker: runtime.usageTracker,
+    commandCodeQuota: createCommandCodeQuotaReader(),
     mediaUsageTracker: runtime.mediaUsageTracker,
     mediaResolver: runtime.mediaResolver,
     videoLearningStore: runtime.videoLearningStore,

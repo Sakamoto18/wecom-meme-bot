@@ -11,7 +11,7 @@ import time
 from zoneinfo import ZoneInfo
 from .video_card import render_video_card
 from .usage_report_card import (exa_key_header, exa_key_lines, exa_key_note, render_usage_report,
-                               channel_call_summary, model_channel_lines)
+                               channel_call_summary, model_channel_lines, commandcode_quota_lines)
 from .video_delivery_cache import VideoDeliveryCache, VideoForwardRejected
 from .qq_sticker import QqSticker
 from .crazy_thursday import generate_crazy_thursday_copy, nearby_holiday_context, parse_crazy_thursday_entry_command
@@ -985,6 +985,7 @@ class LongtuQqBridge(Star):
             ),
         ]
         lines.extend(model_channel_lines(report))
+        lines.extend(commandcode_quota_lines(report))
         lines.append(
             f"Exa 搜索约 {self._money(search_pricing.get('searchEstimatedCostCny'))}｜"
             f"搜索未计价 {int(search_pricing.get('searchUnpricedCalls') or 0)} 次｜"

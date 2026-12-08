@@ -5,6 +5,7 @@ import { timingSafeEqual, randomUUID } from 'node:crypto';
 import { readFileSync, appendFileSync, mkdirSync, existsSync } from 'node:fs';
 import { HttpAdapterError, MODEL, MAX_BODY_BYTES, validateRequest } from './protocol.mjs';
 import { requestUpstream } from './upstream.mjs';
+import { createQuotaCache } from './quota.mjs';
 
 export function readSettings(file) {
   const s = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
@@ -24,7 +25,7 @@ const json = (res, status, value) => {
   if (!res.destroyed) { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); }
 };
 
-export function createHttpAdapter({ settings, upstream = requestUpstream, now = () => new Date() }) {
+export function createHttpAdapter({ settings, upstream = requestUpstream, now = () => new Date(), quotaFetchImpl }) {
   mkdirSync(path.dirname(settings.ledger), { recursive: true });
   let attempts = 0, evaluationAttempts = 0, active = 0;
   const productionDays = new Map(), day = () => now().toISOString().slice(0, 10);
@@ -40,6 +41,7 @@ export function createHttpAdapter({ settings, upstream = requestUpstream, now = 
   const record = entry => appendFileSync(settings.ledger, JSON.stringify({ at: now().toISOString(), ...entry }) + '\n');
   const credential = isEval => { try { return readFileSync(isEval ? settings.evalCredentialFile : settings.credentialFile, 'utf8').trim(); } catch { return ''; } };
   const credentialReady = isEval => Boolean(credential(isEval)) && credential(true) !== credential(false);
+  const accountQuota = createQuotaCache({ credential: () => credential(false), fetchImpl: quotaFetchImpl, now: () => now().getTime() });
   const budgetReady = isEval => isEval ? evaluationAttempts < settings.maxRequests
     : (productionDays.get(day()) || 0) < (settings.productionMaxRequestsPerDay ?? 0);
   const ready = isEval => credentialReady(isEval) && budgetReady(isEval);
@@ -59,6 +61,13 @@ export function createHttpAdapter({ settings, upstream = requestUpstream, now = 
       const isEval = authorized(req.headers.authorization, settings.evalToken);
       if (!isEval && !authorized(req.headers.authorization, settings.token)) throw new HttpAdapterError(401, 'unauthorized');
       if (req.method === 'GET' && req.url === '/status') return json(res, 200, state());
+      if (req.method === 'GET' && req.url === '/quota') {
+        if (isEval) throw new HttpAdapterError(403, 'production_credential_required');
+        const quota = await accountQuota();
+        const used = productionDays.get(day()) || 0, cap = settings.productionMaxRequestsPerDay ?? 0;
+        return json(res, 200, { ...quota, localDaily: { used, cap, remaining: Math.max(0, cap - used),
+          resetAt: Date.parse(`${day()}T00:00:00Z`) + 86400_000, timezone: 'UTC', scope: 'bot-production', unit: 'requests' } });
+      }
       if (req.method === 'GET' && req.url === '/v1/models') return json(res, 200, { object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'local-http-adapter' }] });
       if (req.method !== 'POST' || req.url !== '/v1/chat/completions') throw new HttpAdapterError(404, 'not_found');
       let size = 0; const chunks = [];

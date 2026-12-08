@@ -1,4 +1,4 @@
-"""Deterministic, paginated usage report PNGs; all chart values are CNY."""
+"""Paginated usage PNGs: cash estimates in CNY, Go account allowance in USD."""
 import io
 import math
 from datetime import datetime
@@ -77,7 +77,9 @@ def model_channel_rows(report):
         if not calls:
             billing = '本时段未调用'
         elif subscription:
-            billing = '套餐额度消耗：未获取，待平台账单核对'
+            billing = ('本时段扣额度：未逐笔核对，账户额度见下方'
+                       if (report.get('commandCodeQuota') or {}).get('enabled')
+                       else '套餐额度消耗：未获取，待平台账单核对')
         elif channel.get('estimatedCostCny') is None:
             billing = '费用未计价'
         else:
@@ -108,6 +110,67 @@ def model_channel_lines(report):
         return []
     return ['模型调用渠道：', *[f"{r['label']}｜{r['billing']}\n{r['usage']}\n{r['cache']}" for r in rows],
             MODEL_CHANNEL_NOTE, MODEL_BILLING_NOTE]
+
+
+def quota_amount(value):
+    if value is None:
+        return '未获取'
+    value = number(value)
+    return f'${value:,.2f}' if value == int(value) else f'${value:,.6f}'.rstrip('0')
+
+
+def quota_time(value):
+    if not number(value):
+        return '未获取'
+    return datetime.fromtimestamp(number(value) / 1000, TZ).strftime('%m-%d %H:%M')
+
+
+def commandcode_quota_panel(report):
+    quota = report.get('commandCodeQuota') or {}
+    if not quota.get('enabled'):
+        return None
+    status = quota.get('status')
+    states = {'ready': '已更新', 'partial': '部分数据未获取', 'stale': '刷新失败，显示旧值', 'unavailable': '暂不可用'}
+    subtitle = f"快照 {quota_time(quota.get('fetchedAt'))} 北京时间 · {states.get(status, '暂不可用')}"
+    windows = {w['id']: w for w in quota.get('windows') or []}
+    rows = []
+    for key, label in [('five-hour', '5 小时窗口'), ('daily', '每日（平台）'),
+                       ('weekly', '7 天窗口'), ('monthly', '月度（订阅账期）')]:
+        window = windows.get(key) or {}
+        if window.get('status') == 'not-reported':
+            summary = '平台未返回独立日限额' if key == 'daily' else '平台未返回该窗口'
+            detail = '以 5 小时、7 天和月度窗口为准' if key == 'daily' else '不推算为无限额'
+        elif not window or window.get('status') == 'unavailable':
+            summary, detail = '用量 / 限额未获取', '未知额度不按零元或无限额处理'
+        else:
+            used, cap, remaining = window.get('used'), window.get('cap'), window.get('remaining')
+            cap_label = '上限约' if window.get('capBasis') == 'balance-plus-period-usage' else '上限'
+            summary = f'已用 {quota_amount(used)} / {cap_label} {quota_amount(cap)} · 剩余 {quota_amount(remaining)}'
+            if used is not None and cap is not None and number(cap):
+                summary += f' · {percent(used, cap)}'
+            detail = f"重置 {quota_time(window.get('resetAt'))} 北京时间"
+            if key == 'monthly' and window.get('capBasis') == 'balance-plus-period-usage':
+                detail += ' · 总额由本账期已用 + 余额还原'
+            if window.get('exceeded'):
+                detail += ' · 额度已耗尽'
+        rows.append(dict(label=label, summary=summary, detail=detail))
+    local = quota.get('localDaily') or {}
+    if local:
+        summary = (f"已用 {int(number(local.get('used'))):,} / 上限 {int(number(local.get('cap'))):,} 次"
+                   f" · 剩余 {int(number(local.get('remaining'))):,} 次")
+        rows.append(dict(label='bot 每日调用保护', summary=summary,
+            detail=f"本地防异常上限，非套餐限额 · 按 UTC 日统计 · 重置 {quota_time(local.get('resetAt'))} 北京时间"))
+    notes = ['同一笔用量同时计入各窗口；任一上限耗尽即受限，短窗口重置不返还月度额度。',
+             '账户当前快照含 CLI 等全部用量，与日报时段不同；$ 为套餐额度，非额外现金消费。']
+    return dict(title='Command Code Go · 用量与限额（USD 套餐额度）', subtitle=subtitle, rows=rows, notes=notes)
+
+
+def commandcode_quota_lines(report):
+    panel = commandcode_quota_panel(report)
+    if not panel:
+        return []
+    return [panel['title'], panel['subtitle'],
+            *[f"{r['label']}：{r['summary']}\n{r['detail']}" for r in panel['rows']], *panel['notes']]
 
 
 EXA_STATE_LABELS = {
@@ -251,6 +314,7 @@ def render_usage_report(report, names=None):
     purpose_rows = breakdown.get('items') or []
     channel_rows = model_channel_rows(report)
     channel_height = 110 + len(channel_rows) * 102 if channel_rows else 0
+    quota_panel = commandcode_quota_panel(report)
     if channel_rows:
         notes.append(MODEL_BILLING_NOTE)
     output = []
@@ -261,7 +325,8 @@ def render_usage_report(report, names=None):
         exa_height = 112 + len(exa_rows) * 58 if exa_rows and page_index == len(pages) - 1 else 0
         catchup_height = 84 + len(catchup_rows) * 34 if catchup_title and page_index == len(pages) - 1 else 0
         purpose_height = 136 + len(purpose_rows) * 76 if purpose_rows and page_index == len(pages) - 1 else 0
-        notes_top = chart_bottom + 31 + exa_height + catchup_height + purpose_height
+        quota_height = 180 + len(quota_panel['rows']) * 68 if quota_panel and page_index == len(pages) - 1 else 0
+        notes_top = chart_bottom + 31 + quota_height + exa_height + catchup_height + purpose_height
         height = notes_top + 69 + len(notes) * 31
         image = Image.new('RGB', (WIDTH, height), '#F2F5FA')
         draw = ImageDraw.Draw(image)
@@ -271,7 +336,7 @@ def render_usage_report(report, names=None):
         draw.rounded_rectangle((32, 30, 1168, 277), radius=24, fill='#17263E')
         text(64, 54, '龙玉涛 Bot · 用量日报', 34, '#FFFFFF')
         text(64, 104, period, 21, '#B0BED2')
-        text(64, 155, '已计价费用（估算）', 23, '#B0BED2')
+        text(64, 155, '已计价费用（估算 · CNY）', 23, '#B0BED2')
         text(64, 189, money(grand_total), 51, '#FFFFFF')
         text(650, 166, f"消息 {int(number(totals.get('requests'))):,}   模型调用 {int(number(totals.get('llmCalls')) + number(jev.get('jevCalls'))):,}", 24, '#FFFFFF', 460)
         text(650, 211, f"搜索 API {int(number(totals.get('searchCalls'))):,}   缓存命中 {int(number(totals.get('searchCacheHits'))):,}", 23, '#B0BED2', 460)
@@ -335,8 +400,20 @@ def render_usage_report(report, names=None):
             text(56, y + 69, details, 18, MUTED, 1080)
             if i < len(subset) - 1:
                 draw.line((56, y + 103, 1140, y + 103), fill='#EDF0F5')
-        if exa_height:
+        if quota_height:
             top = chart_bottom + 30
+            draw.rounded_rectangle((32, top, 1168, top + quota_height - 20), radius=18, fill='white')
+            text(56, top + 18, quota_panel['title'], 27)
+            text(56, top + 57, quota_panel['subtitle'], 19, MUTED, 1080)
+            for i, row in enumerate(quota_panel['rows']):
+                y = top + 98 + i * 68
+                text(56, y, row['label'], 23, width=290)
+                text(350, y + 2, row['summary'], 21, COLORS[0], 790)
+                text(350, y + 32, row['detail'], 17, MUTED, 790)
+            for i, note in enumerate(quota_panel['notes']):
+                text(56, top + quota_height - 82 + i * 30, note, 18, MUTED, 1090)
+        if exa_height:
+            top = chart_bottom + 30 + quota_height
             draw.rounded_rectangle((32, top, 1168, top + exa_height - 20), radius=18, fill='white')
             text(56, top + 20, 'Exa Key 剩余额度', 27)
             text(330, top + 27, exa_key_header(exa), 19, MUTED, 810)
@@ -350,13 +427,13 @@ def render_usage_report(report, names=None):
                 text(660, y + 3, row['detail'], 18, MUTED, 490)
             text(56, top + exa_height - 52, exa_key_note(exa), 17, MUTED, 1090)
         if catchup_height:
-            top = chart_bottom + 30 + exa_height
+            top = chart_bottom + 30 + quota_height + exa_height
             draw.rounded_rectangle((32, top, 1168, top + catchup_height - 20), radius=18, fill='white')
             text(56, top + 18, catchup_title, 25, INK, 1080)
             for i, row in enumerate(catchup_rows):
                 text(56, top + 60 + i * 34, row, 19, MUTED, 1090)
         if purpose_height:
-            top = chart_bottom + 30 + exa_height + catchup_height
+            top = chart_bottom + 30 + quota_height + exa_height + catchup_height
             draw.rounded_rectangle((32, top, 1168, top + purpose_height - 20), radius=18, fill='white')
             text(56, top + 18, '全部消费去向 · 含后台学习', 27)
             text(760, top + 22, f"合计 {money(breakdown.get('totalCostCny'))}", 26, COLORS[0], 380)
@@ -373,7 +450,7 @@ def render_usage_report(report, names=None):
             text(56, top + purpose_height - 52, '合计仅含已计价部分；学习按调用发生日统计，未完成或重试也会产生费用。', 18, MUTED, 1090)
         for i, note in enumerate(notes):
             text(48, notes_top + i * 31, note, 19, MUTED, 1100)
-        text(48, height - 41, 'EXA.AI/DOCS/ADMIN/PRICING   ·   CNY   ·   费用按调用时段统计', 17, MUTED)
+        text(48, height - 41, '费用 CNY   ·   Go 套餐额度 USD   ·   用量按调用时段统计', 17, MUTED)
         buffer = io.BytesIO()
         image.save(buffer, format='PNG', optimize=True)
         output.append(buffer.getvalue())

@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from astrbot_plugin_longtu_bridge.usage_report_card import exa_key_lines, render_usage_report, report_rows, parts, total
 from astrbot_plugin_longtu_bridge.usage_report_card import (model_channel_rows, model_channel_lines,
-    channel_call_summary, exa_key_header, exa_key_note, money)
+    channel_call_summary, exa_key_header, exa_key_note, money, commandcode_quota_lines, commandcode_quota_panel)
 
 
 def sample():
@@ -52,7 +52,48 @@ def channel_sample():
     return report
 
 
+def quota_sample():
+    return dict(enabled=True, status='ready', fetchedAt=1796726400000, windows=[
+        dict(id='five-hour', status='reported', used=.027718662, cap=3, remaining=2.972281338, resetAt=1796737780532),
+        dict(id='daily', status='not-reported', used=None, cap=None, remaining=None),
+        dict(id='weekly', status='reported', used=.027718662, cap=6, remaining=5.972281338, resetAt=1797324580532),
+        dict(id='monthly', status='reported', used=.027718662, cap=10, remaining=9.972281338,
+             resetAt=1799397128000, capBasis='balance-plus-period-usage'),
+    ], localDaily=dict(used=28, cap=1000, remaining=972, resetAt=1796774400000))
+
+
 class RenderTests(unittest.TestCase):
+    def test_account_quotas_show_actual_windows_and_daily_guard_only_on_last_page(self):
+        import astrbot_plugin_longtu_bridge.usage_report_card as card
+        report = channel_sample()
+        names = {str(i): f'群 {i}' for i in range(12)}
+        before = render_usage_report(report, names)
+        report['commandCodeQuota'] = quota_sample()
+        with patch.object(card, 'draw_rich_text', wraps=card.draw_rich_text) as draw:
+            pages = render_usage_report(report, names)
+        self.assertEqual(len(pages), len(before))
+        self.assertEqual(Image.open(io.BytesIO(pages[0])).height, Image.open(io.BytesIO(before[0])).height)
+        text = '\n'.join(str(call.args[2]) for call in draw.call_args_list)
+        for expected in ['5 小时窗口', '7 天窗口', '月度（订阅账期）', '上限 $3.00', '上限 $6.00',
+                         '上限约 $10.00', '平台未返回独立日限额', '上限 1,000 次', '剩余 972 次',
+                         '短窗口重置不返还月度额度', '非额外现金消费', '账户额度见下方', '按 UTC 日统计', 'USD 套餐额度']:
+            self.assertIn(expected, text)
+        self.assertEqual(text.count('Command Code Go · 用量与限额'), 1)
+        for page in pages:
+            Image.open(io.BytesIO(page)).verify()
+
+    def test_quota_missing_and_stale_are_distinct_from_exhausted(self):
+        report = {'commandCodeQuota': quota_sample()}
+        report['commandCodeQuota']['status'] = 'stale'
+        self.assertIn('刷新失败，显示旧值', '\n'.join(commandcode_quota_lines(report)))
+        report['commandCodeQuota']['windows'][0].update(used=3, remaining=0, exceeded=True)
+        text = '\n'.join(commandcode_quota_lines(report))
+        self.assertIn('剩余 $0.00', text); self.assertIn('额度已耗尽', text)
+        report['commandCodeQuota'] = dict(enabled=True, status='unavailable', windows=[])
+        text = '\n'.join(commandcode_quota_lines(report))
+        self.assertIn('用量 / 限额未获取', text); self.assertNotIn('$0', text)
+        self.assertIsNone(commandcode_quota_panel({}))
+
     def test_model_channels_visible_in_card_and_usage_billing_do_not_conflate(self):
         import astrbot_plugin_longtu_bridge.usage_report_card as card
         report = channel_sample()
@@ -165,6 +206,7 @@ ns = dict(asyncio=asyncio, base64=base64, logger=logging.getLogger('test'),
           datetime=datetime, timedelta=timedelta, datetime_time=datetime_time,
           REPORT_TIMEZONE=ZoneInfo('Asia/Shanghai'), render_usage_report=render_usage_report,
           model_channel_lines=model_channel_lines, channel_call_summary=channel_call_summary,
+          commandcode_quota_lines=commandcode_quota_lines,
           exa_key_lines=exa_key_lines, exa_key_header=exa_key_header, exa_key_note=exa_key_note,
           catchup_report_lines=lambda run: [],
           Comp=SimpleNamespace(Image=SimpleNamespace(fromBase64=lambda data: ('image', data)), Plain=lambda text: ('plain', text)),
@@ -175,6 +217,19 @@ Bridge = ns['Bridge']
 
 
 class TextReportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_text_fallback_includes_current_quota_snapshot_and_shared_window_explanation(self):
+        b = Bridge()
+        b._group_catalog = AsyncMock(return_value={})
+        b._group_names = AsyncMock(return_value={})
+        b._money = money
+        b._number = lambda n: str(n or 0)
+        report = channel_sample(); report['commandCodeQuota'] = quota_sample()
+        text = await b._format_usage_report({'report': report}, datetime(2026, 12, 7))
+        for expected in ['5 小时窗口', '上限 $3.00', '上限 $6.00', '上限约 $10.00', '剩余 $9.972281',
+                         '每日（平台）：平台未返回独立日限额', 'bot 每日调用保护', '账户当前快照',
+                         '同一笔用量同时计入各窗口', '短窗口重置不返还月度额度']:
+            self.assertIn(expected, text)
+
     async def test_text_fallback_has_channels_learning_and_no_fake_go_fee(self):
         b = Bridge()
         b._group_catalog = AsyncMock(return_value={})
