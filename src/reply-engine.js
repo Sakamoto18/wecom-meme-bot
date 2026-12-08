@@ -356,6 +356,17 @@ function emptySearchResult() {
   };
 }
 
+function knowledgeSearchMetadata(resolved) {
+  const searched = resolved.searched || [];
+  const evidence = resolved.evidence || [];
+  return {
+    searchAttempted: searched.length > 0,
+    searchMode: searched.length ? 'general' : '',
+    searchResult: { ...emptySearchResult(), query: searched.join(' | '),
+      resultCount: evidence.length, results: evidence, endpoint: evidence[0]?.url || '' },
+  };
+}
+
 const FACT_TOPIC_CANONICAL = new Map([
   ['php2shell', 'PHP2Shell'],
   ['wordpress', 'WordPress'],
@@ -925,7 +936,7 @@ async function generateConversationReplyDraft(options) {
     await continueKnowledgeAfterFailure(resolved);
     return { answer: removeInternalParticipantIds(redactSensitivePoliticalNames(
       removeForbiddenProtectedRoleSentences(resolved.answer, options.forbiddenProtectedRoleTerms || []))),
-      mode: 'reference-answer', usedModel: true, references: resolved.references, searchAttempted: resolved.searched.length > 0 };
+      mode: 'reference-answer', usedModel: true, references: resolved.references, ...knowledgeSearchMetadata(resolved) };
   }
 
   if (turnPlan?.localLanguage?.understood && turnPlan.localLanguage.meaning
@@ -935,7 +946,7 @@ async function generateConversationReplyDraft(options) {
       knowledgeContext: `本轮局部语言理解：${turnPlan.localLanguage.meaning}。只在当前语境使用，不声称全网通用，不编出处，不播报检索或学习状态。` });
     return { answer: removeInternalParticipantIds(redactSensitivePoliticalNames(
       removeForbiddenProtectedRoleSentences(resolved.answer, options.forbiddenProtectedRoleTerms || []))),
-      references: [], mode: 'local-language', usedModel: true, searchAttempted: false };
+      references: [], mode: 'local-language', usedModel: true, ...knowledgeSearchMetadata(resolved) };
   }
 
   const learnedReplyStyle = replyStylePrompt(options.replyStyleSelection);
@@ -954,7 +965,7 @@ async function generateConversationReplyDraft(options) {
     return { answer: removeInternalParticipantIds(redactSensitivePoliticalNames(
       removeForbiddenProtectedRoleSentences(resolved.answer, options.forbiddenProtectedRoleTerms || []))),
       references: resolved.references, mode: 'grounded-knowledge', usedModel: true,
-      searchAttempted: resolved.searched.length > 0, knowledgeChecked: resolved.checked,
+      ...knowledgeSearchMetadata(resolved), knowledgeChecked: resolved.checked,
       knowledgeKind: resolved.kind };
   }
 

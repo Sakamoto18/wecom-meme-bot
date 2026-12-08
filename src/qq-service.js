@@ -4351,16 +4351,21 @@ export class QqBotService {
           `QQ 联网检索失败（${generated.searchMode || 'unknown'}）：${generated.searchError.message}`,
         );
       } else if (generated.searchAttempted) {
+        // Search diagnostics must never discard an already generated reply.
+        // Some specialized/older reply paths may omit aggregate metadata.
+        const searchResult = generated.searchResult;
+        const resultCount = Number.isSafeInteger(searchResult?.resultCount) && searchResult.resultCount >= 0
+          ? `${searchResult.resultCount} 条` : '结果数未提供';
         let sourceDomain = '无可用来源';
         try {
-          sourceDomain = new URL(generated.searchResult.endpoint).hostname;
+          sourceDomain = new URL(searchResult?.endpoint).hostname;
         } catch {
           // 搜索无结果时 endpoint 可能为空，日志保留“无可用来源”。
         }
         this.logger.log(
-          `QQ 联网检索（${generated.searchMode}）：${generated.searchResult.resultCount} 条`
+          `QQ 联网检索（${generated.searchMode || 'unknown'}）：${resultCount}`
           + `，来源=${sourceDomain}`
-          + (generated.searchResult.fromCache ? '（缓存）' : ''),
+          + (searchResult?.fromCache ? '（缓存）' : ''),
         );
       }
       if (generated.searchPolicy) {
