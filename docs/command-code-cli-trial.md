@@ -2,6 +2,8 @@
 
 此通道用于验证一美元 Go 套餐的官方 CLI 能否服务 bot。它不是官方 Provider API，也不改变 Provider API 对 Go 套餐额度的限制。2026-12-08 实测确认两条成功请求使用 Go 月度额度；第三条超时，整体验证未通过，正式 bot 仍使用官方 API。不能据此承诺一美元包月足够或稳定性等同直接 API。
 
+后续比较了社区直接协议代理与官方 ACP 常驻方式，见 [反代方式调研](command-code-proxy-research.md)。这两种替代方案尚未部署。
+
 ## 当前方案
 
 `bot → 127.0.0.1:8795/v1/chat/completions → 官方 command-code CLI → Go 账户`
