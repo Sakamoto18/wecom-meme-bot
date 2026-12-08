@@ -4,7 +4,8 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SwitchableChatClient, createSwitchableChatClient } from '../src/chat-provider-switch.js';
-import { QqUsageTracker } from '../src/qq-usage-tracker.js';
+import { QqUsageTracker, UsageTrackedChatClient } from '../src/qq-usage-tracker.js';
+import { ChatProviderError, OpenAICompatibleChatClient } from '../src/chat-client.js';
 
 test('官方默认保持；热切换只转接纯文本，图片工具思考和短超时继续官方', async t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'chat-route-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -45,4 +46,89 @@ test('具体客户端先计量，再组合路由，CLI 用量不会冒充官方�
   await client.complete([], 'fact', { usageSource: 'fact', thinking: { type: 'enabled' } });
   const rows = tracker.ensureOpen().prepare("SELECT source,model,input_tokens FROM qq_usage_events WHERE kind='llm'").all();
   assert.deepEqual(rows.map(r => [r.source, r.model, r.input_tokens]), [['trial', 'commandcode-cli/deepseek-v4.1-flash', 100], ['fact', 'deepseek-flash', 100]]);
+});
+
+test('HTTP 通道支持工具，保留思考和图片的官方能力；失败只补答一次且有冷却', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'http-route-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', validated: true }));
+  const calls = []; let fail = false;
+  const official = { isConfigured: true, model: 'deepseek-flash', async complete(_h, _u, o) { calls.push(['official', o]); return 'official'; } };
+  const httpTrial = { isConfigured: true, async complete(_h, _u, o) { calls.push(['http', o]); if (fail) throw new ChatProviderError('upstream failure'); return 'http'; } };
+  const client = new SwitchableChatClient({ routeFile, official, httpTrial, logger: { warn() {} } });
+  assert.equal(await client.complete([], 'lookup', { tools: [{ type: 'function' }], thinking: { type: 'disabled' } }), 'http');
+  for (const options of [{ thinking: { type: 'enabled' } }, { toolChoice: 'required' }, { timeoutMs: 8000 }, { deadlineAt: Date.now() + 1000 }]) {
+    assert.equal(await client.complete([], 'question', options), 'official');
+  }
+  assert.equal(await client.complete([], [{ type: 'image_url', image_url: { url: 'image' } }]), 'official');
+  fail = true; calls.length = 0;
+  assert.equal(await client.complete([], 'text', { timeoutMs: 20000 }), 'official');
+  assert.deepEqual(calls.map(c => c[0]), ['http', 'official']);
+  assert.ok(calls[1][1].timeoutMs <= 20000);
+  assert.equal(await client.complete([], 'next'), 'official');
+  assert.deepEqual(calls.map(c => c[0]), ['http', 'official', 'official']);
+});
+
+test('HTTP 工具已经执行后禁止整轮重放，避免重复副作用', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'http-tool-replay-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', validated: true }));
+  let toolCalls = 0, officialCalls = 0;
+  const client = new SwitchableChatClient({ routeFile,
+    official: { isConfigured: true, async complete() { officialCalls++; return 'official'; } },
+    httpTrial: { isConfigured: true, async complete(_h, _u, o) { await o.onToolCall({ name: 'action' }); throw new ChatProviderError('after tool failure'); } } });
+  await assert.rejects(client.complete([], 'action', { tools: [{ type: 'function' }], onToolCall: () => { toolCalls++; return 'done'; } }), /after tool failure/);
+  assert.equal(toolCalls, 1); assert.equal(officialCalls, 0);
+});
+
+test('本地配额或调用方记账错误不会触发付费官方补答', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'http-no-budget-bypass-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', validated: true }));
+  let officialCalls = 0;
+  const client = new SwitchableChatClient({ routeFile,
+    official: { isConfigured: true, async complete() { officialCalls++; return 'official'; } },
+    httpTrial: { isConfigured: true, async complete() { throw Object.assign(new Error('quota'), { name: 'QqUsageLimitError' }); } } });
+  await assert.rejects(client.complete([], 'question'), { name: 'QqUsageLimitError' });
+  client.httpTrial.complete = async (_h, _u, o) => o.onBeforeUpstreamRequest({});
+  await assert.rejects(client.complete([], 'question', { onBeforeUpstreamRequest: () => { throw Error('ledger failed'); } }), /ledger failed/);
+  assert.equal(officialCalls, 0); assert.equal(client.httpCooldownUntil, 0);
+});
+
+test('HTTP 用量单独计量；官方补答也保留独立账本记录', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'http-route-cost-'));
+  const tracker = new QqUsageTracker({ databaseFilePath: path.join(dir, 'usage.sqlite') });
+  t.after(() => { tracker.close(); rmSync(dir, { recursive: true, force: true }); });
+  const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', validated: true }));
+  let fail = false;
+  const client = createSwitchableChatClient({ env: { LLM_API_KEY: 'official-secret', LLM_MODEL: 'deepseek-flash', COMMANDCODE_HTTP_TOKEN: 'http-secret', QQ_LLM_ROUTE_FILE: routeFile },
+    tracker, logger: { warn() {} }, fetchImpl: async (url, options) => {
+      const http = url.includes(':8796/'), request = JSON.parse(options.body);
+      assert.equal(options.headers.Authorization, http ? 'Bearer http-secret' : 'Bearer official-secret');
+      if (http && fail) return Response.json({ error: { message: 'upstream unavailable' } }, { status: 503 });
+      return Response.json({ model: request.model, usage: { prompt_tokens: 20, completion_tokens: 5 }, choices: [{ message: { content: 'ok' } }] });
+    } });
+  await client.complete([], 'hello', { usageSource: 'http-ok' }); fail = true;
+  await client.complete([], 'fallback', { usageSource: 'http-fallback' });
+  const rows = tracker.ensureOpen().prepare("SELECT source,model,input_tokens FROM qq_usage_events WHERE kind='llm'").all();
+  assert.deepEqual(rows.map(r => [r.source, r.model, r.input_tokens]), [
+    ['http-ok', 'commandcode-http/deepseek-v4.1-flash', 20],
+    ['http-fallback', 'commandcode-http/deepseek-v4.1-flash', 0],
+    ['http-fallback', 'deepseek-flash', 20],
+  ]);
+});
+
+test('内部账本在预留或结算时报错，也不能触发官方收费请求', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'http-accounting-error-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', validated: true }));
+  for (const phase of ['start', 'finish']) {
+    let httpCalls = 0, officialCalls = 0;
+    const tracker = { startLlmCall() { if (phase === 'start') throw Error('ledger start failed'); return {}; },
+      finishLlmCall(reservation) { if (reservation && phase === 'finish') throw Error('ledger finish failed'); } };
+    const raw = new OpenAICompatibleChatClient({ apiKey: 'local-key', baseUrl: 'http://127.0.0.1:1/v1', model: 'http-test', fetchImpl: async () => {
+      httpCalls++; return Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1 }, choices: [{ message: { content: 'answer' } }] });
+    } });
+    const client = new SwitchableChatClient({ routeFile, httpTrial: new UsageTrackedChatClient(raw, tracker),
+      official: { isConfigured: true, async complete() { officialCalls++; return 'official'; } } });
+    await assert.rejects(client.complete([], 'question'), /ledger .* failed/);
+    assert.equal(httpCalls, phase === 'start' ? 0 : 1); assert.equal(officialCalls, 0);
+  }
 });

@@ -1,5 +1,11 @@
 const DEFAULT_TIMEOUT_MS = 60_000;
 
+// Distinguish provider failures from accounting/caller failures before a
+// switchable client considers a second (potentially paid) provider attempt.
+export class ChatProviderError extends Error {
+  constructor(message, options) { super(message, options); this.name = 'ChatProviderError'; }
+}
+
 export function buildMessages(history = [], userContent, options = {}) {
   return [
     ...(!options.deferSystemPromptAfterSharedContext
@@ -101,7 +107,8 @@ export class OpenAICompatibleChatClient {
       // Every HTTP attempt (including tool rounds and compatibility retries)
       // must pass accounting/limits before the provider can charge it.
       await options.onBeforeUpstreamRequest?.({ model: this.model });
-      const response = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
+      let response;
+      try { response = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
@@ -122,7 +129,9 @@ export class OpenAICompatibleChatClient {
             : {}),
         }),
         signal: controller.signal,
-      });
+      }); } catch (error) {
+        throw new ChatProviderError(controller.signal.aborted ? `大模型请求超时（${timeoutMs}ms）` : '大模型连接失败', { cause: error });
+      }
 
       if (!response.ok) {
         let detail = '';
@@ -132,13 +141,14 @@ export class OpenAICompatibleChatClient {
         } catch {
           // 非 JSON 错误页不写入日志，避免泄露上游信息。
         }
-        const error = new Error(`大模型请求失败（HTTP ${response.status}）${detail}`);
+        const error = new ChatProviderError(`大模型请求失败（HTTP ${response.status}）${detail}`);
         error.status = response.status;
         error.detail = detail;
         throw error;
       }
 
-      return response.json();
+      try { return await response.json(); }
+      catch (error) { throw new ChatProviderError(controller.signal.aborted ? `大模型请求超时（${timeoutMs}ms）` : '大模型响应解析失败', { cause: error }); }
     };
 
     try {
@@ -164,7 +174,7 @@ export class OpenAICompatibleChatClient {
         const content = message?.content?.trim();
         const toolCalls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
         if (!toolCalls.length || !toolsEnabled) {
-          if (!content) throw new Error('大模型返回了空内容');
+          if (!content) throw new ChatProviderError('大模型返回了空内容');
           return content;
         }
         if (typeof options.onToolCall !== 'function') {

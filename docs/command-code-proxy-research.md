@@ -1,12 +1,12 @@
 # Command Code Go 反代方式调研
 
-核实日期：2026-12-08。本轮只读取公开文档、仓库源码和 issue；没有运行第三方代理、配置账户密钥或新增模型调用。生产 bot 保持官方 DeepSeek API，原 CLI 试验三次额度已经耗尽。
+核实日期：2026-12-08。下文记录最初的只读调研。随后用户明确选择直连 HTTP，现已实现并部署；工具往返通过，严格人格/格式检查未通过，生产仍为官方。最新结果与扣费见 [HTTP 适配实施记录](command-code-http-adapter.md)。原 CLI 三次试验账本未重置。
 
 ## 结论
 
 检视的几个 Go 代理项目采用常驻 HTTP 服务，直接转换并发送 Command Code 的内部生成协议，而非每条消息启动一次完整 CLI。这种结构能去掉本地完整 CLI 的重复启动，并让调用方直接提供 system、messages 和 tools，有机会减少额外编程助手上下文。不能据此保证上游延迟、套餐政策或长期稳定性。
 
-针对本 bot 的“保住回答能力和稳定性”要求，优先验证官方公开的 ACP 常驻接口，作为现有逐次启动方案的替代实验；它仍运行官方 CLI，能够复用进程，但未证明能消除固定提示词或会话初始化成本。若专门比较更低输入开销的第三方协议代理，`peach0x33a/cmdcode2api` 是本轮协议更新较及时的参考候选，暂不直接部署为主通道。
+最初建议比较官方 ACP 与内部协议代理；用户随后选择后者，实际实现不再使用 CLI/ACP。`peach0x33a/cmdcode2api` 是新协议参考资料，仓库采用自行实现的适配层。ACP 的以下分析保留为调研记录，不是当前实施方向。
 
 官方 [Pi provider 的说明](https://github.com/CommandCodeAI/pi-commandcode-provider/blob/26e5fe68c2ab4c4d92216cc6114b27eb9401b516/README.md#prerequisites) 明确写 Go 仅供 CLI 使用，不授权该 provider 或其他外部工具使用 Go 凭证。官方 [Provider API 文档](https://commandcode.ai/docs/provider) 也明确 Go 月度额度不支付 Provider API 请求。第三方项目技术上可转接，与平台正式支持范围是两件事；不能把社区案例当作套餐承诺。ACP 是官方文档公开的 CLI 接入接口，但 bot 的具体适配能力与扣费仍须单独验证。
 
@@ -64,7 +64,7 @@ GitHub 的 `updated_at` 会受仓库活动影响，不等同代码最近更新�
 
 源码依据：[新版请求发送与参数转换](https://github.com/peach0x33a/cmdcode2api/blob/a93ee0d03e222511af0ccf1cd4e2f1d358dc0d5b/internal/app/cc.go)、[接受的请求字段](https://github.com/peach0x33a/cmdcode2api/blob/a93ee0d03e222511af0ccf1cd4e2f1d358dc0d5b/internal/app/types.go)、[旧版代理配置及重试说明](https://github.com/MAXeaglet/commandcode-proxy/blob/972828aff37f07c9cb12959bc6a1f4d44aaa005a/README.md)。
 
-## 建议验证顺序
+## 初始验证建议（实施方向已由用户选择更新）
 
 1. 保持官方主路由，先为现有适配器准备分阶段计时：排队、进程/会话准备、上游首事件、首个文字、完成；仅记录元数据与 token，不记录密钥或完整群聊原文。
 2. 优先做 ACP 常驻进程的离线协议验证。同一固定工作目录内创建隔离会话；让 bot 继续管理上下文，避免同时积累 CLI 历史并重复塞入完整 bot 历史。验证取消、跨群隔离、进程退出与重建；不要假定新 session 没有初始化成本。
@@ -72,4 +72,4 @@ GitHub 的 `updated_at` 会受仓库活动影响，不等同代码最近更新�
 4. 后续真实评测仍须独立评测 Key、明确的小批次请求上限、持久账本；当前三次上限不能自动重置。比较人格、未知梗查证、FGO 工具检索、JSON 和格式，同时采集端到端延迟、首文字时间、缓存与套餐实际扣减。
 5. 成功后才考虑小范围切换。短截止时间、未验证的工具/图片/思考控制仍走官方。若新增失败后官方补答，必须先取消试验请求、只补发一次、遵守剩余总时限，并记录两边可能产生的费用；涉及有副作用的工具时不得重复执行。
 
-以上为建议，未实现 ACP、直接协议代理或自动官方补答，也未扩大评测额度。现有官方 API 与切换能力完整保留。
+以上为当时的调研建议。后续直连实现、自动回退、明确调整后的测试额度和未通过项均以 [HTTP 实施记录](command-code-http-adapter.md) 为准。官方 API 与切换能力完整保留。
