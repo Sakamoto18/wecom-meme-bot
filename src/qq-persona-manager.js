@@ -20,6 +20,7 @@ function profileText(profile) {
   const parts = [];
   if (profile.styleRules?.length) parts.push(`表达规则：${profile.styleRules.join('；')}`);
   if (profile.preferredPhrases?.length) parts.push(`偏好口癖：${profile.preferredPhrases.join('、')}`);
+  if (profile.referencePhrases?.length) parts.push(`只供了解的原句（非口癖）：${profile.referencePhrases.join('、')}`);
   if (profile.avoidPatterns?.length) parts.push(`避免表达：${profile.avoidPatterns.join('；')}`);
   if (profile.examples?.length) {
     parts.push(`示例：${profile.examples.map((entry) => `“${entry.input}”→“${entry.output}”`).join('；')}`);
@@ -33,6 +34,8 @@ function mergeProfiles(previous, next) {
     preferredPhrases: [...new Set([...(previous?.preferredPhrases ?? []), ...(next?.preferredPhrases ?? [])])],
     avoidPatterns: [...new Set([...(previous?.avoidPatterns ?? []), ...(next?.avoidPatterns ?? [])])],
     examples: [...(previous?.examples ?? []), ...(next?.examples ?? [])],
+    ...((previous?.referencePhrases?.length || next?.referencePhrases?.length)
+      ? { referencePhrases: [...new Set([...(previous?.referencePhrases || []), ...(next?.referencePhrases || [])])] } : {}),
   };
 }
 
@@ -267,6 +270,16 @@ export class QqPersonaManager {
       return { handled: true, mode: 'persona-disabled', messages: [{ type: 'text', text: `已停用${scopeLabel(profile.scopeType, profile.scopeId)}；历史版本仍可用 /persona undo 恢复。` }] };
     }
     return { handled: true, mode: 'persona-help', messages: [{ type: 'text', text: this.formatHelp() }] };
+  }
+
+  referenceCatalogueFor(message) {
+    if (!this.enabled) return [];
+    return this.store.getProfilesFor({
+      userId: message?.from?.userid ?? message?.userId ?? '',
+      groupId: message?.chattype === 'group' ? message?.chatid ?? message?.groupId : '',
+    }).flatMap(entry => (entry.profile.referencePhrases || []).map((text, index) => ({
+      id: `${entry.id}:${index}`, text,
+    }))).slice(0, 72);
   }
 
   contextFor(message) {

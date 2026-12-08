@@ -154,3 +154,23 @@ test('口癖与示例满额后不再静默丢弃新输入', async () => {
     assert.equal(store.getStats().pendingEvents, 0);
   });
 });
+
+
+test('原句目录遵守全局群用户范围，追加人格不会丢失已存资料', async () => {
+  await withManager(async ({ store, manager }) => {
+    for (const [scopeType, scopeId, phrase] of [
+      ['global','global','全局资料'],['group','g1','本群资料'],['group','g2','别群资料'],
+      ['user','u1','本人资料'],['user','u2','他人资料']]) {
+      const event = store.createPending({ scopeType, scopeId, actorUserId: 'admin',
+        sourceText: '供了解', profile: { referencePhrases: [phrase] } });
+      store.approve(event.id, 'admin');
+    }
+    const message = { from: { userid: 'u1' }, chattype: 'group', chatid: 'g1' };
+    assert.deepEqual(manager.referenceCatalogueFor(message).map(r => r.text), ['全局资料','本群资料','本人资料']);
+    assert.deepEqual(manager.referenceCatalogueFor({ ...message, chattype: 'single' }).map(r => r.text), ['全局资料','本人资料']);
+    manager.handle({ userId:'u1', text:'记住我的角色习惯：少绕弯' });
+    manager.handle({ userId:'u1', text:'确认保存' });
+    assert.deepEqual(store.getActive('user','u1').profile.referencePhrases, ['本人资料']);
+    assert.equal(manager.contextFor(message).includes('本人资料'), false);
+  });
+});

@@ -3701,6 +3701,7 @@ export class QqBotService {
       this.identityContextSafetyPrompt,
       buildProtectedIdentityContext(turnProtectedRoles),
     ].filter(Boolean).join('\n\n');
+    const personaReferences = this.personaManager?.referenceCatalogueFor?.(message) || [];
     const personaContext = this.personaManager?.contextFor?.(message) ?? '';
     const priorityPersonaContext = this.personaManager?.priorityContextFor?.(message) ?? '';
 
@@ -3980,7 +3981,7 @@ export class QqBotService {
         && !options.pureBotMention
         && String(content ?? '').trim()) {
         turnPlan = await this.replyTurnPlanner.plan({
-          content, localLanguageEntries,
+          content, localLanguageEntries, personaReferences,
           currentQuestion: imageQuestion,
           now: Date.now(),
           history,
@@ -4161,7 +4162,7 @@ export class QqBotService {
           quote: extractMessageText(message?.quote), history, chatClient: this.chatClient,
         }) : null;
       const generateReply = (input, blocks) => generateConversationReply({
-        gameKnowledge,
+        gameKnowledge, personaReferences,
         content,
         roleplayImmersion: this.roleplayImmersion,
         videoLearningGate: learningWaiter

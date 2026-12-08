@@ -82,7 +82,7 @@ test('人格上下文按全局、群、用户范围合并并限制长度', async
     assert.match(context, /全局/);
     assert.match(context, /当前群/);
     assert.match(context, /结论先说/);
-    assert.match(context, /询问、测试或质疑口癖是否生效时，必须原样示范/);
+    assert.match(context, /抱怨乱用不能触发示范/);
     assert.match(context, /朋友间可以按当前语境接自嘲、假夸和互损/);
     assert.ok(context.length <= 500);
     store.close();
@@ -116,5 +116,28 @@ test('全局人格可以生成不受普通上下文上限截断的最高优先�
     assert.match(priority, /第三条全局规则/);
     assert.ok(priority.length > 500);
     store.close();
+  });
+});
+
+
+test('只供了解的原句持久保存，但不进入普通或高优先级人格提示', async () => {
+  await withTemporaryDirectory(async directory => {
+    const databaseFilePath = path.join(directory, 'persona.sqlite');
+    const store = new QqPersonaStore({ databaseFilePath });
+    await store.load();
+    const phrase = '你舍得打破这份宁静吗？';
+    const event = store.createPending({ scopeType: 'global', scopeId: 'global', actorUserId: 'admin',
+      sourceText: '只需了解，不作为口癖', profile: { styleRules: ['贴合当前话题'], referencePhrases: [phrase] } });
+    store.approve(event.id, 'admin');
+    store.close();
+    const reopened = new QqPersonaStore({ databaseFilePath });
+    await reopened.load();
+    try {
+      const active = reopened.getActive('global', 'global');
+      assert.deepEqual(active.profile.referencePhrases, [phrase]);
+      assert.equal(reopened.formatContext([active]).includes(phrase), false);
+      assert.equal(reopened.formatPriorityContext(active).includes(phrase), false);
+      assert.deepEqual(reopened.getEvent(event.id).profile.referencePhrases, [phrase]);
+    } finally { reopened.close(); }
   });
 });

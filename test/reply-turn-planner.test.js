@@ -260,3 +260,21 @@ test('规划超时、异常或非法 JSON 时静默降级', async () => {
   });
   assert.equal(await invalid.plan({ content: '你好' }), null);
 });
+
+
+test('原句资料只供语义规划，示范与资料引用必须明确选择', async () => {
+  const calls = [];
+  const planner = new ReplyTurnPlanner({chatClient: {isConfigured: true,
+    async complete(history, input, options) {
+      calls.push(options);
+      return JSON.stringify({persona_demonstration: false,reference_use:{kind:'explain',ids:['ref-1']}});
+    } }});
+  const plan = await planner.plan({content:'这句是什么意思',personaReferences:[{id:'ref-1',text:'原句资料'}]});
+  assert.deepEqual(plan.referenceUse, {kind:'explain',ids:['ref-1']});
+  assert.equal(plan.personaDemonstration, false);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].sharedContext, /原句资料/);
+  assert.equal(normalizeTurnPlan({persona_demonstration:'true'}).personaDemonstration, false);
+  assert.equal(normalizeTurnPlan({persona_demonstration:true}).personaDemonstration, true);
+  assert.deepEqual(normalizeTurnPlan({reference_use:{kind:'always',ids:'ref-1'}}).referenceUse, {kind:'none',ids:[]});
+});

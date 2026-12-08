@@ -1279,6 +1279,7 @@ test('口癖示范请求被模型空口带过时返回已确认原句，不增�
   let calls = 0;
   const result = await generateConversationReply({
     content: '你口癖呢', modelInput: '你口癖呢', webSearchEnabled: false,
+    turnPlan: normalizeTurnPlan({ persona_demonstration: true }),
     personaContext: '偏好口癖：我们龙龙都是亲切友好的',
     chatClient: { isConfigured: true, async complete() { calls++; return '记住了，当然记住了。'; } },
   });
@@ -1672,6 +1673,7 @@ test('口癖示范保留原句但不把攻击性口癖落到当前用户', async
   const result = await generateConversationReply({
     content: '你口癖呢',
     modelInput: '当前问题：你口癖呢',
+    turnPlan: normalizeTurnPlan({ persona_demonstration: true }),
     personaContext,
     chatClient: {
       isConfigured: true,
@@ -1687,22 +1689,18 @@ test('口癖示范保留原句但不把攻击性口癖落到当前用户', async
   assert.equal(result.review.valid, true);
 });
 
-test('质疑口癖没有生效时也只引用示范，不把口癖反打到用户', async () => {
-  const personaContext = '偏好口癖：敢这么跟我说话，你的🐎是批发的？';
-  const result = await generateConversationReply({
-    content: '刚刚的私聊中没有出现我说的口癖',
-    modelInput: '刚刚的私聊中没有出现我说的口癖',
-    personaContext,
-    chatClient: {
-      isConfigured: true,
-      async complete() {
-        return '敢这么跟我说话，你的🐎是批发的？';
-      },
-    },
-    webSearchEnabled: false,
-  });
-  assert.equal(result.answer, '口癖示范：“敢这么跟我说话，你的🐎是批发的？”');
-  assert.equal(result.roleReplyHadAttack, false);
+test('抱怨或质疑口癖配置不强行追加示范', async () => {
+  for (const content of ['刚刚的私聊中没有出现我说的口癖', '为什么口癖又出现了？别乱发啊']) {
+    let calls = 0;
+    const result = await generateConversationReply({
+      content, modelInput: content, webSearchEnabled: false,
+      personaContext: '偏好口癖：我们龙龙都是亲切友好的',
+      turnPlan: normalizeTurnPlan({ persona_demonstration: false }),
+      chatClient: { isConfigured: true, async complete() { calls++; return '会按当前话题接话。'; } },
+    });
+    assert.equal(result.answer, '会按当前话题接话。');
+    assert.equal(calls, 1);
+  }
 });
 
 test('普通问题中的亲属梗互损按全局人格保留', async () => {
@@ -3200,4 +3198,51 @@ test('歌词召回不覆盖当前图片的具体接话锚点', async () => {
     } },
   });
   assert.ok(calls.every((call) => !/本轮接梗任务；优先于通用互怼/.test(call.prioritySystemPrompt)));
+});
+
+
+test('只供了解的原句不会泄漏到普通回复，空选择及非法ID不能召回', async () => {
+  const phrase = '你舍得打破这份宁静吗？';
+  for (const reference_use of [{ kind: 'none', ids: ['ref-1'] }, { kind: 'quote', ids: ['missing'] }]) {
+    const calls = [];
+    const result = await generateConversationReply({
+      content: '今天吃什么', modelInput: '今天吃什么', webSearchEnabled: false,
+      personaReferences: [{ id: 'ref-1', text: phrase }],
+      turnPlan: normalizeTurnPlan({ knowledge_kind: 'banter', reference_use }),
+      chatClient: { isConfigured: true, async complete(history, input, options) {
+        calls.push({ history, input, options }); return '整碗面吧。';
+      } },
+    });
+    assert.equal(result.answer, '整碗面吧。');
+    assert.equal(calls.length, 1);
+    assert.equal(JSON.stringify(calls).includes(phrase), false);
+  }
+});
+
+test('明确询问留存原句可解释或引用，问出处仍能检索', async () => {
+  for (const needsEvidence of [false, true]) {
+    const phrase = '你舍得打破这份宁静吗？';
+    let searches = 0;
+    const calls = [];
+    const result = await generateConversationReply({
+      content: needsEvidence ? '这句最早出自哪里' : '解释一下刚才那句',
+      personaReferences: [{ id: 'ref-1', text: phrase }, { id: 'ref-2', text: '不能带入的无关资料' }],
+      turnPlan: normalizeTurnPlan({ knowledge_kind: needsEvidence ? 'fact' : 'persona',
+        reference_use: { kind: 'explain', ids: ['ref-1'] }, search: { fact_needed: needsEvidence } }),
+      webSearch: { async search() { searches++; return { results: [{url:'https://example.com/quote',title:'原文',description:'原文及语境'}] }; } },
+      chatClient: { isConfigured: true, async complete(history, input, options) {
+        calls.push({ input, options });
+        if (options.usageSource === 'knowledge-coverage') return JSON.stringify({sufficient: searches > 0, queries: [phrase]});
+        if (options.usageSource === 'knowledge-review') return '{"supported":true}';
+        return JSON.stringify({ answer: '字面是在问要不要打断当前安静；单凭这句话不能确定出处。', sourceIds: searches ? [1] : [] });
+      } },
+    });
+    assert.equal(result.mode, 'reference-answer');
+    assert.equal(result.searchAttempted, needsEvidence);
+    assert.equal(searches, Number(needsEvidence));
+    assert.equal(calls.length, needsEvidence ? 4 : 2);
+    assert.ok(calls.every(call => call.input.includes(phrase)));
+    assert.equal(JSON.stringify(calls).includes('不能带入的无关资料'), false);
+    assert.deepEqual(result.references, needsEvidence ? ['https://example.com/quote'] : []);
+  }
 });

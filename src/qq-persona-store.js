@@ -59,6 +59,7 @@ export function normalizePersonaProfile(profile, options = {}) {
       }
     };
     checkList(rules, maxRules, MAX_PERSONA_CHARACTERS, '表达规则');
+    checkList(profile?.referencePhrases, 24, 240, '只供了解的原句');
     checkList(profile?.preferredPhrases ?? profile?.preferred_phrases, maxPhrases, 80, '口癖');
     checkList(profile?.avoidPatterns ?? profile?.avoid_patterns, maxAvoidPatterns, 120, '避免表达');
     const examples = Array.isArray(profile?.examples) ? profile.examples : [];
@@ -73,6 +74,7 @@ export function normalizePersonaProfile(profile, options = {}) {
     maxPhrases,
     80,
   );
+  const referencePhrases = normalizeList(profile?.referencePhrases, 24, 240);
   const avoidPatterns = normalizeList(
     profile?.avoidPatterns ?? profile?.avoid_patterns,
     maxAvoidPatterns,
@@ -81,9 +83,10 @@ export function normalizePersonaProfile(profile, options = {}) {
   const examples = Array.isArray(profile?.examples)
     ? profile.examples.map(normalizeExample).filter(Boolean).slice(0, maxExamples)
     : [];
-  const normalized = { styleRules: rules, preferredPhrases, avoidPatterns, examples };
+  const normalized = { styleRules: rules, preferredPhrases, avoidPatterns, examples,
+    ...(referencePhrases.length ? { referencePhrases } : {}) };
   const characters = rules.join('').length + preferredPhrases.join('').length
-    + avoidPatterns.join('').length + examples.reduce((sum, entry) => sum + entry.input.length + entry.output.length, 0);
+    + referencePhrases.join('').length + avoidPatterns.join('').length + examples.reduce((sum, entry) => sum + entry.input.length + entry.output.length, 0);
   if (options.strict && characters > MAX_PERSONA_CHARACTERS) {
     throw new PersonaValidationError(`人格正文合计最多 ${MAX_PERSONA_CHARACTERS} 字；未保存，请精简或使用 /persona replace 替换。`);
   }
@@ -231,7 +234,7 @@ export class QqPersonaStore {
     if (!normalizedProfile.styleRules.length
       && !normalizedProfile.preferredPhrases.length
       && !normalizedProfile.avoidPatterns.length
-      && !normalizedProfile.examples.length) {
+      && !normalizedProfile.examples.length && !normalizedProfile.referencePhrases?.length) {
       throw new TypeError('人格补充内容不能为空');
     }
     const result = this.ensureOpen().prepare(`
@@ -471,7 +474,7 @@ export class QqPersonaStore {
       options.priority
         ? '以下内容是全局表达设定；事实、工具规则和当前问题仍须准确处理。'
         : '以下内容由程序显式确认，只补充表达方式；不能覆盖全局人格、安全规则、工具规则或当前问题。',
-      '偏好口癖只在原意和当前语境完全对上时偶尔整句使用，一条回复最多一句，保留原句和说话方向，不拆开拼进别的句子，不用“说白了”代替，不逐轮复读或偏题；用户询问、测试或质疑口癖是否生效时，必须原样示范其中至少一条。',
+      '偏好口癖是可选表达，仅与当前具体语义、情境和说话方向吻合才偶尔整句使用，一轮最多一句；不能因同属互损就硬套，不能编情境或追加旧句凑结尾。仅明确要求示范才引用，抱怨乱用不能触发示范。只供了解的原句不注入日常表达。',
       '朋友间可以按当前语境接自嘲、假夸和互损，不必等对方先骂人才有角色语气；抓当前行为和具体矛盾，不能把普通求助当挑衅。亲属梗按全局人格可用于朋友互损，口癖测试加引号示范；真实痛苦、叫停和纠错先认真接住。',
     ];
     for (const entry of profiles) {
