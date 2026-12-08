@@ -282,6 +282,68 @@ function calculateDeepSeekCosts(rows) {
   };
 }
 
+function modelChannel(model) {
+  // Persisted model IDs distinguish transports, including historical rows.
+  // Never classify the Go DeepSeek alias as official DeepSeek pricing.
+  if (model.startsWith('commandcode-http/')) return ['commandcode-go', 'Command Code Go'];
+  if (model.startsWith('commandcode-cli/')) return ['commandcode-cli', 'Command Code CLI'];
+  if (/^deepseek(?:-|\/|$)/i.test(model)) return ['official-api', '官方 API'];
+  return ['other-api', '其他 / 未识别渠道'];
+}
+
+function calculateModelChannels(llmRows, jevRows, jevPricing) {
+  const total = new Map(), byGroup = new Map(), bySource = new Map();
+  const llmCosts = calculateDeepSeekCosts(llmRows.map((row, i) => ({ ...row, groupId: String(i) }))).byGroup;
+  const jevCosts = calculateJevCosts(jevRows.map((row, i) => ({ ...row, groupId: String(i) })), jevPricing).byGroup;
+  const rows = [
+    ...llmRows.map((row, i) => ({ ...row, cost: llmCosts.get(String(i)) })),
+    ...jevRows.map((row, i) => ({ ...row, cost: {
+      estimatedCostCny: jevCosts.get(String(i)).jevEstimatedCostCny,
+      unpricedCalls: jevCosts.get(String(i)).jevUnpricedCalls,
+    } })),
+  ];
+  for (const row of rows) {
+    const model = String(row.model || '').trim(), [id, label] = modelChannel(model);
+    const group = byGroup.get(row.groupId) || new Map(); byGroup.set(row.groupId, group);
+    const source = bySource.get(row.source) || new Map(); bySource.set(row.source, source);
+    for (const target of [total, group, source]) {
+      const item = target.get(id) || { id, label, calls: 0, succeededCalls: 0, failedCalls: 0,
+        inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0,
+        estimatedCostCny: 0, unpricedCalls: 0, usageMissingCalls: 0, models: new Set() };
+      item.calls++;
+      item[Number(row.succeeded) === 1 ? 'succeededCalls' : 'failedCalls']++;
+      const input = usageNumber(row.inputTokens), output = usageNumber(row.outputTokens);
+      item.inputTokens += input; item.outputTokens += output;
+      item.cachedInputTokens += Math.min(input, usageNumber(row.cachedInputTokens));
+      item.totalTokens += usageNumber(row.totalTokens) || input + output;
+      item.usageMissingCalls += Number(input + output === 0);
+      item.estimatedCostCny += row.cost.estimatedCostCny;
+      item.unpricedCalls += row.cost.unpricedCalls;
+      item.models.add(model); target.set(id, item);
+    }
+  }
+  const serialize = map => {
+    const known = new Map([['official-api', '官方 API'], ['commandcode-go', 'Command Code Go']]);
+    for (const item of map.values()) known.set(item.id, item.label);
+    return [...known].map(([id, label]) => {
+      const item = map.get(id) || { calls: 0, succeededCalls: 0, failedCalls: 0, inputTokens: 0,
+        cachedInputTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostCny: 0,
+        unpricedCalls: 0, usageMissingCalls: 0, models: new Set() };
+      const subscription = id.startsWith('commandcode-');
+      return { ...item, id, label, models: [...item.models].sort(),
+        estimatedCostCny: subscription || (item.calls > 0 && (item.calls === item.unpricedCalls || item.calls === item.usageMissingCalls)) ? null
+          : Math.round(item.estimatedCostCny * 1e9) / 1e9,
+        allowanceCostUsd: null,
+        billingStatus: !item.calls ? 'no-calls' : subscription || item.unpricedCalls === item.calls || item.usageMissingCalls === item.calls ? 'unavailable'
+          : item.unpricedCalls || item.usageMissingCalls ? 'partial' : 'estimated',
+      };
+    });
+  };
+  return { total: serialize(total),
+    byGroup: new Map([...byGroup].map(([id, items]) => [id, serialize(items)])),
+    bySource: new Map([...bySource].map(([id, items]) => [id, serialize(items)])) };
+}
+
 function emptyJevCostSummary() {
   return {
     jevCalls: 0,
@@ -1490,7 +1552,7 @@ export class QqUsageTracker {
         source,
         group_id AS groupId,
         created_at AS createdAt,
-        model,
+        model, succeeded, total_tokens AS totalTokens,
         input_tokens AS inputTokens,
         cached_input_tokens AS cachedInputTokens,
         output_tokens AS outputTokens
@@ -1525,6 +1587,7 @@ export class QqUsageTracker {
         AND created_at >= ? AND created_at < ?
     `).all(start, end);
     const jevCosts = calculateJevCosts(jevRows, this.jevPricing);
+    const modelChannels = calculateModelChannels(costRows, jevRows, this.jevPricing);
     const savingCostRows = database.prepare(`
       SELECT
         group_id AS groupId,
@@ -1570,6 +1633,7 @@ export class QqUsageTracker {
       emptyCostSummary(),
     );
     const privateUsage = {
+      modelChannels: modelChannels.byGroup.get('') || [],
       ...privateCost,
       ...(searchCosts.byGroup.get('') ?? emptySearchCosts()),
       ...(jevCosts.byGroup.get('') ?? serializeJevCostSummary(emptyJevCostSummary())),
@@ -1635,6 +1699,7 @@ export class QqUsageTracker {
         ?? serializeCostSummary(emptyCostSummary());
       return {
         ...groupContext,
+        modelChannels: modelChannels.byGroup.get(row.groupId) || [],
         ...cost,
         ...jevCost,
         ...(searchCosts.byGroup.get(row.groupId) ?? emptySearchCosts()),
@@ -1719,6 +1784,7 @@ export class QqUsageTracker {
       ORDER BY totalTokens DESC, llmCalls DESC, searchCalls DESC, source ASC
     `).all(start, end).map((row) => ({
       source: row.source,
+      modelChannels: modelChannels.bySource.get(row.source) || [],
       llmCalls: Number(row.llmCalls || 0),
       inputTokens: Number(row.inputTokens || 0),
       cachedInputTokens: Number(row.cachedInputTokens || 0),
@@ -1744,7 +1810,10 @@ export class QqUsageTracker {
     for (const source of sources) {
       const [id, label] = category(source.source);
       const item = purposes.get(id) ?? { id, label, modelCostCny: 0, searchCostCny: 0, totalCostCny: 0,
-        llmCalls: 0, searchCalls: 0, tokens: 0, unpricedCalls: 0, sources: [] };
+        llmCalls: 0, searchCalls: 0, tokens: 0, unpricedCalls: 0, sources: [], modelChannelCalls: {} };
+      for (const channel of source.modelChannels) {
+        item.modelChannelCalls[channel.id] = (item.modelChannelCalls[channel.id] || 0) + channel.calls;
+      }
       item.modelCostCny += source.estimatedCostCny + source.jevEstimatedCostCny;
       item.searchCostCny += source.searchEstimatedCostCny;
       item.totalCostCny = item.modelCostCny + item.searchCostCny;
@@ -1758,6 +1827,7 @@ export class QqUsageTracker {
     return {
       startAt: start,
       endAt: end,
+      modelChannels: modelChannels.total,
       dataAvailableFrom: availability.firstAt === null
         ? null
         : Number(availability.firstAt),

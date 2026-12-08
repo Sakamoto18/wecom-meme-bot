@@ -58,6 +58,58 @@ def usd(value):
     return f'${number(value):,.2f}'
 
 
+def channel_call_summary(row):
+    labels = {'official-api': '官方', 'commandcode-go': 'Go',
+              'commandcode-cli': 'CLI', 'other-api': '其他'}
+    counts = row.get('modelChannelCalls')
+    if counts is None:
+        counts = {c['id']: c.get('calls') for c in row.get('modelChannels') or []}
+    return ' / '.join(f'{labels.get(key, key)} {int(number(value)):,} 次'
+                      for key, value in counts.items()
+                      if number(value) or key in ('official-api', 'commandcode-go'))
+
+
+def model_channel_rows(report):
+    rows = []
+    for channel in report.get('modelChannels') or []:
+        calls = int(number(channel.get('calls')))
+        subscription = str(channel.get('id', '')).startswith('commandcode-')
+        if not calls:
+            billing = '本时段未调用'
+        elif subscription:
+            billing = '套餐额度消耗：未获取，待平台账单核对'
+        elif channel.get('estimatedCostCny') is None:
+            billing = '费用未计价'
+        else:
+            billing = f"已计价约 {money(channel['estimatedCostCny'])}"
+            if channel.get('billingStatus') == 'partial':
+                billing += '（部分未计价）'
+        usage = (f"{calls:,} 次 · 成功 {int(number(channel.get('succeededCalls'))):,}"
+                 f" / 失败 {int(number(channel.get('failedCalls'))):,}"
+                 f" · 输入 {int(number(channel.get('inputTokens'))):,}"
+                 f" / 输出 {int(number(channel.get('outputTokens'))):,}"
+                 f" · 合计 {int(number(channel.get('totalTokens'))):,} Token")
+        cache = f"输入缓存命中 {int(number(channel.get('cachedInputTokens'))):,} Token（已包含在输入中）"
+        missing = int(number(channel.get('usageMissingCalls')))
+        if missing:
+            cache += f' · {missing:,} 次无 Token 回执'
+        rows.append(dict(label=channel.get('label', channel.get('id', '未知渠道')),
+                         billing=billing, usage=usage, cache=cache))
+    return rows
+
+
+MODEL_CHANNEL_NOTE = '按实际调用渠道统计，含后台学习；失败、重试及自动切换分别记账。'
+MODEL_BILLING_NOTE = 'Go / CLI 套餐费与额度消耗未计入人民币合计；未知费用不按零元处理。'
+
+
+def model_channel_lines(report):
+    rows = model_channel_rows(report)
+    if not rows:
+        return []
+    return ['模型调用渠道：', *[f"{r['label']}｜{r['billing']}\n{r['usage']}\n{r['cache']}" for r in rows],
+            MODEL_CHANNEL_NOTE, MODEL_BILLING_NOTE]
+
+
 EXA_STATE_LABELS = {
     'exhausted': '已用完',
     'credits-exhausted': '已用完',
@@ -197,9 +249,14 @@ def render_usage_report(report, names=None):
     catchup_title, catchup_rows = catchup_lines(report.get('videoLearningCatchup'))
     breakdown = report.get('costBreakdown') or {}
     purpose_rows = breakdown.get('items') or []
+    channel_rows = model_channel_rows(report)
+    channel_height = 110 + len(channel_rows) * 102 if channel_rows else 0
+    if channel_rows:
+        notes.append(MODEL_BILLING_NOTE)
     output = []
     for page_index, subset in enumerate(pages):
-        chart_bottom = 532 + max(1, len(subset)) * 112
+        chart_top = 420 + channel_height
+        chart_bottom = chart_top + 112 + max(1, len(subset)) * 112
         # The key panel goes on the last page, between the chart and the notes.
         exa_height = 112 + len(exa_rows) * 58 if exa_rows and page_index == len(pages) - 1 else 0
         catchup_height = 84 + len(catchup_rows) * 34 if catchup_title and page_index == len(pages) - 1 else 0
@@ -214,7 +271,7 @@ def render_usage_report(report, names=None):
         draw.rounded_rectangle((32, 30, 1168, 277), radius=24, fill='#17263E')
         text(64, 54, '龙玉涛 Bot · 用量日报', 34, '#FFFFFF')
         text(64, 104, period, 21, '#B0BED2')
-        text(64, 155, '已记录总费用（估算）', 23, '#B0BED2')
+        text(64, 155, '已计价费用（估算）', 23, '#B0BED2')
         text(64, 189, money(grand_total), 51, '#FFFFFF')
         text(650, 166, f"消息 {int(number(totals.get('requests'))):,}   模型调用 {int(number(totals.get('llmCalls')) + number(jev.get('jevCalls'))):,}", 24, '#FFFFFF', 460)
         text(650, 211, f"搜索 API {int(number(totals.get('searchCalls'))):,}   缓存命中 {int(number(totals.get('searchCacheHits'))):,}", 23, '#B0BED2', 460)
@@ -222,22 +279,39 @@ def render_usage_report(report, names=None):
                    ('Jev', money(jev.get('jevEstimatedCostCny')), COLORS[2]),
                    (search_label, search_value, COLORS[3]),
                    ('模型输入缓存命中', percent(number(totals.get('cachedInputTokens')) + number(jev.get('jevCachedInputTokens')), number(totals.get('inputTokens')) + number(jev.get('jevInputTokens'))), COLORS[1])]
+        if channel_rows:
+            channels = {c['id']: c for c in report['modelChannels']}
+            official = channels.get('official-api') or {}
+            go = channels.get('commandcode-go') or {}
+            official_value = '未计价' if official.get('estimatedCostCny') is None else money(official['estimatedCostCny'])
+            metrics[:2] = [('官方 API · 已计价', official_value, COLORS[0]),
+                           ('Command Code Go', f"{int(number(go.get('calls'))):,} 次", COLORS[2])]
         for i, (label, value, color) in enumerate(metrics):
             x = 32 + i * 288
             draw.rounded_rectangle((x, 297, x + 272, 400), radius=16, fill='white')
             text(x + 20, 311, label, 21, MUTED)
             text(x + 20, 345, value, 31, color, 234)
-        draw.rounded_rectangle((32, 420, 1168, chart_bottom + 10), radius=18, fill='white')
-        text(56, 441, '各群费用分布', 27)
-        text(930, 447, f'{page_index + 1} / {len(pages)} 页', 21, MUTED)
+        if channel_rows:
+            draw.rounded_rectangle((32, 420, 1168, chart_top - 20), radius=18, fill='white')
+            text(56, 438, '模型调用渠道', 27)
+            text(56, 477, MODEL_CHANNEL_NOTE, 19, MUTED, 1080)
+            for i, row in enumerate(channel_rows):
+                y = 515 + i * 102
+                text(56, y, row['label'], 24, width=340)
+                text(420, y + 2, row['billing'], 22, COLORS[0], 720)
+                text(56, y + 35, row['usage'], 19, INK, 1080)
+                text(56, y + 64, row['cache'], 18, MUTED, 1080)
+        draw.rounded_rectangle((32, chart_top, 1168, chart_bottom + 10), radius=18, fill='white')
+        text(56, chart_top + 21, '各群已计价费用与调用', 27)
+        text(930, chart_top + 27, f'{page_index + 1} / {len(pages)} 页', 21, MUTED)
         for i, (label, color) in enumerate(zip(('未缓存输入', '缓存输入', '模型输出', 'Exa 搜索'), COLORS)):
             x = 56 + i * 264
-            draw.rounded_rectangle((x, 492, x + 16, 508), radius=4, fill=color)
-            text(x + 26, 483, label, 21, MUTED)
+            draw.rounded_rectangle((x, chart_top + 72, x + 16, chart_top + 88), radius=4, fill=color)
+            text(x + 26, chart_top + 63, label, 21, MUTED)
         if not subset:
-            text(56, 554, '本时段暂无用量记录', 25, MUTED)
+            text(56, chart_top + 134, '本时段暂无用量记录', 25, MUTED)
         for i, row in enumerate(subset):
-            y = 534 + i * 112
+            y = chart_top + 114 + i * 112
             text(56, y, row['label'], 24, width=1040)
             text(56, y + 38, row.get('displayId', row['groupId']), 19, MUTED, 265)
             x = 342
@@ -255,7 +329,10 @@ def render_usage_report(report, names=None):
             details = f'输入缓存 {percent(cached, inputs)}   ·   搜索 {calls} 次 / 缓存 {hits} 次'
             if number(row.get('searchUnpricedCalls')) + number(row.get('searchUnknownCalls')):
                 details += '   ·   含未计价搜索'
-            text(342, y + 69, details, 18, MUTED, 780)
+            channels = channel_call_summary(row)
+            if channels:
+                details = f'{channels}   ·   {details}'
+            text(56, y + 69, details, 18, MUTED, 1080)
             if i < len(subset) - 1:
                 draw.line((56, y + 103, 1140, y + 103), fill='#EDF0F5')
         if exa_height:
@@ -288,11 +365,12 @@ def render_usage_report(report, names=None):
                 text(56, y, row.get('label', row.get('id', '其他')), 23, width=440)
                 text(520, y, f"模型 {money(row.get('modelCostCny'))}  +  搜索 {money(row.get('searchCostCny'))}", 22, MUTED, 430)
                 text(975, y, money(row.get('totalCostCny')), 24, COLORS[0], 160)
-                detail = f"模型 {int(number(row.get('llmCalls'))):,} 次 · 搜索 {int(number(row.get('searchCalls'))):,} 次 · {int(number(row.get('tokens'))):,} token"
+                calls = channel_call_summary(row) or f"模型 {int(number(row.get('llmCalls'))):,} 次"
+                detail = f"{calls} · 搜索 {int(number(row.get('searchCalls'))):,} 次 · {int(number(row.get('tokens'))):,} token"
                 if number(row.get('unpricedCalls')):
                     detail += f" · 另有 {int(number(row.get('unpricedCalls')))} 次未定价"
                 text(56, y + 34, detail, 18, MUTED, 1060)
-            text(56, top + purpose_height - 52, '学习费用已包含在总额中；按调用发生日计费，未完成或重试也会产生费用。', 18, MUTED, 1090)
+            text(56, top + purpose_height - 52, '合计仅含已计价部分；学习按调用发生日统计，未完成或重试也会产生费用。', 18, MUTED, 1090)
         for i, note in enumerate(notes):
             text(48, notes_top + i * 31, note, 19, MUTED, 1100)
         text(48, height - 41, 'EXA.AI/DOCS/ADMIN/PRICING   ·   CNY   ·   费用按调用时段统计', 17, MUTED)

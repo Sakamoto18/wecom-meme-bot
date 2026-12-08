@@ -10,7 +10,8 @@ import re
 import time
 from zoneinfo import ZoneInfo
 from .video_card import render_video_card
-from .usage_report_card import exa_key_header, exa_key_lines, exa_key_note, render_usage_report
+from .usage_report_card import (exa_key_header, exa_key_lines, exa_key_note, render_usage_report,
+                               channel_call_summary, model_channel_lines)
 from .video_delivery_cache import VideoDeliveryCache, VideoForwardRejected
 from .qq_sticker import QqSticker
 from .crazy_thursday import generate_crazy_thursday_copy, nearby_holiday_context, parse_crazy_thursday_entry_command
@@ -966,13 +967,13 @@ class LongtuQqBridge(Star):
         lines = [
             f"【龙玉涛 Bot 日报｜{report_date:%Y-%m-%d}{header_suffix}】",
             (
-                f"DeepSeek 约 {self._money(deepseek_cost)}｜Jev 约 "
+                f"主模型已计价约 {self._money(deepseek_cost)}｜Jev 已计价约 "
                 f"{self._money(jev_total_cost)}｜消息 "
-                f"{self._number(totals.get('requests'))}｜DeepSeek API "
+                f"{self._number(totals.get('requests'))}｜主模型调用 "
                 f"{self._number(llm_calls)} 次（主回复 "
                 f"{self._number(primary_reply_calls)}、复核 "
                 f"{self._number(secondary_review_calls)}、其他流程 "
-                f"{self._number(other_llm_calls)}）｜DeepSeek Token "
+                f"{self._number(other_llm_calls)}）｜主模型 Token "
                 f"{self._number(total_tokens)}"
             ),
             (
@@ -983,6 +984,7 @@ class LongtuQqBridge(Star):
                 f"（结果缓存 {search_cache_rate:.1f}%）"
             ),
         ]
+        lines.extend(model_channel_lines(report))
         lines.append(
             f"Exa 搜索约 {self._money(search_pricing.get('searchEstimatedCostCny'))}｜"
             f"搜索未计价 {int(search_pricing.get('searchUnpricedCalls') or 0)} 次｜"
@@ -1021,10 +1023,13 @@ class LongtuQqBridge(Star):
         private_total_tokens = int(private_usage.get("totalTokens") or 0)
         if private_cost or private_llm_calls or private_total_tokens:
             lines.append(
-                f"私聊用量：约 {self._money(private_cost)}（DeepSeek）｜API "
+                f"私聊 / 后台学习 / 未归属群：主模型已计价约 {self._money(private_cost)}｜调用 "
                 f"{self._number(private_llm_calls)} 次｜Token "
                 f"{self._number(private_total_tokens)}",
             )
+        private_channels = channel_call_summary(private_usage)
+        if private_channels:
+            lines.append(f"私聊 / 后台学习 / 未归属群渠道：{private_channels}")
         private_jev_calls = int(private_usage.get("jevCalls") or 0)
         if private_jev_calls:
             private_jev_cost = float(private_usage.get("jevEstimatedCostCny") or 0)
@@ -1051,7 +1056,7 @@ class LongtuQqBridge(Star):
                 lines.append(
                     f"费用提醒：另有 {self._number(pricing.get('unpricedCalls'))} 次调用"
                     f"（{self._number(pricing.get('unpricedTokens'))} token）"
-                    "未匹配已知 DeepSeek 型号，未计入上述金额。",
+                    "暂无适用单价（含 Go 套餐调用），未计入上述金额。",
                 )
         data_available_from = int(report.get("dataAvailableFrom") or 0)
         report_start = int(report.get("startAt") or 0)
@@ -1075,6 +1080,14 @@ class LongtuQqBridge(Star):
                 )
             lines.append(exa_key_note(exa_keys))
         lines.extend(catchup_report_lines(report.get("videoLearningCatchup")))
+        purpose_rows = (report.get('costBreakdown') or {}).get('items') or []
+        if purpose_rows:
+            lines.append('全部消费去向（含后台学习，仅汇总已计价费用）：')
+            for item in purpose_rows:
+                calls = channel_call_summary(item) or f"模型 {self._number(item.get('llmCalls'))} 次"
+                lines.append(f"{item.get('label', item.get('id', '其他'))}｜已计价 {self._money(item.get('totalCostCny'))}｜"
+                             f"{calls}｜搜索 {self._number(item.get('searchCalls'))} 次｜"
+                             f"{self._number(item.get('tokens'))} Token")
         blocked = int(totals.get("blockedLlmCalls") or 0)
         blocked_search = int(totals.get("blockedSearchCalls") or 0)
         if blocked or blocked_search:
@@ -1104,13 +1117,16 @@ class LongtuQqBridge(Star):
                     if int(group.get("jevCalls") or 0) else ""
                 )
                 lines.append(
-                    f"{index}. {display}｜DeepSeek {self._money(group_cost)}｜"
-                    f"Jev {self._money(group_jev_cost)}｜消息 "
+                    f"{index}. {display}｜主模型已计价 {self._money(group_cost)}｜"
+                    f"Jev 已计价 {self._money(group_jev_cost)}｜消息 "
                     f"{self._number(group.get('requests'))}｜"
-                    f"DeepSeek API {self._number(group.get('llmCalls'))}｜"
-                    f"DeepSeek Token {self._number(tokens)}｜缓存 {group_llm_cache_rate:.1f}%｜"
+                    f"主模型调用 {self._number(group.get('llmCalls'))}｜"
+                    f"主模型 Token {self._number(tokens)}｜缓存 {group_llm_cache_rate:.1f}%｜"
                     f"搜索 {self._number(search_calls)}{jev_label}",
                 )
+                group_channels = channel_call_summary(group)
+                if group_channels:
+                    lines.append(f"  渠道：{group_channels}")
             top_deepseek_cost = float(groups[0].get("estimatedCostCny") or 0)
             top_jev_cost = float(groups[0].get("jevEstimatedCostCny") or 0)
             top_deepseek_share = (
@@ -1120,7 +1136,7 @@ class LongtuQqBridge(Star):
             top_jev_share = top_jev_cost / jev_total_cost * 100 if jev_total_cost else 0
             if max(top_deepseek_share, top_jev_share) >= 50:
                 lines.append(
-                    f"提醒：第一名群占 DeepSeek 费用 {top_deepseek_share:.1f}%、"
+                    f"提醒：第一名群占主模型已计价费用 {top_deepseek_share:.1f}%、"
                     f"Jev 费用 {top_jev_share:.1f}%，用量较集中。",
                 )
         else:

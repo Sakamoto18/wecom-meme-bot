@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ast
 import asyncio
 import base64
@@ -15,6 +17,8 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from astrbot_plugin_longtu_bridge.usage_report_card import exa_key_lines, render_usage_report, report_rows, parts, total
+from astrbot_plugin_longtu_bridge.usage_report_card import (model_channel_rows, model_channel_lines,
+    channel_call_summary, exa_key_header, exa_key_note, money)
 
 
 def sample():
@@ -31,7 +35,55 @@ def sample():
                             inputTokens=50000, cachedInputTokens=40000))
 
 
+def channel_sample():
+    report = sample()
+    report['modelChannels'] = [
+        dict(id='official-api', label='官方 API', calls=9, succeededCalls=9, failedCalls=0,
+             inputTokens=10000, cachedInputTokens=8000, outputTokens=200, totalTokens=10200,
+             estimatedCostCny=.03, billingStatus='estimated'),
+        dict(id='commandcode-go', label='Command Code Go', calls=4, succeededCalls=3, failedCalls=1,
+             inputTokens=20000, outputTokens=600, totalTokens=20600, cachedInputTokens=10000,
+             estimatedCostCny=None, allowanceCostUsd=None, billingStatus='unavailable', usageMissingCalls=1),
+    ]
+    report['groups'][0]['modelChannels'] = report['modelChannels']
+    report['privateUsage'] = dict(llmCalls=13, modelChannels=report['modelChannels'])
+    report['costBreakdown'] = dict(totalCostCny=.03, items=[dict(label='贴吧学习与审核',
+        modelChannelCalls={'official-api': 9, 'commandcode-go': 4}, tokens=30800, totalCostCny=.03)])
+    return report
+
+
 class RenderTests(unittest.TestCase):
+    def test_model_channels_visible_in_card_and_usage_billing_do_not_conflate(self):
+        import astrbot_plugin_longtu_bridge.usage_report_card as card
+        report = channel_sample()
+        with patch.object(card, 'draw_rich_text', wraps=card.draw_rich_text) as draw:
+            pngs = render_usage_report(report)
+        image = Image.open(io.BytesIO(pngs[0]))
+        image.verify()
+        text = '\n'.join(str(call.args[2]) for call in draw.call_args_list)
+        for expected in ['官方 API', 'Command Code Go', '官方 9 次 / Go 4 次',
+                         '20,600 Token', '1 次无 Token 回执', '套餐额度消耗：未获取',
+                         '已计价费用', '贴吧学习与审核', '套餐费与额度消耗未计入人民币合计']:
+            self.assertIn(expected, text)
+        # Every drawn line fits vertically, including the new summary panel.
+        self.assertTrue(all(call.args[1][1] + 22 < image.height for call in draw.call_args_list))
+        go = model_channel_rows(report)[1]
+        self.assertNotIn('¥', go['billing'])
+        self.assertNotIn('$0', go['billing'])
+        report['modelChannels'][0].update(calls=0, billingStatus='no-calls')
+        self.assertEqual(model_channel_rows(report)[0]['billing'], '本时段未调用')
+
+    def test_channel_panel_preserves_group_pagination_and_optional_channels(self):
+        report = channel_sample()
+        report['groups'] = []
+        report['modelChannels'].append(dict(id='commandcode-cli', label='Command Code CLI', calls=1,
+                                             estimatedCostCny=None))
+        for count, expected in ((0, 1), (12, 1), (24, 2)):
+            pages = render_usage_report(report, {str(i): f'群 {i}' for i in range(count)})
+            self.assertEqual(len(pages), expected)
+            for page in pages:
+                Image.open(io.BytesIO(page)).verify()
+
     def test_official_group_name_and_subtitle_never_expose_internal_route(self):
         key = 'qqofficial:1903660238:group:OPENID'
         report = {'groups':[{'groupId':key, 'requests':1}]}
@@ -108,15 +160,35 @@ source = ast.parse((ROOT / 'astrbot_plugin_longtu_bridge/main.py').read_text())
 bridge = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'LongtuQqBridge')
 methods = [n for n in bridge.body if getattr(n, 'name', '') in (
     '_send_usage_report', '_send_requested_usage_report', '_send_daily_usage_report',
-    '_send_current_usage_report', '_prepare_usage_report')]
+    '_send_current_usage_report', '_prepare_usage_report', '_format_usage_report')]
 ns = dict(asyncio=asyncio, base64=base64, logger=logging.getLogger('test'),
           datetime=datetime, timedelta=timedelta, datetime_time=datetime_time,
           REPORT_TIMEZONE=ZoneInfo('Asia/Shanghai'), render_usage_report=render_usage_report,
+          model_channel_lines=model_channel_lines, channel_call_summary=channel_call_summary,
+          exa_key_lines=exa_key_lines, exa_key_header=exa_key_header, exa_key_note=exa_key_note,
+          catchup_report_lines=lambda run: [],
           Comp=SimpleNamespace(Image=SimpleNamespace(fromBase64=lambda data: ('image', data)), Plain=lambda text: ('plain', text)),
           MessageChain=lambda chain: chain)
 exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(name='Bridge', bases=[],
     keywords=[], body=methods, decorator_list=[])], type_ignores=[])), '<bridge>', 'exec'), ns)
 Bridge = ns['Bridge']
+
+
+class TextReportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_text_fallback_has_channels_learning_and_no_fake_go_fee(self):
+        b = Bridge()
+        b._group_catalog = AsyncMock(return_value={})
+        b._group_names = AsyncMock(return_value={})
+        b._money = money
+        b._number = lambda n: f'{int(n or 0):,}'
+        result = await b._format_usage_report({'report': channel_sample()}, datetime(2026, 12, 8))
+        for expected in ['官方 API｜已计价约 ¥0.03', 'Command Code Go｜套餐额度消耗：未获取',
+                         '20,600 Token', '1 次无 Token 回执', '官方 9 次 / Go 4 次',
+                         '贴吧学习与审核', '私聊 / 后台学习 / 未归属群渠道', '仅汇总已计价费用']:
+            self.assertIn(expected, result)
+        self.assertNotIn('DeepSeek API', result)
+        # Old backend / empty report remains compatible.
+        self.assertIn('本期没有群聊上游调用', await b._format_usage_report({'report': {}}, datetime(2026, 12, 8)))
 
 
 def exa_sample():
