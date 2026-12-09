@@ -106,7 +106,7 @@ export class SwitchableChatClient {
         // remaining budgets. Never replay a turn when no continuation exists.
         // A local concurrency limit or a short caller deadline says nothing
         // about account availability. Do not divert all later turns for it.
-        const localFailure = error.code === 'adapter_busy'
+        const localFailure = ['adapter_busy', 'request_timeout'].includes(error.code)
           || (available <= 15_000 && ![401, 402, 403, 429].includes(error.status));
         const cooldownMs = localFailure ? 0 : httpCooldownMs(error);
         if (cooldownMs) this.httpCooldownUntil = Math.max(this.httpCooldownUntil, Date.now() + cooldownMs);

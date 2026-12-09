@@ -156,7 +156,8 @@ export class OpenAICompatibleChatClient {
         }),
         signal: controller.signal,
       }); } catch (error) {
-        throw new ChatProviderError(controller.signal.aborted ? `大模型请求超时（${timeoutMs}ms）` : '大模型连接失败', { cause: error });
+        throw Object.assign(new ChatProviderError(controller.signal.aborted ? `大模型请求超时（${timeoutMs}ms）` : '大模型连接失败', { cause: error }),
+          { code: controller.signal.aborted ? 'request_timeout' : 'connection_failed' });
       }
 
       if (!response.ok) {
@@ -183,7 +184,10 @@ export class OpenAICompatibleChatClient {
       }
 
       try { return await response.json(); }
-      catch (error) { throw new ChatProviderError(controller.signal.aborted ? `大模型请求超时（${timeoutMs}ms）` : '大模型响应解析失败', { cause: error }); }
+      catch (error) {
+        throw Object.assign(new ChatProviderError(controller.signal.aborted ? `大模型请求超时（${timeoutMs}ms）` : '大模型响应解析失败', { cause: error }),
+          { code: controller.signal.aborted ? 'request_timeout' : 'invalid_provider_response' });
+      }
     };
 
     try {

@@ -226,3 +226,19 @@ test('5 小时、7 天与月度限额都使用平台重置时间，到期下一�
     assert.equal(await client.complete([], '正常后续'), 'go');
   }
 });
+
+test('单次 25 秒上下文请求耗尽本地时限，不使后续正文和图片全局绕过 Go', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'go-local-timeout-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', userApprovedTrial: true }));
+  let go = 0, official = 0;
+  const client = new SwitchableChatClient({ routeFile, logger: {},
+    official: { isConfigured: true, complete: async () => { official++; return 'fallback'; } },
+    httpTrial: { isConfigured: true, async complete() {
+      if (++go === 1) throw Object.assign(new ChatProviderError('request deadline'), { code: 'request_timeout' });
+      return 'go';
+    } } });
+  assert.equal(await client.complete([], '筛选历史', { timeoutMs: 25000, thinking: { type: 'enabled' } }), 'fallback');
+  assert.equal(client.httpCooldownUntil, 0);
+  assert.equal(await client.complete([], [{ type: 'image_url', image_url: { url: 'data:image/png;base64,aGVsbG8=', detail: 'original' } }]), 'go');
+  assert.equal(go, 2); assert.equal(official, 1);
+});

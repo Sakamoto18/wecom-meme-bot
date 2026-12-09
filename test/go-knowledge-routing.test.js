@@ -87,7 +87,7 @@ for (const specimen of specimens) for (const kind of ['fact', 'banter']) {
     assert.equal(result.messages.filter(m => m.type === 'text').map(m => m.text).join(''), specimen.answer);
     assert.deepEqual(f.captured.map(row => row.source), ['roco-route', 'roco-evidence-coverage', 'roco-game-knowledge', 'roco-grounding-review']);
     assert.equal(f.captured.find(row => row.source === 'roco-game-knowledge').go, true);
-    assert.equal(f.captured.find(row => row.source === 'roco-evidence-coverage').go, false); // 12s deadline uses official.
+    assert.equal(f.captured.find(row => row.source === 'roco-evidence-coverage').go, true); // Short calls also use Go.
   });
 }
 

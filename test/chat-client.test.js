@@ -148,7 +148,7 @@ test('OpenAI 兼容客户端允许单次请求覆盖超时时间', async () => {
 
   await assert.rejects(
     client.complete([], '复杂问题', { timeoutMs: 10 }),
-    /请求超时（10ms）/,
+    error => /请求超时（10ms）/.test(error.message) && error.code === 'request_timeout',
   );
 });
 

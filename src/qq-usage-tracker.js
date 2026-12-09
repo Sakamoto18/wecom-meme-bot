@@ -1208,12 +1208,17 @@ export class QqUsageTracker {
     const context = this.currentContext();
     const now = this.now();
     const database = this.ensureOpen();
+    // These legacy per-group budgets protect metered API spending. Go has its
+    // own account windows; keep its usage in reports without consuming this
+    // budget or preventing a later official fallback.
+    const go = modelChannel(String(model || '').trim())[0] === 'commandcode-go';
     const callLimit = this.groupLlmCallLimit(context);
-    if (context.groupId && callLimit > 0) {
+    if (!go && context.groupId && callLimit > 0) {
       const used = Number(database.prepare(`
         SELECT COUNT(*) AS count
         FROM qq_usage_events
         WHERE kind = 'llm' AND allowed = 1
+          AND model NOT GLOB 'commandcode-http/*'
           AND group_id = ? AND created_at >= ?
       `).get(context.groupId, now - HOUR_MS).count);
       if (used >= callLimit) {
@@ -1229,11 +1234,12 @@ export class QqUsageTracker {
       }
     }
     const tokenLimit = this.groupLlmTokenLimit(context);
-    if (context.groupId && tokenLimit > 0) {
+    if (!go && context.groupId && tokenLimit > 0) {
       const usedTokens = Number(database.prepare(`
         SELECT COALESCE(SUM(quota_tokens), 0) AS total
         FROM qq_usage_events
         WHERE kind = 'llm' AND allowed = 1
+          AND model NOT GLOB 'commandcode-http/*'
           AND group_id = ? AND created_at >= ? AND created_at < ?
       `).get(
         context.groupId,

@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from astrbot_plugin_longtu_bridge.forward_protocol import forward_reference
 
 source = ast.parse((Path(__file__).resolve().parents[1] / 'astrbot_plugin_longtu_bridge/main.py').read_text())
 bridge = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'LongtuQqBridge')
@@ -37,6 +38,7 @@ class Forward: pass
 
 namespace = {'__name__': 'astrbot_plugin_longtu_bridge.quote_test', '__package__': 'astrbot_plugin_longtu_bridge', 'Comp': SimpleNamespace(Plain=Plain, Image=Image, Reply=Reply, Forward=Forward),
              'asyncio': asyncio, 'contextlib': contextlib, 're': re, 'time': time,
+             'forward_reference': forward_reference,
              'logger': logging.getLogger('test'), 'MAX_IMAGE_COMPONENTS': 12, 'MAX_FORWARD_IMAGE_COMPONENTS': 24,
              'MAX_QUOTED_REPLY_DEPTH': 3,
              'OUTBOUND_IMAGE_MAX_BASE64_CHARACTERS': 100000,

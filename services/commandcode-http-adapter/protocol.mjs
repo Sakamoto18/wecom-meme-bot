@@ -4,7 +4,9 @@ export const MODEL = 'commandcode-http/deepseek-v4.1-flash';
 export const UPSTREAM_MODEL = 'deepseek/deepseek-v4.1-flash';
 // Local memory protection, not Command Code plan/token quotas. Text and
 // image bytes are counted separately so screenshots cannot evict evidence.
-export const MAX_BODY_BYTES = 20 * 1024 * 1024;
+// Match the QQ API's accepted inline-image envelope. A lower adapter cap
+// would reject normal images already accepted and prepared by the bot.
+export const MAX_BODY_BYTES = 48 * 1024 * 1024;
 export const MAX_TRANSCRIPT_BYTES = 4 * 1024 * 1024;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const named = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
@@ -16,8 +18,10 @@ export class HttpAdapterError extends Error {
 const invalid = message => { throw new HttpAdapterError(422, 'unsupported_request', message); };
 
 function imagePart(part) {
+  // The QQ image builder uses DeepSeek's `original` detail. This endpoint
+  // has no detail field: forward the complete original bytes for every mode.
   if (!only(part, ['type', 'image_url']) || !only(part.image_url, ['url', 'detail'])
-    || (part.image_url.detail !== undefined && !['auto', 'high', 'low'].includes(part.image_url.detail))) return null;
+    || (part.image_url.detail !== undefined && !['auto', 'high', 'low', 'original'].includes(part.image_url.detail))) return null;
   const url = part.image_url.url;
   if (typeof url !== 'string' || !url) return null;
   const data = url.match(/^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/);

@@ -27,6 +27,31 @@ function createTracker(options = {}) {
   };
 }
 
+for (const budget of ['calls', 'tokens']) {
+  test(`Go 使用平台窗口，官方${budget}保护独立计数且不阻断 Go`, async () => {
+    const f = createTracker(budget === 'calls'
+      ? { maxGroupLlmCallsPerHour: 1 } : { maxGroupLlmTokensPerDay: 100 });
+    const complete = model => f.tracker.wrapChatClient({ model, isConfigured: true,
+      async complete(_history, _input, options) {
+        options.onUsage({ usage: { prompt_tokens: 200, completion_tokens: 10 } });
+        return 'ok';
+      },
+    }).complete([], 'fixture', { usageSource: 'conversation-reply' });
+    try {
+      await f.tracker.runWithContext({ groupId: 'g' }, async () => {
+        for (let i = 0; i < 3; i++) assert.equal(await complete('commandcode-http/deepseek-v4.1-flash'), 'ok');
+        assert.equal(await complete('deepseek-flash'), 'ok');
+        await assert.rejects(complete('deepseek-flash'), QqUsageLimitError);
+        assert.equal(await complete('commandcode-http/deepseek-v4.1-flash'), 'ok');
+      });
+      const report = f.tracker.getReport();
+      assert.equal(report.totals.llmCalls, 5);
+      assert.equal(report.totals.totalTokens, 1050);
+      assert.equal(report.modelChannels.find(c => c.id === 'commandcode-go').calls, 4);
+    } finally { f.close(); }
+  });
+}
+
 test('工具多轮、后续失败和兼容重试均逐次记账，已付费用不被最后一轮覆盖', async () => {
   for (const mode of ['tools', 'later-failure', 'unsupported-tools']) {
     const f = createTracker();
