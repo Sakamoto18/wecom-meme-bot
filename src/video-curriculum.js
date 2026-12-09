@@ -97,7 +97,12 @@ export class VideoCurriculum {
     delete run.retryAt;
     const videoLimit = Math.min(this.dailyVideos, Math.max(1, Number(run.videoLimit) || this.dailyVideos));
     try {
-      if (!await this.refreshHead(state, save)) return;
+      // A successful scan is sufficient for this daily batch; queued videos
+      // waiting for the viewer must not re-fetch the homepage every 15 seconds.
+      if (!(Number(state.headCheckedAt) >= Number(run.startedAt)) && !run.headChecked) {
+        if (!await this.refreshHead(state, save)) return;
+        run.headChecked = true;save();
+      }
       while (run.items.length < videoLimit && run.seconds < this.dailySeconds - 20) {
         // Yield between videos so an addressed question does not wait for the whole daily batch.
         if (this.store.nextQueuedTask({ excludeTopicPrefix: `curriculum:${this.mid}:` })) { save(); return; }
@@ -129,12 +134,20 @@ export class VideoCurriculum {
           ({ task } = this.store.createOrJoinTask({
             topicKey: `curriculum:${this.mid}:${video.bvid}`, topic: video.title,
             question: '学习这个视频中的梗、出处、接法和适用场景',
-            metadata: { waiters: [], background: true, directLink: true,
+            metadata: { waiters: [], background: true, curriculum: true, directLink: true,
               preferredBvid: video.bvid, preferredUrl: `https://www.bilibili.com/video/${video.bvid}`,
               materialLimitSeconds: Math.min(c.limits.taskMaterialSeconds, remaining) },
           }));
           video.taskKey = task.taskKey;
           save();
+        }
+        // Explicitly requested daily curriculum has its own video/material
+        // limits. It is not part of the currency budget for other background
+        // work. Migrate old paused tasks without clearing real viewer retries.
+        if (!['completed', 'failed', 'cancelled'].includes(task.status)
+          && (!task.metadata?.curriculum || task.metadata?.budgetWait)) {
+          task = this.store.updateTask(task.taskKey, { metadata: { ...task.metadata, curriculum: true,
+            ...(task.metadata?.budgetWait ? { budgetWait: null, watchRetryAt: 0 } : {}) } });
         }
         if (!['completed', 'failed', 'cancelled'].includes(task.status)) await c.processTask(task);
         const done = this.store.getTask(task.taskKey);
@@ -183,7 +196,8 @@ export class VideoCurriculum {
     const lines = [
       `每日梗百科学习报告 ${run.day}`,
       `主页：https://space.bilibili.com/${this.mid}`,
-      `本轮新增优先入队 ${run.newVideos || 0} 个视频；新增处理后继续原学习进度，共用每日预算。`,
+      `本轮新增优先入队 ${run.newVideos || 0} 个视频；新增处理后继续原学习进度，沿用每日视频和材料上限。`,
+      `梗百科独立续学，不受贴吧与后台金额预算拦截；每日最多 ${this.dailyVideos} 个视频、${(this.dailySeconds / 60).toFixed(0)} 分钟材料。`,
       `今天处理 ${run.items.length} 个视频，学会 ${run.items.filter(i => i.status === 'learned').length} 个，候选 ${run.items.filter(i => i.status === 'candidate').length} 个，材料 ${(run.seconds / 60).toFixed(1)} 分钟。`,
       ...run.items.flatMap(item => [
         `${item.status === 'learned' ? '学会' : item.status === 'candidate' ? '候选可接梗' : '未学会'}：${item.title}`,

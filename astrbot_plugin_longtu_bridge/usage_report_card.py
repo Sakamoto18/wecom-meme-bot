@@ -304,9 +304,10 @@ def render_usage_report(report, names=None):
     budget = report.get('costBudget') or {}
     if budget.get('enabled'):
         notes.append(f"月目标 {money(budget.get('monthlyTargetCny'))} · 本月累计估算 {money(budget.get('monthCny'))} · 剩余 {money(budget.get('monthRemainingCny'))}")
-        notes.append(f"后台日额度 {money(budget.get('backgroundDailyCny'))} · 今日后台 {money(budget.get('backgroundCny'))} · 正常提问优先")
+        notes.append(f"后台金额预算（不含梗百科）{money(budget.get('backgroundDailyCny'))} · 今日已用 {money(budget.get('backgroundCny'))} · 正常提问优先")
+        notes.append(f"梗百科独立续学 · 今日已计价 {money((budget.get('byClass') or {}).get('curriculum'))}（已含总额）")
         if budget.get('optionalPaused'):
-            notes.append('预算节流中：后台学习及主动插话暂缓；正常提问继续，月费可能超过目标。')
+            notes.append('预算节流中：其他后台学习及主动插话暂缓；梗百科和正常提问继续。')
     exa = report.get('exaKeys') or {}
     exa_rows = exa_key_lines(exa)
     catchup_title, catchup_rows = catchup_lines(report.get('videoLearningCatchup'))

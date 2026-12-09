@@ -147,6 +147,8 @@ class RenderTests(unittest.TestCase):
         self.assertIn('100.00', text)
         self.assertIn('51.69', text)
         self.assertIn('正常提问继续', text)
+        self.assertIn('后台金额预算（不含梗百科）', text)
+        self.assertIn('梗百科独立续学', text)
 
     def test_png_and_empty_report(self):
         for report in (sample(), {}):

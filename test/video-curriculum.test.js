@@ -6,6 +6,7 @@ import path from 'node:path';
 import { VideoLearningStore } from '../src/video-learning-store.js';
 import { VideoCurriculum } from '../src/video-curriculum.js';
 import { VideoLearningCoordinator } from '../src/video-learning.js';
+import { QqUsageTracker } from '../src/qq-usage-tracker.js';
 
 test('主页获取不到登录态时暂停，不能匿名请求列表', async () => {
   const coordinator = Object.create(VideoLearningCoordinator.prototype);
@@ -157,6 +158,65 @@ test('观看服务繁忙延期不记为失败也不消费每日队列', async t 
   assert.equal(f.store.nextQueuedTask(), null);
   f.advance(60001);assert.ok(f.store.nextQueuedTask());
 });
+
+test('梗百科独立学习不被后台/视频/全天/月度金额预算阻断，费用仍逐次入账，贴吧仍受限', async t => {
+  const f=fixture(t), directory=mkdtempSync(path.join(tmpdir(),'curriculum-cost-'));
+  const tracker=new QqUsageTracker({databaseFilePath:path.join(directory,'usage.sqlite'),now:f.coordinator.now,
+    costControl:{monthlyTargetCny:100}});
+  t.after(()=>{tracker.close();rmSync(directory,{recursive:true,force:true});});
+  tracker.runWithContext({costClass:'tieba'},()=>{
+    const id=tracker.startLlmCall({source:'tieba-style-extract',model:'deepseek-flash'});
+    tracker.finishLlmCall(id,{usage:{prompt_tokens:91_000_000}});
+  });
+  assert.equal(tracker.costControl.check('video').allowed,false);
+  assert.equal(tracker.costControl.check('tieba').allowed,false);
+  f.coordinator.costControl=tracker.costControl;
+  f.coordinator.processTask=task=>VideoLearningCoordinator.prototype.processTask.call(f.coordinator,task);
+  f.coordinator.processTaskCore=async task=>{
+    assert.equal(tracker.currentContext().costClass,'curriculum');
+    const id=tracker.startLlmCall({source:'video-learning-merge',model:'deepseek-flash'});
+    tracker.finishLlmCall(id,{usage:{prompt_tokens:1000}});
+    f.store.updateTask(task.taskKey,{status:'completed',result:{materialSeconds:30,entry:{term:'学会的梗',verified:true}}});
+  };
+  await f.make().tick();
+  assert.equal(f.store.getProgress('bilibili-space:123').run.status,'done');
+  assert.equal(f.store.getProgress('bilibili-space:123').learned,1);
+  const usage=tracker.getReport();assert.equal(usage.totals.llmCalls,2);
+  assert.ok(usage.costBreakdown.items.find(i=>i.id==='video').modelCostCny>0);
+  assert.ok(tracker.costControl.status().byClass.curriculum>0);
+  assert.equal(tracker.costControl.check('tieba').allowed,false);
+  const [delivery]=f.store.claimDeliveries();assert.ok(delivery);assert.match(delivery.payload.reportText,/梗百科独立续学/);
+});
+
+test('已排到明天的旧梗百科任务原位解冻，保留 taskKey，恢复后只发一次完整结果', async t=>{
+  const f=fixture(t),c=f.make();
+  const {task}=f.store.createOrJoinTask({topicKey:'curriculum:123:bv1aa411c7xx',topic:'待学',metadata:{background:true,directLink:true,
+    watchRetryAt:f.coordinator.now()+86400000,budgetWait:{reason:'background-budget',retryAt:f.coordinator.now()+86400000}}});
+  f.store.saveProgress(c.key,{queue:[{bvid:'BV1aa411c7xx',title:'待学',taskKey:task.taskKey}],seen:[],nextPage:8,learned:0,failed:0,total:99,
+    headCheckedAt:f.coordinator.now(),run:{day:'2026-11-05',startedAt:f.coordinator.now()-3600000,status:'running',items:[],seconds:0}});
+  c.page=async()=>{throw Error('已检查过主页，不重复联网');};
+  const original=f.coordinator.processTask;
+  f.coordinator.processTask=async incoming=>{
+    assert.equal(incoming.taskKey,task.taskKey);assert.equal(incoming.metadata.budgetWait,null);
+    assert.equal(incoming.metadata.watchRetryAt,0);assert.equal(incoming.metadata.curriculum,true);
+    await original(incoming);
+  };
+  await c.tick();await c.tick();
+  const state=f.store.getProgress(c.key);assert.equal(state.run.status,'done');assert.equal(state.learned,1);assert.equal(state.failed,0);
+  assert.equal(f.watched.length,1);assert.equal(f.store.claimDeliveries().length,1);assert.equal(state.nextPage,8);
+});
+
+test('独立梗百科预算不清除观看服务繁忙冷却，同日不重复扫描，次日仍查新增', async t=>{
+  const f=fixture(t),c=f.make();let scans=0,attempts=0;const page=c.page;
+  c.page=async pn=>{scans++;return page(pn);};
+  f.coordinator.processTask=task=>VideoLearningCoordinator.prototype.processTask.call(f.coordinator,task);
+  f.coordinator.processTaskCore=async task=>{attempts++;f.store.updateTask(task.taskKey,{status:'queued',metadata:{...task.metadata,watchRetryAt:f.coordinator.now()+60000}});};
+  await c.tick();await c.tick();await c.tick();
+  assert.equal(attempts,1);assert.equal(scans,1);assert.equal(f.store.getProgress(c.key).run.items.length,0);
+  f.advance(60001);await c.tick();assert.equal(attempts,2);assert.equal(scans,1);
+  f.nextDay();await c.tick();assert.equal(scans,2);
+});
+
 
 const video = n => ({ bvid: `BV${String(n).padStart(10, '0')}`, title: `梗${n}` });
 

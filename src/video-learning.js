@@ -635,7 +635,10 @@ export class VideoLearningCoordinator {
     const state = task.metadata?.research ? this.research?.state(task) : null;
     const firstDemand = task.metadata?.costDemandPending === true
       || (!task.metadata?.background && !task.metadata?.catchup && !task.metadata?.costAttempted && !state?.passes);
-    const lane = firstDemand ? 'on-demand' : task.metadata?.research ? 'research' : 'video';
+    // The user explicitly keeps the daily author curriculum outside monetary
+    // background throttling. Counts/material limits remain in VideoCurriculum.
+    const lane = task.metadata?.curriculum === true ? 'curriculum'
+      : firstDemand ? 'on-demand' : task.metadata?.research ? 'research' : 'video';
     const outcome = await this.costControl.run(lane, async () => {
       const fresh = this.store.getTask(task.taskKey) || task;
       const ready = this.store.updateTask(task.taskKey, { metadata: { ...fresh.metadata,
