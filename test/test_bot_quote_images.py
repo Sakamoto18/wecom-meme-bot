@@ -177,6 +177,18 @@ class QuoteImageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row['user_id'] for row in context['messages']], ['asker', 'other'])
         self.assertEqual([row['message_id'] for row in context['images']], ['a', 'b'])
 
+    def test_recent_cache_preserves_three_images_from_one_message(self):
+        instance = Bridge()
+        event = SimpleNamespace(is_private_chat=lambda: False, get_group_id=lambda: 'g',
+            get_sender_id=lambda: 'asker', get_sender_name=lambda: 'asker',
+            message_obj=SimpleNamespace(message_id='three'), message_str='三张图')
+        images = ['YQ==', 'Yg==', 'Yw==']
+        instance._cache_recent_images(event, images)
+        event.message_obj.message_id = 'question'
+        context = instance._recent_image_candidates(event)
+        self.assertEqual([i['base64'] for i in context['images']], images)
+        self.assertEqual([i['message_id'] for i in context['images']], ['three'] * 3)
+
     async def test_plain_prose_with_reference_words_never_attaches_stale_image(self):
         for text in ['前面路口右转', '刚才吃了个饭', '这个配色太艳了吗']:
             payload, _, instance = await self.run_message(no_quote=True, text=text)

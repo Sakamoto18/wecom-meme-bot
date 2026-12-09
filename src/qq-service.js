@@ -28,7 +28,7 @@ import {
   isExplicitEngagementEnd,
 } from './active-reply.js';
 import { RepeatDetector } from './repeat-detector.js';
-import { normalizeRecentGroupContext, recentGroupHistory, selectReplyImages, RECENT_GROUP_CONTEXT_PROMPT } from './recent-group-context.js';
+import { normalizeRecentGroupContext, recentGroupHistory, selectReplyImages, MAX_RECENT_CONTEXT_IMAGES, RECENT_GROUP_CONTEXT_PROMPT } from './recent-group-context.js';
 import { Jimp } from 'jimp';
 import { recognizeImageText } from './image-ocr.js';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -79,13 +79,8 @@ const MAX_IMAGE_BASE64_CHARACTERS = 44 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BASE64_CHARACTERS = 42 * 1024 * 1024;
 // 原始图片与切片分开计算，合并转发最多接收 24 张原图。
 const MAX_SOURCE_IMAGE_COUNT = 24;
-// Ordinary quote replies almost always contain one reaction/meme image. Keep
-// the default multimodal request small; detailed image requests can opt into
-// a bounded larger set below. Forwarded records retain all images within the
-// shared source-image budget, including when the record is quoted.
-const MAX_QUOTED_IMAGE_COMPONENTS = 1;
-const MAX_EXPLICIT_QUOTED_IMAGE_COMPONENTS = 3;
-const QUOTED_IMAGE_DETAIL_PATTERN = /(?:识别|读图|看图|图里|图片里|解释(?:一下)?(?:这|该)?(?:张|组)?图|总结(?:一下)?(?:这|该)?(?:组|些)?图|逐张|出处|原图|原帖|核实|真假|什么梗|梗义)/u;
+// Explicit quotes carry the complete attachment set under the same resource
+// budget as current uploads. Wording must never decide how many images exist.
 // 切片后真正送进视觉模型的图块总数。analyzeImages 逐块单独请求，所以这个
 // 数字等于一条消息最多触发多少次视觉调用，直接决定成本。
 const MAX_MODEL_IMAGE_COUNT = 32;
@@ -1604,22 +1599,11 @@ export function normalizeQqPayload(payload, { relationImport = false } = {}) {
   const quotedForwardImageBase64s = normalizeImageList(
     payload.quoted_forward_image_base64s,
   );
-  const imageRequestText = [
-    payload.text,
-    payload.quoted_text,
-    payload.forwarded_text,
-    payload.quoted_forwarded_text,
-  ].filter(Boolean).join('\n');
   const importCommand = parseLongtuManagementCommand(payload.text)?.action === 'relation-import-start';
   const importImages = relationImport || importCommand;
-  const quotedImageLimit = importImages ? MAX_SOURCE_IMAGE_COUNT : QUOTED_IMAGE_DETAIL_PATTERN.test(imageRequestText)
-    ? MAX_EXPLICIT_QUOTED_IMAGE_COMPONENTS
-    : MAX_QUOTED_IMAGE_COMPONENTS;
-  const quotedImagesTrimmed = quotedImageBase64s.length > quotedImageLimit;
-  const boundedQuotedImageBase64s = quotedImageBase64s.slice(0, quotedImageLimit);
   const limitedImages = limitTotalImageBase64(
     imageBase64s,
-    boundedQuotedImageBase64s,
+    quotedImageBase64s,
     forwardImageBase64s,
     quotedForwardImageBase64s,
   );
@@ -1678,9 +1662,15 @@ export function normalizeQqPayload(payload, { relationImport = false } = {}) {
       + (Array.isArray(payload.quoted_forward_image_base64s) ? payload.quoted_forward_image_base64s.length : 0)
       > limitedImages.forwardImages.length + limitedImages.quotedForwardImages.length
       ) ? '合并转发中部分图片因数量、总大小或数据格式限制未进入本轮识别，不能将本轮结果视为全部图片的完整总结。' : '',
-      quotedImagesTrimmed
-        ? '普通引用图片已按本轮任务收紧：默认最多读取 1 张；明确逐张/总结时仍有上限，未读取部分不能视为完整图片内容。'
-        : '',
+      ...(!importImages ? [
+        ['当前消息', payload.image_base64s, payload.image_base64, limitedImages.images.length],
+        ['引用消息', payload.quoted_image_base64s, payload.quoted_image_base64, limitedImages.quotedImages.length],
+      ].flatMap(([label, list, fallback, accepted]) => {
+        const received = Array.isArray(list) ? list.length : fallback ? 1 : 0;
+        return received > accepted
+          ? [`${label}收到 ${received} 张图片，本轮仅接收 ${accepted} 张；其余因数量、总大小或数据格式限制未读取，不能视为完整内容。`]
+          : [];
+      }) : []),
     ].filter(Boolean).join('；'),
     videoUrls: Array.isArray(payload.video_urls)
       ? payload.video_urls.map((url) => normalizeString(url, 4096))
@@ -4108,6 +4098,9 @@ export class QqBotService {
       ];
       this.logger.log?.(
         `QQ 图片链路：images=${imageCount}`
+        + ` analyzed_count=${imageAnalysis?.items?.filter(item => !item.failed).length ?? 0}`
+        + ` failed_count=${imageAnalysis?.items?.filter(item => item.failed).length ?? 0}`
+        + ` raw_reply_count=${mergedReplyImageBlocks.filter(block => block.type === 'image_url').length}`
         + ` context_candidates=${historicalContextImageCandidates.length}`
         + ` context_selected=${historicalContextImageEntries.length}`
         + ` jev_image_culture=${Number(jevStyle?.imageCultureNeeded || 0).toFixed(2)}`
@@ -5670,6 +5663,14 @@ export class QqBotService {
     const relationImport = isLongtuAdministrator(rawScope.userId, this.adminUsers)
       && Boolean(this.getRelationImport(rawScope));
     const payload = normalizeQqPayload(input, { relationImport });
+    const imageCount = (list, fallback) => Array.isArray(list) ? list.length : fallback ? 1 : 0;
+    if (payload.hasImage || input.has_image || input.image_base64s?.length || input.quoted_image_base64s?.length) {
+      this.logger.log?.(`QQ 图片接收：message=${payload.messageId || '-'} group=${payload.groupId || 'private'}`
+        + ` current=${imageCount(input.image_base64s, input.image_base64)}/${payload.imageBase64s.length}`
+        + ` quoted=${imageCount(input.quoted_image_base64s, input.quoted_image_base64)}/${payload.quotedImageBase64s.length}`
+        + ` forward=${imageCount(input.forward_image_base64s)}/${payload.forwardImageBase64s.length}`
+        + ` quoted_forward=${imageCount(input.quoted_forward_image_base64s)}/${payload.quotedForwardImageBase64s.length}`);
+    }
     if (payload.botUserId && (payload.messageType === 'private' || payload.mentions.length > 0)) {
       const selfMentioned = payload.mentions.some(
         (participant) => participant.userId === payload.botUserId,
@@ -6471,19 +6472,22 @@ export class QqBotService {
       if (latest && !alreadyOwn) {
         const id = `local-image:${latest.messageId || latest.id}`;
         const group = latest.messageId ? own.filter(e => e.messageId === latest.messageId) : [latest];
-        const images = group.slice(-2).map(e => ({ messageId: id,
+        const images = group.slice(0, MAX_RECENT_CONTEXT_IMAGES).map(e => ({ messageId: id,
           base64: e.block.image_url.url.split(',')[1] })).filter(e => e.base64);
         recall = { ...recall, messages: [...recall.messages,
           { messageId: id, userId: payload.userId, senderName: payload.senderName, text: latest.summary || '[图片]' }],
-        images: [...images, ...recall.images].slice(0, 4) };
+        images: [...images, ...recall.images].slice(0, MAX_RECENT_CONTEXT_IMAGES) };
       }
       const other = this.pruneContextImageHistory(conversationId).findLast(e => e.senderUserId
         && e.senderUserId !== payload.userId && this.now() - e.createdAt <= 120_000);
       if (other && !recall.images.some(i => recall.messages.some(r => r.messageId === i.messageId && r.userId !== payload.userId))) {
         const id = `local-image:${other.messageId || other.id}`;
+        const group = other.messageId ? this.pruneContextImageHistory(conversationId)
+          .filter(e => e.senderUserId === other.senderUserId && e.messageId === other.messageId) : [other];
+        const images = group.map(e => ({ messageId: id, base64: e.block.image_url.url.split(',')[1] }));
         recall = { ...recall, messages: [...recall.messages,
           { messageId: id, userId: other.senderUserId, senderName: other.sender, text: other.summary || '[图片]' }],
-        images: [...recall.images, { messageId: id, base64: other.block.image_url.url.split(',')[1] }].slice(0, 4) };
+        images: [...recall.images, ...images].slice(0, MAX_RECENT_CONTEXT_IMAGES) };
       }
     }
     const selectedRecallImages = preparedImages.blocks.length === 0 && recall.images.length

@@ -270,3 +270,60 @@ test('手动贴吧学习入口沿用 Go 路由和用量账本，不另开官方�
   const rows = db.prepare("SELECT model,source,succeeded FROM qq_usage_events WHERE kind='llm'").all(); db.close();
   assert.deepEqual(rows.map(r => [r.model, r.source, r.succeeded]), [[MODEL, 'tieba-style-extract', 1]]);
 });
+
+for (const official of [false, true]) for (const source of ['current', 'quote']) {
+  test(`三张不同图片逐张识别并完整进入正文：${official ? '官方 QQ' : 'NapCat'} ${source}`, async t => {
+    const pictures = await Promise.all([0xff0000ff, 0x00ff00ff, 0x0000ffff].map(async color =>
+      (await new Jimp({ width: 36, height: 36, color }).getBuffer('image/png')).toString('base64')));
+    const urls = pictures.map(p => 'data:image/png;base64,' + p);
+    const markers = ['红方块证据甲', '绿方块证据乙', '蓝方块证据丙'];
+    const h = await setup(t, { provider: (stage, wire) => {
+      if (stage === 'image-understanding') {
+        const images = wire.params.messages.flatMap(m => m.content).filter(p => p.type === 'image');
+        assert.equal(images.length, 1);
+        const index = urls.indexOf(images[0].image); assert.ok(index >= 0);
+        return events(JSON.stringify({ description: markers[index], subject_kind: 'object', search_queries: [] }));
+      }
+      if (stage === 'conversation-reply') {
+        const input = JSON.stringify(wire.params.messages);
+        for (let i = 0; i < 3; i++) {
+          assert.ok(input.includes(markers[i]), `正文缺少第 ${i + 1} 张的识别证据`);
+          assert.ok(input.includes(`${source === 'quote' ? '引用' : '当前'}消息图片 ${i + 1}`));
+        }
+        assert.deepEqual(wire.params.messages.flatMap(m => m.content).filter(p => p.type === 'image').map(p => p.image), urls);
+        return events(markers.join('；'));
+      }
+      if (stage === 'conversation-reply-review') return events(markers.join('；'));
+      return events(answer(stage));
+    } });
+    const send = await api(t, h);
+    const result = await send({ message_type: 'group', message_id: 'three',
+      group_id: official ? 'qqofficial:123:group:fixture' : 'g', user_id: 'speaker', bot_user_id: 'bot',
+      mentions: [{ user_id: 'bot' }], text: '如何评价？',
+      ...(source === 'quote' ? { quoted_message_id: 'original-three', quoted_user_id: 'another', quoted_image_base64s: pictures }
+        : { image_base64s: pictures }) });
+    assert.equal(h.trace.filter(r => r.source === 'image-understanding').length, 3);
+    const reply = result.messages.map(m => m.text || '').join('');
+    for (const marker of markers) assert.ok(reply.includes(marker), JSON.stringify({reply,stages:h.trace.map(r=>r.source),official:h.officialCalls()}));
+    assert.equal(h.officialCalls(), 0);
+  });
+}
+
+for (const owner of ['speaker', 'other']) {
+  test(`无引用追问按来源选中整组三张图片：${owner}`, async t => {
+    const h = await setup(t, { provider: stage => events(stage === 'reply-image-relevance' ? '{"ids":[0]}' : answer(stage)) });
+    const send = await api(t, h);
+    const pictures = await Promise.all([0xff0000ff, 0x00ff00ff, 0x0000ffff].map(async color =>
+      (await new Jimp({ width: 36, height: 36, color }).getBuffer('image/png')).toString('base64')));
+    const base = { message_type: 'group', group_id: 'g', bot_user_id: 'bot', mentions: [{ user_id: 'bot' }] };
+    await send({ ...base, message_id: 'three-previous', user_id: owner, text: '如何评价？', image_base64s: pictures });
+    h.trace.length = 0;
+    await send({ ...base, message_id: 'followup', user_id: 'speaker', text: '看完再回答呢？' });
+    const selection = h.trace.find(r => r.source === 'reply-image-relevance');
+    assert.ok(selection);
+    assert.equal(selection.wire.params.messages.flatMap(m => m.content).filter(p => p.type === 'image').length, 3);
+    const generation = h.trace.find(r => r.source === 'conversation-reply');
+    assert.deepEqual(generation.wire.params.messages.flatMap(m => m.content).filter(p => p.type === 'image').map(p => p.image), pictures.map(p => 'data:image/png;base64,' + p));
+    assert.equal(h.officialCalls(), 0);
+  });
+}

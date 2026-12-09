@@ -79,3 +79,14 @@ test('多源历史显式携带来源与源内先后，最新轮次不因重复�
     } } });
   assert.deepEqual(result.history, latest);
 });
+
+test('历史三图按同一消息来源保留，语义选中后不缩成两张', async () => {
+  const raw = { group_id: 'g', messages: [{ message_id: 'a', user_id: 'asker', text: '[图片][图片][图片]' },
+    { message_id: 'b', user_id: 'other', text: '[图片][图片][图片]' }],
+    images: ['a', 'a', 'a', 'b', 'b', 'b'].map((message_id, i) => ({ message_id, base64: Buffer.from(String(i)).toString('base64') })) };
+  const context = normalizeRecentGroupContext(raw, { groupId: 'g' });
+  assert.equal(context.images.length, 6);
+  const selected = await selectReplyImages({ context, speakerUserId: 'asker', content: '一起看',
+    chatClient: { isConfigured: true, complete: async () => '{"ids":[0]}' } });
+  assert.deepEqual(selected, context.images.slice(0, 3));
+});

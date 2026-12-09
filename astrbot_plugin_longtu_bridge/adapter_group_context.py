@@ -31,7 +31,7 @@ async def fetch_recent_group_context(event, image_loader, *, text="", pure_menti
                     return await asyncio.wait_for(image_loader(event, data), timeout=4)
                 except Exception:
                     return ""
-            loaded = await asyncio.gather(*(read(data) for data in source["_images"][:2]))
+            loaded = await asyncio.gather(*(read(data) for data in source["_images"][:MAX_CONTEXT_IMAGES - len(images)]))
             for encoded in loaded:
                 if not isinstance(encoded, str) or not encoded or total + len(encoded) > MAX_IMAGE_CHARACTERS:
                     continue

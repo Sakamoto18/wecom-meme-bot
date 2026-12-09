@@ -53,9 +53,27 @@ class GroupContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_pure_at_can_read_previous_members_image_without_quotation(self):
         context, loader = await self.fetch([row('picture', images=3), row('discussion', user='200')], pure_mention=True)
         self.assertEqual(len(context['messages']), 2)
-        self.assertEqual(len(context['images']), 2)
+        self.assertEqual(len(context['images']), 3)
         self.assertEqual(context['images'][0]['message_id'], 'picture')
-        self.assertEqual(loader.await_count, 2)
+        self.assertEqual(loader.await_count, 3)
+
+    async def test_both_history_transports_keep_two_complete_three_image_messages(self):
+        from astrbot_plugin_longtu_bridge import adapter_group_context
+        rows = [row('own', user='asker', images=3), row('other', images=3)]
+        expected = ['own'] * 3 + ['other'] * 3
+        legacy, _ = await self.fetch(rows)
+        event = SimpleNamespace(get_group_id=lambda: '123', get_self_id=lambda: 'bot',
+            get_sender_id=lambda: 'asker', message_obj=SimpleNamespace(message_id='current'))
+        transport = SimpleNamespace(available=True, capabilities=SimpleNamespace(history=True),
+            history=AsyncMock(return_value={'messages': rows}))
+        with patch.object(adapter_group_context.time, 'time', return_value=1000):
+            modern = await adapter_group_context.fetch_recent_group_context(event,
+                AsyncMock(return_value='aW1hZ2U='), transport=transport)
+        for context in [legacy, modern]:
+            self.assertEqual([i['message_id'] for i in context['images']], expected)
+        bounded, loader = await self.fetch([row('many', user='asker', images=20)])
+        self.assertEqual(len(bounded['images']), module.MAX_CONTEXT_IMAGES)
+        self.assertEqual(loader.await_count, module.MAX_CONTEXT_IMAGES)
 
     async def test_candidates_are_available_without_keyword_gates(self):
         for text, expected in [('你怎么看', 1), ('解释一下', 1), ('明天天气如何', 1), ('烧鸡', 1)]:

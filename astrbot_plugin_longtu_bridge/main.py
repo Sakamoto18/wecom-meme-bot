@@ -2015,7 +2015,7 @@ class LongtuQqBridge(Star):
         rows = [row for row in rows if now - row["created_at"] <= 120 and row["message_id"] != mid]
         rows.append({"created_at": now, "message_id": mid,
                      "user_id": str(event.get_sender_id()), "sender_name": event.get_sender_name(),
-                     "text": str(event.message_str or "[图片]")[:800], "images": selected[:2]})
+                     "text": str(event.message_str or "[图片]")[:800], "images": selected})
         if not hasattr(self, "recent_image_cache"):
             self.recent_image_cache = {}
         rows = rows[-12:]

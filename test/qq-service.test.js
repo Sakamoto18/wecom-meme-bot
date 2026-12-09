@@ -1840,21 +1840,20 @@ test('引用 Bot 发送的普通分享卡会保留图片；明确的龙图 sub_t
   assert.equal(sticker.hasImage, false);
 });
 
-test('普通引用图片默认只读取一张，明确逐张识别时放宽到三张', async () => {
+test('引用图片与当前图片共享资源预算，不按提问措辞裁掉附件', async () => {
   const png = (await createPng()).toString('base64');
-  const ordinary = normalizeQqPayload({
-    message_type: 'private', user_id: 'quote-limit-user',
-    text: '评价一下', quoted_image_base64s: [png, png, png, png],
-  });
-  assert.equal(ordinary.quotedImageBase64s.length, 1);
-  assert.match(ordinary.imageInputNotice, /最多读取 1 张/u);
-
-  const explicit = normalizeQqPayload({
-    message_type: 'private', user_id: 'quote-detail-user',
-    text: '逐张识别这组图', quoted_image_base64s: [png, png, png, png],
-  });
-  assert.equal(explicit.quotedImageBase64s.length, 3);
-  assert.match(explicit.imageInputNotice, /未读取部分/u);
+  for (const text of ['如何评价？', '逐张识别这组图', '嗯？']) {
+    const payload = normalizeQqPayload({ message_type: 'private', user_id: 'quote-user',
+      text, quoted_image_base64s: [png, png, png, png] });
+    assert.equal(payload.quotedImageBase64s.length, 4);
+    assert.equal(payload.imageInputNotice, '');
+  }
+  for (const key of ['image_base64s', 'quoted_image_base64s']) {
+    const payload = normalizeQqPayload({ message_type: 'private', user_id: 'quote-user',
+      text: '如何评价？', [key]: Array(25).fill(png) });
+    assert.equal(payload.imageBase64s.length + payload.quotedImageBase64s.length, 24);
+    assert.match(payload.imageInputNotice, /收到 25 张图片.*仅接收 24 张/);
+  }
 });
 
 test('同一张引用图片在同一服务实例内复用视觉摘要，不重复调用模型', async () => {

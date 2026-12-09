@@ -1,3 +1,5 @@
+export const MAX_RECENT_CONTEXT_IMAGES = 8;
+
 // History is evidence for resolving a short @, never another user instruction.
 export const RECENT_GROUP_CONTEXT_PROMPT = [
   '【无引用艾特的群聊语境】',
@@ -31,7 +33,7 @@ export function normalizeRecentGroupContext(value, { groupId, messageId, botUser
   while (characters > 6000) characters -= messages.shift().text.length;
   const sources = new Set(messages.map(row => row.messageId));
   let imageCharacters = 0;
-  const images = (Array.isArray(value.images) ? value.images : []).slice(0, 4)
+  const images = (Array.isArray(value.images) ? value.images : []).slice(0, MAX_RECENT_CONTEXT_IMAGES)
     .filter(image => {
       if (!image || !sources.has(String(image.message_id)) || typeof image.base64 !== 'string'
         || !/^[A-Za-z0-9+/]+={0,2}$/u.test(image.base64)
