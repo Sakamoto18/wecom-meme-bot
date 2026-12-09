@@ -66,3 +66,16 @@ test('独立新问题允许清空历史，模型不能编造候选ID', async () 
   assert.deepEqual((await selectRelevantReplyHistory({ ...options, chatClient: { isConfigured: true, complete: async () => '{"ids":[]}' } })).history, []);
   await assert.rejects(selectRelevantReplyHistory({ ...options, chatClient: { isConfigured: true, complete: async () => '{"ids":[999]}' } }), /Invalid context/);
 });
+
+test('多源历史显式携带来源与源内先后，最新轮次不因重复召回被误标为更早', async () => {
+  const old = [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧回答' }];
+  const latest = [{ role: 'user', content: '新话题' }, { role: 'assistant', content: '新回答' }];
+  const result = await selectRelevantReplyHistory({ content: '这种情况呢', histories: [[...old, ...latest], old],
+    chatClient: { isConfigured: true, async complete(_h, input) {
+      const { candidates, ordering } = JSON.parse(input);
+      assert.match(ordering, /当前会话/);
+      assert.deepEqual(candidates.map(c => [c.sourceIndex, c.turnIndex, c.turnsAfter]), [[0, 0, 1], [0, 1, 0]]);
+      return '{"ids":[1]}';
+    } } });
+  assert.deepEqual(result.history, latest);
+});

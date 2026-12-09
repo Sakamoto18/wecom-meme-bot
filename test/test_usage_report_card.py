@@ -63,6 +63,15 @@ def quota_sample():
 
 
 class RenderTests(unittest.TestCase):
+    def test_cancelled_local_cap_does_not_render_as_zero_allowance(self):
+        report = channel_sample()
+        report['commandCodeQuota'] = quota_sample()
+        report['commandCodeQuota']['localDaily'].update(cap=None, remaining=None)
+        text = '\n'.join(commandcode_quota_lines(report))
+        self.assertIn('已用 28 次 · 未设本地次数上限', text)
+        self.assertNotIn('上限 0 次', text)
+        self.assertIn('5 小时窗口', text)
+
     def test_account_quotas_show_actual_windows_and_daily_guard_only_on_last_page(self):
         import astrbot_plugin_longtu_bridge.usage_report_card as card
         report = channel_sample()

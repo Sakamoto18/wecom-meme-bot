@@ -1,6 +1,7 @@
 import { CHARACTER_FOUNDATION } from './character-foundation.js';
 import { guardFinalReply } from './reply-expression.js';
 import { ChatProviderError } from './chat-client.js';
+import { replyLengthPrompt } from './reply-length.js';
 
 function parse(value, stage) {
   try {
@@ -51,7 +52,7 @@ export async function answerKnowledgeQuestion({ chatClient, webSearch, webSearch
     return { question, history: history.slice(-8), kind, sources: [...retained, ...recent], searched, errors, knowledgeContext };
   };
   const model = async (input, systemPrompt, stage, maxTokens) => parse(await chatClient.complete([], JSON.stringify(input), {
-    systemPrompt: `${CHARACTER_FOUNDATION}\n${BOUNDARY}\n${systemPrompt}`,
+    systemPrompt: `${CHARACTER_FOUNDATION}\n${BOUNDARY}\n${systemPrompt}${['answer', 'repair'].includes(stage) ? '\n' + replyLengthPrompt() : ''}`,
     usageSource: `knowledge-${stage}`, temperature: 0, thinking: { type: 'disabled' }, maxTokens, timeoutMs: 30_000,
     validateResponse: value => parse(value, stage),
   }), stage);

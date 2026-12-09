@@ -5,14 +5,16 @@ import { timingSafeEqual, randomUUID } from 'node:crypto';
 import { readFileSync, appendFileSync, mkdirSync, existsSync } from 'node:fs';
 import { HttpAdapterError, MODEL, MAX_BODY_BYTES, validateRequest } from './protocol.mjs';
 import { requestUpstream } from './upstream.mjs';
-import { createQuotaCache } from './quota.mjs';
+import { createQuotaCache, quotaCooldown } from './quota.mjs';
 
 export function readSettings(file) {
   const s = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
-  s.productionMaxRequestsPerDay ??= 0;
+  if (s.productionMaxRequestsPerDay === undefined) s.productionMaxRequestsPerDay = 0;
+  s.thinkingTimeoutMs ??= 60_000;
   if (!s.token || s.token.length < 32 || !s.evalToken || s.evalToken.length < 32 || s.token === s.evalToken) throw Error('Distinct local credentials are required');
   for (const key of ['ledger', 'credentialFile', 'evalCredentialFile', 'workDir']) if (!path.isAbsolute(s[key] || '')) throw Error(`Absolute ${key} required`);
-  for (const [key, min, max] of [['port', 1024, 65535], ['maxRequests', 0, 10000], ['productionMaxRequestsPerDay', 0, 10000], ['timeoutMs', 1000, 30000], ['idleMs', 1000, 15000], ['maxInflight', 1, 2]]) {
+  for (const [key, min, max] of [['port', 1024, 65535], ['maxRequests', 0, 10000], ['productionMaxRequestsPerDay', 0, 10000], ['timeoutMs', 1000, 30000], ['thinkingTimeoutMs', 1000, 90000], ['idleMs', 1000, 15000], ['maxInflight', 1, 2]]) {
+    if (key === 'productionMaxRequestsPerDay' && s[key] === null) continue;
     if (!Number.isSafeInteger(s[key]) || s[key] < min || s[key] > max) throw Error(`Invalid ${key}`);
   }
   return s;
@@ -28,6 +30,16 @@ const json = (res, status, value) => {
 export function createHttpAdapter({ settings, upstream = requestUpstream, now = () => new Date(), quotaFetchImpl }) {
   mkdirSync(path.dirname(settings.ledger), { recursive: true });
   let attempts = 0, evaluationAttempts = 0, active = 0;
+  const waiting = [];
+  const acquire = signal => new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(new HttpAdapterError(499, 'client_cancelled'));
+    if (active < settings.maxInflight) { active++; resolve(); return; }
+    if (waiting.length >= 128) return reject(new HttpAdapterError(503, 'adapter_busy'));
+    const entry = { start() { signal.removeEventListener('abort', abort); active++; resolve(); } };
+    const abort = () => { const i = waiting.indexOf(entry); if (i >= 0) waiting.splice(i, 1); reject(new HttpAdapterError(499, 'client_cancelled')); };
+    signal.addEventListener('abort', abort, { once: true }); waiting.push(entry);
+  });
+  const release = () => { active--; waiting.shift()?.start(); };
   const productionDays = new Map(), day = () => now().toISOString().slice(0, 10);
   if (existsSync(settings.ledger)) for (const line of readFileSync(settings.ledger, 'utf8').split('\n').filter(Boolean)) {
     const row = JSON.parse(line);
@@ -43,29 +55,29 @@ export function createHttpAdapter({ settings, upstream = requestUpstream, now = 
   const credentialReady = isEval => Boolean(credential(isEval)) && credential(true) !== credential(false);
   const accountQuota = createQuotaCache({ credential: () => credential(false), fetchImpl: quotaFetchImpl, now: () => now().getTime() });
   const budgetReady = isEval => isEval ? evaluationAttempts < settings.maxRequests
-    : (productionDays.get(day()) || 0) < (settings.productionMaxRequestsPerDay ?? 0);
+    : settings.productionMaxRequestsPerDay === null || (productionDays.get(day()) || 0) < (settings.productionMaxRequestsPerDay ?? 0);
   const ready = isEval => credentialReady(isEval) && budgetReady(isEval);
   const state = () => ({ transport: 'http', model: MODEL, ready: ready(false), evaluationReady: ready(true),
     credentialsPresent: Boolean(credential(false)), evaluationCredentialsPresent: Boolean(credential(true)),
     maxRequests: settings.maxRequests, attempts, active, maxInflight: settings.maxInflight,
-    evaluationAttempts, productionMaxRequestsPerDay: settings.productionMaxRequestsPerDay ?? 0,
+    evaluationAttempts, productionMaxRequestsPerDay: settings.productionMaxRequestsPerDay === null ? null : settings.productionMaxRequestsPerDay ?? 0,
     productionDayUtc: day(), productionAttemptsToday: productionDays.get(day()) || 0,
     timeoutMs: settings.timeoutMs, idleMs: settings.idleMs, retries: 0,
-    capabilities: { text: true, tools: true, images: false, streaming: false, thinking: 'off', toolChoice: ['auto', 'none'] } });
+    capabilities: { text: true, tools: true, images: true, streaming: false, thinking: ['off', 'medium'], toolChoice: ['auto', 'none'] } });
   const server = http.createServer(async (req, res) => {
     const controller = new AbortController();
     res.on('close', () => { if (!res.writableEnded) controller.abort(); });
-    let id, usage = null, metrics = null, reserved = false;
+    let id, usage = null, metrics = null, reserved = false, isEval = false;
     try {
       if (req.method === 'GET' && req.url === '/healthz') return json(res, 200, { ok: true, service: 'commandcode-http-adapter' });
-      const isEval = authorized(req.headers.authorization, settings.evalToken);
+      isEval = authorized(req.headers.authorization, settings.evalToken);
       if (!isEval && !authorized(req.headers.authorization, settings.token)) throw new HttpAdapterError(401, 'unauthorized');
       if (req.method === 'GET' && req.url === '/status') return json(res, 200, state());
       if (req.method === 'GET' && req.url === '/quota') {
         if (isEval) throw new HttpAdapterError(403, 'production_credential_required');
         const quota = await accountQuota();
-        const used = productionDays.get(day()) || 0, cap = settings.productionMaxRequestsPerDay ?? 0;
-        return json(res, 200, { ...quota, localDaily: { used, cap, remaining: Math.max(0, cap - used),
+        const used = productionDays.get(day()) || 0, cap = settings.productionMaxRequestsPerDay === null ? null : settings.productionMaxRequestsPerDay ?? 0;
+        return json(res, 200, { ...quota, localDaily: { used, cap, remaining: cap === null ? null : Math.max(0, cap - used),
           resetAt: Date.parse(`${day()}T00:00:00Z`) + 86400_000, timezone: 'UTC', scope: 'bot-production', unit: 'requests' } });
       }
       if (req.method === 'GET' && req.url === '/v1/models') return json(res, 200, { object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'local-http-adapter' }] });
@@ -80,32 +92,45 @@ export function createHttpAdapter({ settings, upstream = requestUpstream, now = 
       validateRequest(body);
       if (controller.signal.aborted) throw new HttpAdapterError(499, 'client_cancelled');
       if (!credentialReady(isEval)) throw new HttpAdapterError(503, 'adapter_credentials_unavailable');
+      await acquire(controller.signal); reserved = true;
       if (!budgetReady(isEval)) {
         const error = new HttpAdapterError(isEval ? 503 : 429, isEval ? 'evaluation_request_budget_exhausted' : 'production_daily_budget_exhausted');
-        if (!isEval) error.retryAfterSeconds = Math.ceil((Date.parse(`${day()}T00:00:00Z`) + 86400_000 - now().getTime()) / 1000);
+        if (!isEval) {
+          error.limitKind = 'local-daily';
+          error.quotaResetAt = Date.parse(`${day()}T00:00:00Z`) + 86400_000;
+          error.retryAfterSeconds = Math.ceil((error.quotaResetAt - now().getTime()) / 1000);
+        }
         throw error;
       }
-      if (active >= settings.maxInflight) throw new HttpAdapterError(503, 'adapter_busy');
       const nextId = randomUUID();
       const startedAt = now().toISOString();
       record({ at: startedAt, kind: 'start', id: nextId, model: MODEL, credentialKind: isEval ? 'evaluation' : 'adapter' });
-      id = nextId; attempts++; active++; reserved = true;
+      id = nextId; attempts++;
       if (isEval) evaluationAttempts++; else {
         const startedDay = startedAt.slice(0, 10); productionDays.set(startedDay, (productionDays.get(startedDay) || 0) + 1);
       }
       const result = await upstream({ body, apiKey: credential(isEval), sessionId: id, workingDir: settings.workDir,
-        signal: controller.signal, timeoutMs: settings.timeoutMs, idleMs: settings.idleMs,
+        signal: controller.signal,
+        timeoutMs: body.thinking?.type === 'enabled' ? (settings.thinkingTimeoutMs ?? 60_000) : settings.timeoutMs,
+        idleMs: body.thinking?.type === 'enabled' ? Math.max(settings.idleMs, 30_000) : settings.idleMs,
         onUsage: value => { record({ kind: 'usage_snapshot', id, usage: value, cashCostCny: null, allowanceCostUsd: null }); usage = value; },
         onMetrics: value => { metrics = value; } });
       record({ kind: 'finish', id, success: true, usageKnown: Boolean(usage), usage, metrics });
       json(res, 200, { id: `chatcmpl-${id}`, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: MODEL,
         choices: [{ index: 0, message: result.message, finish_reason: result.finishReason }], usage: result.usage });
     } catch (error) {
+      if (!isEval && authorized(req.headers.authorization, settings.token) && [402, 429].includes(error.status)
+        && error.code !== 'production_daily_budget_exhausted') {
+        const limit = quotaCooldown(await accountQuota({ force: true }), now().getTime());
+        if (limit) { error.retryAfterSeconds = limit.retryAfterSeconds; error.limitKind = limit.kind; error.quotaResetAt = limit.resetAt; }
+        else { error.limitKind = 'unknown'; error.retryAfterSeconds ||= 60; }
+      }
       if (id) { try { record({ kind: 'finish', id, success: false, code: error instanceof HttpAdapterError ? error.code : 'adapter_error', usageKnown: Boolean(usage), usage, metrics }); } catch { /* start remains durable */ } }
       if (!res.destroyed && Number.isFinite(error.retryAfterSeconds) && error.retryAfterSeconds > 0) res.setHeader('Retry-After', String(Math.ceil(error.retryAfterSeconds)));
       json(res, error instanceof HttpAdapterError ? error.status : 500, { error: { code: error instanceof HttpAdapterError ? error.code : 'adapter_error',
-        message: error instanceof HttpAdapterError ? error.message : 'HTTP adapter failed' } });
-    } finally { if (reserved) active--; }
+        message: error instanceof HttpAdapterError ? error.message : 'HTTP adapter failed',
+        ...(error.limitKind ? { limit_kind: error.limitKind, quota_reset_at: error.quotaResetAt } : {}) } });
+    } finally { if (reserved) release(); }
   });
   server.requestTimeout = 15_000; server.headersTimeout = 70_000; server.keepAliveTimeout = 65_000;
   return { server, state };

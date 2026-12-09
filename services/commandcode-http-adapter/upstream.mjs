@@ -32,7 +32,7 @@ export async function requestUpstream({ body, apiKey, sessionId, workingDir, sig
       const error = new HttpAdapterError(response.status >= 400 && response.status < 600 ? response.status : 502, `upstream_http_${response.status}`);
       const retry = response.headers.get('retry-after');
       const seconds = retry && /^\d+$/.test(retry) ? Number(retry) : (Date.parse(retry) - Date.now()) / 1000;
-      if (Number.isFinite(seconds) && seconds > 0) error.retryAfterSeconds = Math.min(7 * 86400, Math.ceil(seconds));
+      if (Number.isFinite(seconds) && seconds > 0) error.retryAfterSeconds = Math.min(35 * 86400, Math.ceil(seconds));
       await response.body?.cancel(); throw error;
     }
     if (!response.headers.get('content-type')?.includes('text/event-stream') || !response.body) {

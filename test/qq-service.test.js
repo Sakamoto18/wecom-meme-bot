@@ -4693,7 +4693,7 @@ test('QQ HTTP API 要求 Bearer Token 并提供健康检查', async () => {
       ok: true,
       admin_user_ids: ['admin-1'],
       report_user_ids: ['recipient-1', 'recipient-2'],
-      report: { totals: { totalTokens: 12 }, groups: [], videoLearningCatchup: null },
+      report: { totals: { totalTokens: 12 }, groups: [], videoLearningCatchup: null, commandCodeQuota: null },
     });
     assert.deepEqual(usageRequests, [{ allGroups: false, startAt: 10, endAt: 20, limit: 5, exaKeyStatus: null }]);
     const allGroups = await fetch(`${baseUrl}/v1/qq/usage?all_groups=true`, {

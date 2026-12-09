@@ -4,7 +4,8 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { once } from 'node:events';
-import { normalizeQuota, fetchAccountQuota, createQuotaCache } from '../services/commandcode-http-adapter/quota.mjs';
+import { normalizeQuota, fetchAccountQuota, createQuotaCache, quotaCooldown } from '../services/commandcode-http-adapter/quota.mjs';
+import { HttpAdapterError, MODEL } from '../services/commandcode-http-adapter/protocol.mjs';
 import { createHttpAdapter } from '../services/commandcode-http-adapter/server.mjs';
 import { createCommandCodeQuotaReader } from '../src/commandcode-quota.js';
 import { createQqApiServer } from '../src/qq-api.js';
@@ -16,6 +17,32 @@ const credits = { credits: { monthlyCredits: 9.972281338 }, windowLimits: {
   weekly: { used: 0.027718662, cap: 6, resetAt: NOW + 6 * 86400000, exceeded: false },
 } };
 const summary = { totalMonthlyCredits: 0.027718662, totalCost: 999, totalPurchasedCredits: 998, periodBasis: 'billing-period' };
+
+test('分别识别5小时、7天和月度耗尽，等所有受限窗口重置，陈旧数据不判定限额',()=>{
+  const window=(id,resetAt)=>({id,resetAt,remaining:0,exceeded:true,status:'reported'});
+  for(const [id,duration] of [['five-hour',3600000],['weekly',3*86400000],['monthly',29*86400000]]){
+    const result=quotaCooldown({status:'ready',windows:[window(id,NOW+duration)]},NOW);
+    assert.equal(result.kind,id);assert.equal(result.retryAfterSeconds,duration/1000);
+  }
+  const result=quotaCooldown({status:'ready',windows:[window('five-hour',NOW+3600000),window('weekly',NOW+86400000)]},NOW);
+  assert.equal(result.kind,'weekly');assert.equal(result.resetAt,NOW+86400000);
+  assert.equal(quotaCooldown({status:'stale',windows:[window('monthly',NOW+86400000)]},NOW),null);
+});
+
+test('上游429后读取账户窗口，响应带真实限额类型和重置时间，不能把短窗口当月耗尽',async t=>{
+  const dir=mkdtempSync(path.join(os.tmpdir(),'quota-recovery-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const settings={token:'p'.repeat(40),evalToken:'e'.repeat(40),credentialFile:path.join(dir,'p'),evalCredentialFile:path.join(dir,'e'),
+    ledger:path.join(dir,'ledger'),workDir:dir,maxRequests:0,productionMaxRequestsPerDay:1,maxInflight:1,timeoutMs:25000,idleMs:12000};
+  writeFileSync(settings.credentialFile,'prod');writeFileSync(settings.evalCredentialFile,'eval');let reads=0;
+  const adapter=createHttpAdapter({settings,now:()=>new Date(NOW),upstream:async()=>{throw new HttpAdapterError(429,'upstream_http_429');},
+    quotaFetchImpl:async(url,o)=>{reads++;return url.pathname.endsWith('/credits')?Response.json({...credits,credits:{monthlyCredits:9,monthlyCreditsGranted:10},
+      windowLimits:{fiveHour:{used:3,cap:3,exceeded:true,resetAt:NOW+120000}}}):responder(url,o);}});
+  adapter.server.listen(0,'127.0.0.1');await once(adapter.server,'listening');t.after(()=>{adapter.server.closeAllConnections();adapter.server.close();});
+  const response=await fetch(`http://127.0.0.1:${adapter.server.address().port}/v1/chat/completions`,{method:'POST',headers:{Authorization:`Bearer ${settings.token}`},
+    body:JSON.stringify({model:MODEL,messages:[{role:'user',content:'测试'}]})});
+  assert.equal(response.status,429);assert.equal(response.headers.get('retry-after'),'120');
+  const body=await response.json();assert.equal(body.error.limit_kind,'five-hour');assert.equal(body.error.quota_reset_at,NOW+120000);assert.equal(reads,2);
+});
 const responder = (url, options) => {
   assert.equal(options.method, 'GET'); assert.equal(options.redirect, 'error');
   assert.equal(url.origin, 'https://api.commandcode.ai');

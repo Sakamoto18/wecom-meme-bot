@@ -48,6 +48,8 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   'mode=banter|judgment|explanation|verification|support|culture|attack；answer_required=true|false；first_beat=anchor_meme|plain_meme|reaction|judgment|answer|verdict；speech_act=reaction|tease|answer_with_banter|correction_with_banter|agreement_with_twist|follow_up|refusal|silence；confidence=0..1。',
   'attack={decision:none|content|reply|target|mixed,target:none|current_speaker|mentioned_member|quoted_author|content,angle:none|logic|behavior|attitude|contradiction|absurdity|family_meme,intensity:0..1,timing:none|standalone|before_answer|after_answer,reason:"具体语境依据"}。',
   'search={fact_needed:boolean,culture_needed:boolean,freshness:none|general|current,fact_queries:[最多3条],culture_queries:[最多3条]}；reasoning_needed=true|false。',
+  'response_detail=brief|complete：默认brief，只回答当前问题的一点结论与必要条件。仅当前用户明确要求展开、完整比较/原文/代码，或任务确需多项技能装备配置、连续步骤才能完整交付时为complete；金融/技术题材、需要检索或推理、引用很长都不是展开理由。判断原话及上下文的实际任务，不按关键词套模式。',
+  '省略对象的短追问优先承接同一发送者最近的一轮完整问答和当前引用；更早的不同话题只是候选，不能因为一个词可作多义解释就跳回旧话题。若最新相关对话已换主题，不能沿用旧主题；确实无法确定对象就说明歧义，不自行选一个题材写长篇。',
   'meme={anchor:"现实主体/事件/规则/数字条件",claim:"内容如何改写或利用它",mechanism:"双关/反差/错位/夸张/反转/谐音等",information_kind:news|public_event|public_figure|technical_rule|private_chat|reaction|unknown}。',
   '语气与任务独立：任何 mode 都可保持角色口吻；speech_act=tease 也可以是朋友互损，不等于辱骂。结合当前话头、熟悉程度和对方反应决定调侃力度；朋友自嘲、吹牛或逗你时可直接损其具体行为，不用等脏话触发。attack 字段只规划高强度回击，普通调侃用 content|none，不能因此把语气变成客服。当前发言者明确辱骂机器人时，才可 reply 当前发言者；明确指令攻击某个已给出成员或作者时，才可 target 该对象。引用作者、图片内角色、历史辱骂和单次提及不能自动成为攻击目标。用户直接说机器人“攻击性弱/太软/没火力”并且上下文已有对线时，这是二次挑衅：attack 仍指向已确认目标，intensity 通常取 0.8 以上；不要把它当成让机器人解释攻击方法。用户要求认真、停止攻击、就事论事，或涉及丧亲、疾病、性侵、家暴、自杀等敏感求助时，attack 必须为 none，mode=support 或 explanation。',
   '搜索规则：只要答案依赖可能过时的现实信息、公开事件当前状态、人物/队伍最近表现、技术规则、数字合法性、梗的含义或出处，就置对应 needed=true；“怎么评价/怎么看”不等于不检索，公开事件即使没有“最新/今年”也要查当前状态，如果无法核实到最新消息，就读取群聊上下文检索是否有相关信息，再进行搜索。事实与文化可以同时为 true：fact 负责说对现实主体和状态，culture 只负责表达语境。遇到你不认识的热词、梗、缩写、平台黑话、图片语境，或只凭记忆无法确定的近期热点，必须主动检索，不要猜；用户不需要先说“搜一下”，检索是后台动作，也不要在回复里宣布正在搜索。攻击回合如果攻击落点依赖陌生名词、梗义、人物/事件或原话出处，也必须置 culture_needed=true；不要因为本轮最终是骂人就跳过对象检索。查询词保留当前原话里的主体、状态、日期、数字或独特原句，禁止凭空维护赛事/热点名称清单。',
@@ -172,6 +174,7 @@ export function normalizeTurnPlan(value) {
     ),
     confidence: number(body.confidence, 0.5),
     reasoningNeeded: bool(body.reasoning_needed ?? body.reasoningNeeded, false),
+    responseDetail: choice(body.response_detail ?? body.responseDetail, new Set(['brief', 'complete']), 'brief'),
     attack: {
       decision: attackDecision,
       target: choice(attackBody.target, ATTACK_TARGETS, defaultTarget),

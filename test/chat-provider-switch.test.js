@@ -48,7 +48,7 @@ test('具体客户端先计量，再组合路由，CLI 用量不会冒充官方�
   assert.deepEqual(rows.map(r => [r.source, r.model, r.input_tokens]), [['trial', 'commandcode-cli/deepseek-v4.1-flash', 100], ['fact', 'deepseek-flash', 100]]);
 });
 
-test('HTTP 通道支持工具，保留思考和图片的官方能力；失败只补答一次且有冷却', async t => {
+test('HTTP 通道完整接管文字、图片、思考和短超时；失败才补答且有冷却', async t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'http-route-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', validated: true }));
   const calls = []; let fail = false;
@@ -56,16 +56,37 @@ test('HTTP 通道支持工具，保留思考和图片的官方能力；失败只
   const httpTrial = { isConfigured: true, async complete(_h, _u, o) { calls.push(['http', o]); if (fail) throw new ChatProviderError('upstream failure'); return 'http'; } };
   const client = new SwitchableChatClient({ routeFile, official, httpTrial, logger: { warn() {} } });
   assert.equal(await client.complete([], 'lookup', { tools: [{ type: 'function' }], thinking: { type: 'disabled' } }), 'http');
-  for (const options of [{ thinking: { type: 'enabled' } }, { toolChoice: 'required' }, { timeoutMs: 8000 }, { deadlineAt: Date.now() + 1000 }]) {
-    assert.equal(await client.complete([], 'question', options), 'official');
+  for (const options of [{ thinking: { type: 'enabled' }, maxTokens: 20000 }, { timeoutMs: 8000 }, { maxTokens: 6500 }]) {
+    assert.equal(await client.complete([], 'question', options), 'http');
   }
-  assert.equal(await client.complete([], [{ type: 'image_url', image_url: { url: 'image' } }]), 'official');
+  for (const options of [{ thinking: { type: 'adaptive' } }, { toolChoice: 'required' }, { timeoutMs: 0 }, { deadlineAt: Date.now() - 1000 }]) {
+    await assert.rejects(client.complete([], 'question', options), {code:'unsupported_local_request'});
+  }
+  assert.equal(await client.complete([], [{ type: 'image_url', image_url: { url: 'https://example.com/image.png' } }]), 'http');
+  assert.equal(await client.complete([], 'tiny', {timeoutMs:3000}), 'http');
   fail = true; calls.length = 0;
   assert.equal(await client.complete([], 'text', { timeoutMs: 20000 }), 'official');
   assert.deepEqual(calls.map(c => c[0]), ['http', 'official']);
   assert.ok(calls[1][1].timeoutMs <= 20000);
   assert.equal(await client.complete([], 'next'), 'official');
   assert.deepEqual(calls.map(c => c[0]), ['http', 'official', 'official']);
+});
+
+test('大目录不截断资料，短超时和本地繁忙不把下一轮长请求切回官方', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'go-coverage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const routeFile = path.join(dir, 'route.json');writeFileSync(routeFile, JSON.stringify({mode:'commandcode-http-trial',userApprovedTrial:true}));
+  const seen=[];let failure;
+  const client=new SwitchableChatClient({routeFile,logger:{},official:{isConfigured:true,async complete(){return 'official';}},
+    httpTrial:{isConfigured:true,async complete(_h,input,o){seen.push({input,o});if(failure)throw failure;return 'go';}}});
+  const catalogue='已核实完整知识'.repeat(13000);
+  assert.equal(await client.complete([],catalogue,{timeoutMs:8000}),'go');
+  assert.equal(seen[0].input,catalogue);assert.ok(seen[0].o.timeoutMs<=6000&&seen[0].o.timeoutMs>3000);
+  failure=new ChatProviderError('short timeout');
+  assert.equal(await client.complete([],'short',{timeoutMs:8000}),'official');assert.equal(client.httpCooldownUntil,0);
+  failure=Object.assign(new ChatProviderError('busy'),{status:503,code:'adapter_busy'});
+  assert.equal(await client.complete([],'long'),'official');assert.equal(client.httpCooldownUntil,0);
+  failure=null;assert.equal(await client.complete([],'next'),'go');
 });
 
 test('HTTP 工具已经执行后禁止整轮重放，避免重复副作用', async t => {
@@ -180,4 +201,28 @@ test('限额冷却期间走官方，到期只有一个 Go 探测；给补答预�
   assert.equal(officialCalls, 3);
   assert.equal(httpCooldownMs({ status: 502 }), 60000);
   assert.equal(httpCooldownMs({ status: 429, retryAfterMs: 7200000 }), 7200000);
+});
+
+test('5 小时、7 天与月度限额都使用平台重置时间，到期下一次优先 Go', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'quota-reset-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', userApprovedTrial: true }));
+  for (const [kind, duration] of [['five-hour', 5 * 3600000], ['weekly', 7 * 86400000], ['monthly', 31 * 86400000]]) {
+    const reset = Date.now() + duration;
+    let goCalls = 0;
+    const client = new SwitchableChatClient({ routeFile, logger: { log() {}, warn() {} },
+      official: { isConfigured: true, complete: async () => 'official' },
+      httpTrial: { isConfigured: true, async complete() {
+        if (++goCalls === 1) throw Object.assign(new ChatProviderError('quota'), { status: 429, limitKind: kind, quotaResetAt: reset, retryAfterMs: 60000 });
+        return 'go';
+      } } });
+    assert.equal(await client.complete([], '首次受限'), 'official');
+    assert.equal(client.httpCooldownUntil, reset);
+    t.mock.timers.setTime(reset - 1);
+    assert.equal(await client.complete([], '窗口未重置'), 'official'); assert.equal(goCalls, 1);
+    t.mock.timers.setTime(reset);
+    assert.equal(await client.complete([], '窗口已重置'), 'go'); assert.equal(goCalls, 2);
+    assert.equal(client.httpCooldownUntil, 0);
+    assert.equal(await client.complete([], '正常后续'), 'go');
+  }
 });

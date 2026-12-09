@@ -156,10 +156,15 @@ def commandcode_quota_panel(report):
         rows.append(dict(label=label, summary=summary, detail=detail))
     local = quota.get('localDaily') or {}
     if local:
-        summary = (f"已用 {int(number(local.get('used'))):,} / 上限 {int(number(local.get('cap'))):,} 次"
-                   f" · 剩余 {int(number(local.get('remaining'))):,} 次")
-        rows.append(dict(label='bot 每日调用保护', summary=summary,
-            detail=f"本地防异常上限，非套餐限额 · 按 UTC 日统计 · 重置 {quota_time(local.get('resetAt'))} 北京时间"))
+        if local.get('cap') is None:
+            rows.append(dict(label='bot 今日 Go 调用',
+                summary=f"已用 {int(number(local.get('used'))):,} 次 · 未设本地次数上限",
+                detail='按 UTC 日统计；是否受限以平台账户窗口为准'))
+        else:
+            summary = (f"已用 {int(number(local.get('used'))):,} / 上限 {int(number(local.get('cap'))):,} 次"
+                       f" · 剩余 {int(number(local.get('remaining'))):,} 次")
+            rows.append(dict(label='bot 每日调用保护', summary=summary,
+                detail=f"本地防异常上限，非套餐限额 · 按 UTC 日统计 · 重置 {quota_time(local.get('resetAt'))} 北京时间"))
     notes = ['同一笔用量同时计入各窗口；任一上限耗尽即受限，短窗口重置不返还月度额度。',
              '账户当前快照含 CLI 等全部用量，与日报时段不同；$ 为套餐额度，非额外现金消费。']
     return dict(title='Command Code Go · 用量与限额（USD 套餐额度）', subtitle=subtitle, rows=rows, notes=notes)

@@ -76,12 +76,12 @@ export async function fetchAccountQuota({ apiKey, fetchImpl = globalThis.fetch, 
 
 export function createQuotaCache({ credential, fetchImpl, now = Date.now, ttlMs = 300_000, timeoutMs = 7000 }) {
   let key = '', snapshot = null, pending = null, checkedAt = null;
-  return async () => {
+  return async ({ force = false } = {}) => {
     const current = credential();
     if (!current) return { enabled: true, status: 'unavailable', fetchedAt: null, windows: [], errors: ['credential:unavailable'] };
     if (current !== key) { key = current; snapshot = null; pending = null; checkedAt = null; }
     if (pending) return pending;
-    if (checkedAt !== null && now() - checkedAt < ttlMs) return snapshot;
+    if (!force && checkedAt !== null && now() - checkedAt < ttlMs) return snapshot;
     const previous = snapshot;
     const request = (async () => {
       const next = await fetchAccountQuota({ apiKey: current, fetchImpl, now, timeoutMs });
@@ -94,4 +94,18 @@ export function createQuotaCache({ credential, fetchImpl, now = Date.now, ttlMs 
     pending = request;
     try { return await request; } finally { if (pending === request) pending = null; }
   };
+}
+
+export function quotaCooldown(quota, at = Date.now()) {
+  if (!['ready', 'partial'].includes(quota?.status)) return null;
+  const blocked = (quota.windows || []).filter(w => w.status === 'reported'
+    && (w.exceeded === true || w.remaining === 0 || (w.cap > 0 && w.used >= w.cap)));
+  if (!blocked.length) return null;
+  const monthly = blocked.find(w => w.id === 'monthly');
+  // Every exhausted shared window must recover. An unknown reset is probed
+  // shortly instead of inventing a monthly lockout.
+  const known = blocked.filter(w => Number(w.resetAt) > at);
+  const resetAt = known.length ? Math.max(...known.map(w => Number(w.resetAt))) : at + 60_000;
+  return { kind: monthly ? 'monthly' : known.sort((a,b) => b.resetAt-a.resetAt)[0]?.id || 'unknown',
+    windows: blocked.map(w => w.id), resetAt, retryAfterSeconds: Math.max(1, Math.ceil((resetAt-at)/1000)) };
 }

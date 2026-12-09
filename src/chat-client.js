@@ -160,11 +160,13 @@ export class OpenAICompatibleChatClient {
       }
 
       if (!response.ok) {
-        let detail = '', code;
+        let detail = '', code, limitKind, quotaResetAt;
         try {
           const body = await response.json();
           detail = body?.error?.message ? `：${body.error.message}` : '';
           code = body?.error?.code;
+          limitKind = body?.error?.limit_kind;
+          quotaResetAt = body?.error?.quota_reset_at;
         } catch {
           // 非 JSON 错误页不写入日志，避免泄露上游信息。
         }
@@ -172,9 +174,11 @@ export class OpenAICompatibleChatClient {
         error.status = response.status;
         error.detail = detail;
         if (typeof code === 'string' && /^[a-z0-9_]{1,80}$/.test(code)) error.code = code;
+        if (['five-hour','daily','weekly','monthly','local-daily','unknown'].includes(limitKind)) error.limitKind = limitKind;
+        if (Number.isFinite(quotaResetAt) && quotaResetAt > Date.now()) error.quotaResetAt = quotaResetAt;
         const retry = response.headers.get('retry-after');
         const retryMs = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
-        if (Number.isFinite(retryMs) && retryMs > 0) error.retryAfterMs = Math.min(retryMs, 7 * 86400_000);
+        if (Number.isFinite(retryMs) && retryMs > 0) error.retryAfterMs = Math.min(retryMs, 35 * 86400_000);
         throw error;
       }
 
@@ -205,7 +209,8 @@ export class OpenAICompatibleChatClient {
         const message = choice?.message;
         if (!message || typeof message !== 'object' || Array.isArray(message)
           || (message.content != null && typeof message.content !== 'string')
-          || (message.tool_calls != null && !Array.isArray(message.tool_calls))) {
+          || (message.tool_calls != null && !Array.isArray(message.tool_calls))
+          || (message.reasoning_content != null && typeof message.reasoning_content !== 'string')) {
           throw invalidResponse('大模型响应字段格式无效');
         }
         if (choice.finish_reason != null && !['stop', 'tool_calls'].includes(choice.finish_reason)) {
@@ -230,6 +235,7 @@ export class OpenAICompatibleChatClient {
           role: 'assistant',
           content: message.content ?? '',
           tool_calls: toolCalls,
+          ...(typeof message.reasoning_content === 'string' ? { reasoning_content: message.reasoning_content } : {}),
         });
         for (const call of parsedCalls) {
           let toolResult;

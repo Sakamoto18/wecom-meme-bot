@@ -36,12 +36,46 @@ test('HTTP 转换保留 system 顺序、正文格式、工具参数与对应结�
 test('未支持的能力在请求前拒绝，工具结果不能伪造或丢失关联', () => {
   for (const change of [
     { stream: true }, { response_format: { type: 'json_object' } }, { tool_choice: 'required' },
-    { thinking: { type: 'enabled' } }, { thinking: { type: 'disabled', budget_tokens: 1 } },
-    { messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/x' } }] }] },
+    { thinking: { type: 'adaptive' } }, { thinking: { type: 'disabled', budget_tokens: 1 } },
+    { messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'file:///private' } }] }] },
     { messages: [{ role: 'tool', tool_call_id: 'missing', content: 'fake' }] },
-    { tools: [tool, tool] }, { max_tokens: 64000 }, { temperature: NaN },
+    { tools: [tool, tool] }, { max_tokens: 0 }, { temperature: NaN },
     { messages: [{ role: 'assistant', content: '', tool_calls: [{ id: 'a', type: 'function', function: { name: 'lookup', arguments: '{' } }] }, { role: 'user', content: 'next' }] },
   ]) assert.throws(() => validateRequest(body(change)), { status: 422 });
+});
+
+test('网页图和视频截图网格逐张保留，不降级成只有文字的问题',()=>{
+  const pictures=[{type:'text',text:'按顺序比较画面'},
+    {type:'image_url',image_url:{url:'data:image/png;base64,aGVsbG8=',detail:'high'}},
+    {type:'image_url',image_url:{url:'https://example.com/frame.jpg'}}];
+  const wire=buildWireRequest(body({messages:[{role:'user',content:pictures}]}),wireOptions);
+  assert.deepEqual(wire.params.messages[0].content,[{type:'text',text:'按顺序比较画面'},
+    {type:'image',image:'data:image/png;base64,aGVsbG8=',mimeType:'image/png'},
+    {type:'image',image:'https://example.com/frame.jpg'}]);
+});
+
+test('思考参数和工具前的推理完整往返，最终正文不包含推理；大文字资料和6500输出额度保留', async () => {
+  const c=createCollector({allowedTools:['lookup']});
+  c.consume({type:'reasoning-delta',text:'private reasoning'});
+  c.consume({type:'tool-call',toolCallId:'r1',toolName:'lookup',input:{query:'蕾忍'}});c.consume(end('tool-calls'));
+  const assistant=c.result().message;
+  assert.equal(assistant.content,'');assert.equal(assistant.reasoning_content,'private reasoning');
+  const material='完整资料'.repeat(18000);
+  const wire=buildWireRequest(body({thinking:{type:'enabled'},max_tokens:6500,tools:[tool],messages:[
+    {role:'system',content:material},{role:'user',content:'查知识库'},assistant,
+    {role:'tool',tool_call_id:'r1',content:'已查到证据'},
+  ]}),wireOptions);
+  assert.equal(wire.params.reasoning_effort,'medium');assert.equal(wire.params.system,material);assert.equal(wire.params.max_tokens,6500);
+  assert.deepEqual(wire.params.messages[1].content[0],{type:'reasoning',text:'private reasoning'});
+  let attempts=0;
+  const client=new OpenAICompatibleChatClient({apiKey:'test',baseUrl:'http://unused',model:MODEL,fetchImpl:async(_url,request)=>{
+    if(++attempts===1)return Response.json({choices:[{message:assistant,finish_reason:'tool_calls'}]});
+    const messages=JSON.parse(request.body).messages;
+    assert.equal(messages.find(m=>m.role==='assistant').reasoning_content,'private reasoning');
+    return Response.json({choices:[{message:{content:'证据回答',reasoning_content:'more private reasoning'},finish_reason:'stop'}]});
+  }});
+  assert.equal(await client.complete([],'查知识库',{thinking:{type:'enabled'},tools:[tool],onToolCall:()=> '已查到证据'}),'证据回答');
+  assert.equal(attempts,2);
 });
 
 test('SSE 正文不会被解析成工具；只接受声明过的完整正式调用', () => {
@@ -171,7 +205,7 @@ test('正式日限额与评测累计限额分开；重启保留已用次数，�
   assert.equal((await send(settings.token)).status, 500); assert.equal(calls, 2);
 });
 
-test('服务鉴权、前置校验、独立评测凭证、并发拒绝、持久次数和失败记账', async t => {
+test('服务鉴权、独立评测凭证、并发排队可取消，持久次数和失败记账', async t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'http-adapter-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const settings = { token: 'p'.repeat(40), evalToken: 'e'.repeat(40), credentialFile: path.join(dir, 'prod.key'), evalCredentialFile: path.join(dir, 'eval.key'),
     ledger: path.join(dir, 'ledger.jsonl'), workDir: dir, maxRequests: 2, maxInflight: 1, timeoutMs: 25000, idleMs: 12000 };
@@ -192,7 +226,11 @@ test('服务鉴权、前置校验、独立评测凭证、并发拒绝、持久�
   assert.equal(calls, 0);
   assert.equal((await send(body(), settings.token)).status, 503);
   const first = send(); await started;
-  assert.equal((await send()).status, 503); assert.equal(calls, 1); release();
+  const abort = new AbortController();
+  const queued = fetch(`${url}/v1/chat/completions`, {method:'POST',headers:{Authorization:`Bearer ${settings.evalToken}`},body:JSON.stringify(body()),signal:abort.signal});
+  const cancelled = assert.rejects(queued);
+  await new Promise(resolve=>setTimeout(resolve,15));assert.equal(calls,1);abort.abort();await cancelled;
+  await new Promise(resolve=>setTimeout(resolve,15));release();
   const failed = await first; assert.equal(failed.status, 500); assert.ok(!(await failed.text()).includes('private raw error'));
   assert.equal(adapter.state().attempts, 1);
   const resumed = createHttpAdapter({ settings: { ...settings, maxRequests: 1 } });
@@ -233,4 +271,22 @@ test('现有 bot 客户端完整执行 HTTP 工具往返，末尾预算 system �
   const rows = readFileSync(settings.ledger, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(rows.filter(r => r.kind === 'start').length, 2);
   assert.equal(rows.filter(r => r.kind === 'finish' && r.success && r.usageKnown).length, 2);
+});
+
+test('显式取消本地生产次数上限后仍保留计数和独立评测预算', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'http-unlimited-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settings = { token: 'p'.repeat(40), evalToken: 'e'.repeat(40), credentialFile: path.join(dir, 'prod.key'), evalCredentialFile: path.join(dir, 'eval.key'),
+    ledger: path.join(dir, 'ledger'), workDir: dir, maxRequests: 0, productionMaxRequestsPerDay: null, maxInflight: 1, timeoutMs: 25000, idleMs: 12000 };
+  writeFileSync(settings.credentialFile, 'prod'); writeFileSync(settings.evalCredentialFile, 'eval');
+  let calls = 0;
+  const adapter = createHttpAdapter({ settings, upstream: async () => { calls++; throw Error('offline stub'); },
+    quotaFetchImpl: async () => new Response('{}', { status: 503 }) });
+  adapter.server.listen(0, '127.0.0.1'); await once(adapter.server, 'listening');
+  t.after(() => { adapter.server.closeAllConnections(); adapter.server.close(); });
+  const url = `http://127.0.0.1:${adapter.server.address().port}`;
+  for (let i = 0; i < 3; i++) assert.equal((await fetch(url + '/v1/chat/completions', {
+    method: 'POST', headers: { Authorization: `Bearer ${settings.token}` }, body: JSON.stringify(body()) })).status, 500);
+  assert.equal(calls, 3); assert.equal(adapter.state().ready, true); assert.equal(adapter.state().evaluationReady, false);
+  const quota = await (await fetch(url + '/quota', { headers: { Authorization: `Bearer ${settings.token}` } })).json();
+  assert.equal(quota.localDaily.used, 3); assert.equal(quota.localDaily.cap, null); assert.equal(quota.localDaily.remaining, null);
 });

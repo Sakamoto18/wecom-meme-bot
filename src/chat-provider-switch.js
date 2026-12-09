@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { safeLogger } from './reply-resilience.js';
 import { OpenAICompatibleChatClient, ChatProviderError, CHAT_CONTINUATION, buildMessages } from './chat-client.js';
+import { MAX_TRANSCRIPT_BYTES, MAX_BODY_BYTES, supportedMessageContent, transcriptBytes } from '../services/commandcode-http-adapter/protocol.mjs';
 
 export const COMMANDCODE_MODEL = 'commandcode-cli/deepseek-v4.1-flash';
 export const COMMANDCODE_HTTP_MODEL = 'commandcode-http/deepseek-v4.1-flash';
@@ -8,7 +9,9 @@ export const COMMANDCODE_HTTP_MODEL = 'commandcode-http/deepseek-v4.1-flash';
 export function httpCooldownMs(error) {
   const defaultMs = error.status === 429 ? 15 * 60_000 : error.status === 402 ? 60 * 60_000
     : [401, 403].includes(error.status) ? 6 * 60 * 60_000 : 60_000;
-  return Math.max(60_000, Math.min(7 * 86400_000, Number(error.retryAfterMs) || defaultMs));
+  const untilReset = Number(error.quotaResetAt) - Date.now();
+  return Math.max(1000, Math.min(35 * 86400_000,
+    (untilReset > 0 ? untilReset : 0) || Number(error.retryAfterMs) || defaultMs));
 }
 
 // Capability decisions concern explicit protocol fields, never keywords in a
@@ -24,16 +27,24 @@ export function cliEligible(history, input, options = {}) {
 }
 
 export function httpEligible(history, input, options = {}) {
-  if ((options.thinking && (options.thinking.type !== 'disabled' || Object.keys(options.thinking).some(k => k !== 'type')))
-    || (options.toolChoice !== undefined && !['auto', 'none'].includes(options.toolChoice))
-    || Number(options.timeoutMs ?? 60_000) < 15_000 || Number(options.maxTokens ?? 800) > 4096
-    || (Number(options.deadlineAt) > 0 && Number(options.deadlineAt) - Date.now() < 15_000)
-    || (options.tools?.length ?? 0) > 16) return false;
+  return !httpIneligibilityReason(history, input, options);
+}
+
+export function httpIneligibilityReason(history, input, options = {}) {
+  if (options.thinking && (!['disabled', 'enabled'].includes(options.thinking.type)
+    || Object.keys(options.thinking).some(k => k !== 'type'))) return 'thinking-options';
+  if (options.toolChoice !== undefined && !['auto', 'none'].includes(options.toolChoice)) return 'tool-choice';
+  if (Number(options.timeoutMs ?? 60_000) <= 0
+    || (Number(options.deadlineAt) > 0 && Number(options.deadlineAt) <= Date.now())) return 'remaining-time';
+  if (!Number.isSafeInteger(options.maxTokens ?? 800) || Number(options.maxTokens ?? 800) < 1) return 'output-budget';
+  if ((options.tools?.length ?? 0) > 16) return 'tool-count';
   const messages = buildMessages(history, input, options);
-  return messages.length <= 100 && Buffer.byteLength(JSON.stringify(messages), 'utf8') <= 128 * 1024
-    && messages.every(m => ['system', 'user', 'assistant', 'tool'].includes(m.role)
-      && (typeof m.content === 'string' || (m.role === 'assistant' && m.content === null && m.tool_calls?.length))
-      && Object.keys(m).every(k => ['role', 'content', 'tool_calls', 'tool_call_id', 'name'].includes(k)));
+  if (messages.length > 100 || transcriptBytes(messages) > MAX_TRANSCRIPT_BYTES
+    || Buffer.byteLength(JSON.stringify({ messages, tools: options.tools }), 'utf8') > MAX_BODY_BYTES - 1024) return 'transcript-size';
+  return messages.every(m => ['system', 'user', 'assistant', 'tool'].includes(m.role)
+      && supportedMessageContent(m)
+      && Object.keys(m).every(k => ['role', 'content', 'tool_calls', 'tool_call_id', 'name', 'reasoning_content'].includes(k)))
+    ? '' : 'message-capability';
 }
 
 export class SwitchableChatClient {
@@ -57,18 +68,27 @@ export class SwitchableChatClient {
   }
   async complete(history, input, options = {}) {
     if (this.route === 'commandcode-http-trial') {
-      if (Date.now() < this.httpCooldownUntil || this.httpProbeActive || !this.httpTrial?.isConfigured
-        || !httpEligible(history, input, { ...options, systemPrompt: options.systemPrompt ?? this.systemPrompt })) {
+      const source = /^[a-z0-9_-]{1,80}$/i.test(options.usageSource || '') ? options.usageSource : 'unspecified';
+      const unsupported = httpIneligibilityReason(history, input, { ...options, systemPrompt: options.systemPrompt ?? this.systemPrompt });
+      // Local adaptation/validation is not permission to spend on official.
+      // Only a configured official route or an unavailable Go service falls back.
+      if (unsupported) throw Object.assign(new ChatProviderError(`Go request cannot be represented: ${unsupported}`), { code: 'unsupported_local_request' });
+      const bypass = Date.now() < this.httpCooldownUntil ? 'cooldown' : this.httpProbeActive ? 'probe-active'
+        : !this.httpTrial?.isConfigured ? 'not-configured' : '';
+      if (bypass) {
+        this.logger.log?.(`[chat-provider] official source=${source} reason=${bypass}`);
         return this.official.complete(history, input, options);
       }
       const started = Date.now();
       const deadlineAt = Math.min(Number(options.deadlineAt) || Infinity, started + Number(options.timeoutMs ?? 60_000));
+      const available = deadlineAt - started;
+      const reserve = Math.min(10_000, available * 0.35);
       const probe = this.httpCooldownUntil > 0;
       if (probe) this.httpProbeActive = true;
       let toolExecuted = false, callerHookFailed = false;
       try {
         const answer = await this.httpTrial.complete(history, input, { ...options, deadlineAt,
-          timeoutMs: Math.min(30_000, deadlineAt - started - 10_000),
+          timeoutMs: Math.min(options.thinking?.type === 'enabled' ? 65_000 : 30_000, available - reserve),
           onBeforeUpstreamRequest: async info => {
             try { await options.onBeforeUpstreamRequest?.(info); } catch (error) { callerHookFailed = true; throw error; }
           },
@@ -84,12 +104,16 @@ export class SwitchableChatClient {
         if (callerHookFailed || !(error instanceof ChatProviderError)) throw error;
         // Resume from the failed HTTP turn, preserving completed tools and
         // remaining budgets. Never replay a turn when no continuation exists.
-        const cooldownMs = httpCooldownMs(error);
-        this.httpCooldownUntil = Math.max(this.httpCooldownUntil, Date.now() + cooldownMs);
+        // A local concurrency limit or a short caller deadline says nothing
+        // about account availability. Do not divert all later turns for it.
+        const localFailure = error.code === 'adapter_busy'
+          || (available <= 15_000 && ![401, 402, 403, 429].includes(error.status));
+        const cooldownMs = localFailure ? 0 : httpCooldownMs(error);
+        if (cooldownMs) this.httpCooldownUntil = Math.max(this.httpCooldownUntil, Date.now() + cooldownMs);
         const remaining = deadlineAt - Date.now();
         const continuation = error[CHAT_CONTINUATION];
         if ((toolExecuted && !continuation) || remaining < 2000) throw error;
-        this.logger.warn?.(`[chat-provider] Go unavailable (${error.status || error.code || 'transport'}); official fallback; cooldown=${Math.ceil(cooldownMs / 1000)}s`);
+        this.logger.warn?.(`[chat-provider] Go unavailable (${error.code || error.status || 'transport'}); official fallback; source=${source}; limit=${error.limitKind || 'none'}; cooldown=${Math.ceil(cooldownMs / 1000)}s`);
         return this.official.complete(history, input, { ...options, deadlineAt, timeoutMs: remaining,
           ...(continuation ? { [CHAT_CONTINUATION]: continuation } : {}) });
       } finally {
