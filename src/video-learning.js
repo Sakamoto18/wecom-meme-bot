@@ -1,4 +1,5 @@
 import { MemeResearch } from './meme-research.js';
+import { UNCERTAINTY_VOICE_POLICY, unresolvedKnowledgeReply } from './knowledge-response-policy.js';
 import { requestBrowserWatch } from './browser-watch-client.js';
 import { VideoCurriculum } from './video-curriculum.js';
 import { VideoCurriculumRetry } from './video-curriculum-retry.js';
@@ -789,18 +790,19 @@ export class VideoLearningCoordinator {
     const entry = outcome.entry || outcome.state?.entry;
     const updated = this.store.updateTask(task.taskKey, {
       status: outcome.pending || changed ? 'queued' : 'completed', metadata,
-      result: { found: Boolean(entry || outcome.resolution?.checked), entry: entry || null, research: true,
+      result: { found: Boolean(entry || (outcome.resolution?.checked && !outcome.resolution?.needsResearch)), entry: entry || null, research: true,
         resolution: outcome.resolution || null,
         videoComplete: outcome.state?.videoComplete === true,
         materialSeconds: (Number(latest.result?.materialSeconds) || 0) + (outcome.materialSeconds || 0),
         uncertainties: outcome.state?.uncertainties || [] },
       error: outcome.state?.error || outcome.state?.videoError || '',
     });
-    // Deliver once per waiter; retries must not repeatedly send "still learning".
+    // The foreground already acknowledged the request. A pending worker must
+    // not send another no-news notification on each new waiter or retry.
     const notified = new Set(latest.metadata.researchNotified || []);
-    const resultReady = Boolean(entry || outcome.resolution?.checked);
+    const resultReady = Boolean(entry || (outcome.resolution?.checked && !outcome.resolution?.needsResearch));
     const waiters = (updated.metadata.waiters || []).filter(w => !notified.has(`${resultReady ? 'result' : 'pending'}:${w.key}`));
-    if (waiters.length) {
+    if (resultReady && waiters.length) {
       await this.notifyWaiters({ ...updated, metadata: { ...updated.metadata, waiters } }, resultReady ? 'result' : 'failure', entry);
       for (const w of waiters) notified.add(`${resultReady ? 'result' : 'pending'}:${w.key}`);
       const fresh = this.store.getTask(task.taskKey);
@@ -1175,8 +1177,7 @@ export class VideoLearningCoordinator {
       if (!textValue) {
         textValue = entry
           ? `查到了：${topic}，${entry.meaning}`.slice(0, 300)
-          : task.metadata?.research ? `${topic} 这轮证据还不够，线索已经记下了，后面会接着查。`
-            : `${topic} 我去看了一圈，还是没弄准，不瞎说了。`;
+          : unresolvedKnowledgeReply({ local: true });
       }
       this.store.enqueueDelivery(task.taskKey, kind, {
         waiterKey: waiter.key,
@@ -1192,7 +1193,7 @@ export class VideoLearningCoordinator {
   }
 
   async composeReply(task, waiter, entry) {
-    if (task.result?.resolution?.answer) return task.result.resolution.answer;
+    if (task.result?.resolution?.checked && task.result.resolution.answer) return task.result.resolution.answer;
     const topic = entry?.term || task.topic;
     const question = waiter.question || task.question;
     const instruction = entry
@@ -1207,8 +1208,8 @@ export class VideoLearningCoordinator {
           : '【本轮：查梗没查到】你之前说去 B 站看视频查这个梗，结果没弄明白。',
         `梗：${topic}`,
         `对方原话：${waiter.question || task.question}`,
-        task.metadata?.research ? '按人设简短说明这轮尚未查准，已记下线索，会接着找。不要猜梗义、编造查证进度或承诺完成时间。'
-          : '按你的人设回一句，说这个梗暂时没整明白、不瞎编，8～40 字。不要猜梗义，不要反问。',
+        UNCERTAINTY_VOICE_POLICY,
+        '按人设回一句，8～40 字。不要猜梗义，不要反问，也不要重复进度回执。',
       ];
     const answer = await this.chatClient.complete([], instruction.filter(Boolean).join('\n'), {
       prioritySystemPrompt: this.personaPrompt(waiter),

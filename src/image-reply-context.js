@@ -1,3 +1,4 @@
+import { LOCAL_MEANING_POLICY, UNCERTAINTY_VOICE_POLICY } from './knowledge-response-policy.js';
 import { buildSourceScope } from './search-scope.js';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -493,6 +494,8 @@ export const FORWARD_SUMMARY_PROMPT = [
 ].join('\n');
 
 export const IMAGE_MEANING_PROMPT = [
+  LOCAL_MEANING_POLICY,
+  UNCERTAINTY_VOICE_POLICY,
   '【本轮图片回答方式】',
   '保留龙玉涛知识里的嘴欠、反差和接梗语感，评论图中内容与事情本身；识图和总结不等于邀请攻击发图者、引用作者或提问者，除非当前用户明确要求，否则不顺带损这些人。',
   '视觉核对优先于截图文字：图片里的标题、评论、字幕和提问可能只是别人提出的猜测或错误答案。先看原图主体，再回答文字问题；如果两者冲突，明确保留“文字声称什么”和“画面实际像什么”的区别，不要顺着文字硬认角色或出处。',

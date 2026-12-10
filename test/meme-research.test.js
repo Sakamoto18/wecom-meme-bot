@@ -164,3 +164,45 @@ test('历史误入队的游戏配置改走事实回答，完成后不伪造已�
   assert.equal(f.memory.lookup('测试梗'), null);
   assert.equal(f.store.getProgress(`meme-research:${f.task.taskKey}`).resolution.answer, outcome.resolution.answer);
 });
+
+test('待识别概念当轮做中性搜索，保存线索供重启换查询，不原地等一天', async t => {
+  const f = fixture(t); let coverage = 0;
+  f.learner.chatClient = { async complete(_h, input, o) {
+    const data = JSON.parse(input);
+    if (o.usageSource === 'meme-research-assess') {
+      assert.equal(data.question, '最新纠正线索');
+      return '{"kind":"unclear","needsResearch":false,"term":"测试词","queries":["测试词 原句"]}';
+    }
+    if (o.usageSource === 'knowledge-coverage') return JSON.stringify({ sufficient: false,
+      queries: [coverage++ < 2 ? '测试词 原句' : '测试词 变体'], missing: ['实际含义'] });
+    if (o.usageSource === 'knowledge-review') return '{"supported":false,"issues":["不足"]}';
+    return '{"answer":"未证实的说法","sourceIds":[]}';
+  } };
+  f.store.updateTask(f.task.taskKey, { metadata: { ...f.task.metadata,
+    researchInputs: [{ question: '最新纠正线索', context: [] }] } });
+  let result = await f.learner.run(f.task);
+  assert.equal(result.pending, true); assert.equal(f.searches.length, 1);
+  assert.equal(result.state.sources.length, 2); assert.equal(result.state.attempts[0].query, '测试词 原句');
+  result = await f.learner.run(f.store.getTask(f.task.taskKey));
+  assert.deepEqual(f.searches, ['测试词 原句', '测试词 变体']);
+  assert.equal(f.memory.lookupExact('测试梗'), null);
+});
+
+test('后台无新结果不发重复进度，查明后只向等待者送达一次答案', async t => {
+  const f = fixture(t);
+  const coordinator = new VideoLearningCoordinator({ store: f.store, now: f.now, logger: quiet });
+  f.store.updateTask(f.task.taskKey, { metadata: { ...f.task.metadata,
+    waiters: [{ key: 'private:1:2', chatType: 'private', userId: '1', messageId: '2' }] } });
+  let resolved = false, notifications = 0;
+  coordinator.research = { async run() { return { pending: !resolved, retryAt: f.now() + 60_000,
+    resolution: { checked: true, needsResearch: !resolved, answer: resolved ? '原来是这个意思。' : '还不清楚。' } }; } };
+  coordinator.composeReply = async task => { notifications++; return task.result.resolution.answer; };
+  await coordinator.processResearchTask(f.store.getTask(f.task.taskKey));
+  await coordinator.processResearchTask(f.store.getTask(f.task.taskKey));
+  assert.equal(notifications, 0);
+  assert.equal(f.store.getTask(f.task.taskKey).result.found, false);
+  resolved = true;
+  await coordinator.processResearchTask(f.store.getTask(f.task.taskKey));
+  await coordinator.processResearchTask(f.store.getTask(f.task.taskKey));
+  assert.equal(notifications, 1); assert.equal(f.store.getTask(f.task.taskKey).status, 'completed');
+});

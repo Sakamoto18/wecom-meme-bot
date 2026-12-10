@@ -1,6 +1,7 @@
 import { DRAFT_PROMPT, REVIEW_PROMPT, sourcesFrom, validateWebMemeReview } from './web-meme-learning.js';
 import { CHARACTER_FOUNDATION } from './character-foundation.js';
 import { answerKnowledgeQuestion } from './knowledge-answer.js';
+import { LOCAL_MEANING_POLICY } from './knowledge-response-policy.js';
 
 const clean = (v, n = 600) => String(v ?? '').replace(/\s+/gu, ' ').trim().slice(0, n);
 const DAY = 86_400_000;
@@ -13,7 +14,7 @@ export async function assessMemeResearch({ chatClient, question, history = [], t
   try {
     const r = decode(await chatClient.complete([], JSON.stringify({ question, history: history.slice(-6),
       proposedTerm: term, entry, sources: sources.slice(0, 8), knowledgeContext }), {
-      systemPrompt: `${CHARACTER_FOUNDATION}\n${RESEARCH_BOUNDARY}
+      systemPrompt: `${CHARACTER_FOUNDATION}\n${RESEARCH_BOUNDARY}\n${LOCAL_MEANING_POLICY}
 先确定当前任务是否真是未知网络梗，不预设proposedTerm是梗。只输出JSON：{"kind":"persona|banter|fact|meme|unclear","term":"准确概念名","needsResearch":false,"queries":["最多2条具体事实查询"],"reason":"当前任务和证据缺口"}。
 persona=角色基座足以回答；banter=用已知概念接玩笑，或群友已当场说明的谐音/错别字/临时用法（只在本群语境成立，不要求全网出处）；fact=普通知识、游戏角色/技能/配队/装备等资料问答；meme=需要核实公共网络梗的含义/用法/出处；unclear=尚需通过中性检索识别概念。昵称和缩写本身不能证明是梗。
 只有kind=meme且核心含义或当前用法尚不清楚才needsResearch=true。来源年份、无关私事等枝节未核实不能否定已知梗义或阻断接话。基座知识即使没有entry也可直接使用；high条目可以回答的部分先答，不能仅因资料不完整全部送去学习。用户提出影响核心的新线索才继续调查。
@@ -67,22 +68,29 @@ export class MemeResearch {
     const persist = () => this.store.saveProgress(`meme-research:${task.taskKey}`, state);
     // Reclassify persisted jobs too: old versions could queue any unfamiliar
     // nickname as a meme and retry forever waiting for an origin/usage proof.
-    const assessment = await assessMemeResearch({ chatClient: this.chatClient, question: task.question,
-      term: task.topic, history: task.metadata?.researchInputs?.at(-1)?.context || [],
-      sources: state.sources.map(s => ({ ...s, description: s.text })) });
-    if (['fact', 'persona', 'banter'].includes(assessment.kind)) {
+    const latest = this.store.getTask(task.taskKey) || task;
+    const clue = latest.metadata?.researchInputs?.at(-1);
+    const question = clue?.question || task.question;
+    const history = clue?.context || [];
+    const sources = [...state.sources.map(s => ({ ...s, description: s.text })), ...(latest.metadata?.evidenceSources || [])];
+    const assessment = await assessMemeResearch({ chatClient: this.chatClient, question,
+      term: task.topic, history, sources });
+    if (['fact', 'persona', 'banter', 'unclear'].includes(assessment.kind)) {
       const resolution = await answerKnowledgeQuestion({ chatClient: this.chatClient, webSearch: this.webSearch,
-        question: task.question, history: task.metadata?.researchInputs?.at(-1)?.context || [],
-        sources: state.sources.map(s => ({ ...s, description: s.text })),
+        question, history, sources,
+        previousSearches: state.attempts.filter(a => !a.error).map(a => a.query),
         kind: assessment.kind, initialQueries: assessment.queries });
+      for (const source of resolution.evidence) {
+        if (state.sources.some(s => s.url === source.url)) continue;
+        state.nextSourceId = Math.max(state.nextSourceId || 0, ...state.sources.map(s => s.id), 0) + 1;
+        state.sources.push({ ...source, id: state.nextSourceId, domain: new URL(source.url).hostname });
+      }
+      state.sources = state.sources.slice(-20);
+      state.attempts = [...state.attempts, ...resolution.searchAttempts.map(a => ({ ...a, at: this.now() }))].slice(-30);
       state.resolution = resolution;
       this.store.saveProgress(`meme-research:${task.taskKey}`, state);
-      return { pending: !resolution.checked, retryAt: this.now() + 60 * 60_000, resolution, state }; // Factual answers never enter the meme store.
-    }
-    if (assessment.kind === 'unclear') {
-      state.uncertainties = [assessment.reason]; state.error = assessment.reason;
-      this.store.saveProgress(`meme-research:${task.taskKey}`, state);
-      return { pending: true, retryAt: this.now() + DAY, state };
+      return { pending: !resolution.checked || resolution.needsResearch,
+        retryAt: this.now() + 60 * 60_000, resolution, state }; // Factual answers never enter the meme store.
     }
     const current = () => this.store.getTask(task.taskKey) || task;
     const inputs = () => ({ term: task.topic, question: task.question,

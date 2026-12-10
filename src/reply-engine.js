@@ -2,6 +2,7 @@ import { normalizeReplyResult } from './reply-resilience.js';
 import { assessMemeResearch } from './meme-research.js';
 import { CHARACTER_FOUNDATION } from './character-foundation.js';
 import { answerKnowledgeQuestion } from './knowledge-answer.js';
+import { UNCERTAINTY_VOICE_POLICY, unresolvedKnowledgeReply } from './knowledge-response-policy.js';
 import { finalizeReplyLength, replyLengthPrompt } from './reply-length.js';
 import { recallMeme, reviewMemeUse } from './meme-recall.js';
 import { answerRocoQuestion } from './roco-knowledge.js';
@@ -812,8 +813,8 @@ function buildVideoLearningReminderPrompt(topic, { directLink = false, topicExpl
     linkedVideo
       ? '对方让你把这个视频看完并找出里面的梗，程序会在后台看这个视频，看完再回来答。'
       : `对方问到的 ${subject} 你不认识，程序会在后台去 B 站看相关视频，看完再回来答。`,
-    '按你的人设回一句 8～40 字，告诉对方你去查/去看一下，回头再说。',
-    '只说正在去查：不猜梗的意思，不编结论，不反问对方，不提程序、视频分析或等待时长。',
+    UNCERTAINTY_VOICE_POLICY,
+    '任务已经排队。按人设回一句 8～40 字，自然接住当前话头，可简短说会再找；不猜梗的意思，不编结论，不反问对方，不提程序、视频分析或等待时长。',
   ].join('\n');
 }
 
@@ -926,13 +927,13 @@ async function generateConversationReplyDraft(options) {
   } = options;
 
   const continueKnowledgeAfterFailure = async resolved => {
-    if (typeof videoLearningGate !== 'function' || !resolved.errors?.length || resolved.evidence?.length
+    if (typeof videoLearningGate !== 'function' || !webSearchEnabled || !resolved.needsResearch
       || ['persona', 'banter'].includes(resolved.kind)) return;
-    // Transient retrieval failures keep a durable waiter, without requiring
-    // a factual question to become a meme. The worker reclassifies the task.
+    // Empty results and partial leads also need continuation, not just network
+    // errors. Local corrections never become public meme-learning tasks.
     try { await videoLearningGate({ term: String(currentQuestion || content).slice(0, 60),
       question: currentQuestion || content, researchNeeded: true,
-      researchContext: history.slice(-6), evidenceSources: [] }); } catch { /* preserve honest answer */ }
+      researchContext: history.slice(-6), evidenceSources: resolved.evidence || [] }); } catch { /* preserve honest answer */ }
   };
 
   const selectedReferences = ['explain', 'quote'].includes(turnPlan?.referenceUse?.kind)
@@ -2254,7 +2255,7 @@ async function generateConversationReplyDraft(options) {
     ));
     return {
       answer: videoLearning.action === 'remind'
-        ? (reminderText || `${videoLearning.topic || videoLearningTerm}？等我去 B 站翻翻再回你。`)
+        ? (reminderText || unresolvedKnowledgeReply({ history, local: true }))
         : '',
       mode: 'learning-pending',
       learningTaskKey: videoLearning.taskKey || '',

@@ -82,3 +82,109 @@ test('检索临时故障会持久续查，不能把无资料澄清标成核验�
   assert.equal(result.knowledgeChecked, false);
   assert.doesNotMatch(result.answer, /找到了一些/);
 });
+
+test('纠错审核认可局部语义依据，修正保留角色，不因没有网页拒答', async () => {
+  const history = [{ role: 'assistant', content: '刚才把谐音还原错了。' }];
+  let reviews = 0;
+  const out = await answerKnowledgeQuestion({ question: '不是潮吹？', kind: 'banter', history,
+    personaContext: '龙玉涛：简短、直白，错了就认。', priorityPersonaContext: '别拿群友撒气',
+    knowledgeContext: '用户纠正图中文字的谐音，只要求释义，不是性描写。',
+    chatClient: { async complete(_h, input, o) {
+      const data = JSON.parse(input);
+      if (o.usageSource === 'knowledge-review') {
+        assert.match(o.systemPrompt, /局部谐音解释\/纠错可由当前原话/);
+        assert.match(data.knowledgeContext, /用户纠正/);
+        return JSON.stringify({ supported: ++reviews > 1, needsResearch: false, issues: ['应认具体误读'] });
+      }
+      if (o.usageSource === 'knowledge-repair') {
+        assert.match(data.personaContext, /龙玉涛/); assert.equal(data.priorityPersonaContext, '别拿群友撒气');
+        return JSON.stringify({ answer: '对，是这个谐音，我刚才读岔了。', sourceIds: [] });
+      }
+      return JSON.stringify({ answer: '原来的说法也没错。', sourceIds: [] });
+    } }, webSearch: { search() { assert.fail('local correction must not search'); } },
+  });
+  assert.equal(out.checked, true); assert.equal(out.needsResearch, false);
+  assert.match(out.answer, /读岔/); assert.deepEqual(out.searched, []);
+});
+
+test('审核失败时不给无依据草稿与引用，也不连续重复客服兜底或增加模型重写', async () => {
+  const counts = {};
+  const opts = { question: '某个未知词的出处', chatClient: { async complete(_h, _i, o) {
+    counts[o.usageSource] = (counts[o.usageSource] || 0) + 1;
+    if (o.usageSource === 'knowledge-coverage') return '{"sufficient":false,"queries":[]}';
+    if (o.usageSource === 'knowledge-review') return '{"supported":false,"issues":["没有根据"]}';
+    return '{"answer":"胡编来源","sourceIds":[1]}';
+  } }, webSearchEnabled: false, sources: [source] };
+  const first = await answerKnowledgeQuestion(opts);
+  const second = await answerKnowledgeQuestion({ ...opts, history: [{ role: 'assistant', content: first.answer }] });
+  assert.notEqual(first.answer, second.answer);
+  assert.doesNotMatch(second.answer, /胡编|可核实|复核|检索|资料/);
+  assert.equal(second.checked, false); assert.deepEqual(second.references, []);
+  assert.equal(Object.values(counts).reduce((a,b) => a+b, 0), 10);
+});
+
+test('空结果和只有部分线索也加入续查；已解答、用户歧义和局部释义不加任务', async () => {
+  for (const scenario of ['empty', 'partial', 'answered', 'clarification']) {
+    const queued = [];
+    const result = await generateConversationReply({ content: '测试问题', currentQuestion: '测试问题',
+      turnPlan: { knowledgeKind: 'fact' }, chatClient: { isConfigured: true, async complete(_h, _i, o) {
+        if (o.usageSource === 'knowledge-coverage') return JSON.stringify({ sufficient: scenario === 'answered',
+          queries: ['测试问题'], needsUserInput: scenario === 'clarification', clarification: scenario === 'clarification' ? '需要型号' : '' });
+        if (o.usageSource === 'knowledge-review') return JSON.stringify({ supported: scenario !== 'empty', needsResearch: scenario !== 'answered' });
+        return JSON.stringify({ answer: '已知部分是红卡，其他条件还不清楚。', sourceIds: [1] });
+      } }, webSearchEnabled: true, webSearch: { async search() { return { results: scenario === 'partial' ? [source] : [] }; } },
+      async videoLearningGate(info) { queued.push(info); return { action: 'remind' }; },
+    });
+    assert.equal(queued.length, ['empty', 'partial'].includes(scenario) ? 1 : 0, scenario);
+    if (scenario === 'partial') { assert.equal(queued[0].evidenceSources[0].url, source.url); assert.match(result.answer, /已知部分/); }
+  }
+});
+
+test('续查保留旧查询和线索，已查原名后可换下一条查询', async () => {
+  const searched = [];
+  await answerKnowledgeQuestion({ question: '新款小红是什么', previousSearches: ['设备 "新款小红"'],
+    chatClient: { async complete(_h, input, o) {
+      const data = JSON.parse(input);
+      if (o.usageSource === 'knowledge-coverage') {
+        assert.ok(data.searched.includes('设备 "新款小红"'));
+        return JSON.stringify({ sufficient: data.sources.length > 0, subjectQuote: '新款小红', domain: '设备', queries: ['新款小红 别名'] });
+      }
+      if (o.usageSource === 'knowledge-review') return '{"supported":true,"needsResearch":false}';
+      return '{"answer":"已经确认了接口。","sourceIds":[1]}';
+    } }, webSearch: { async search(q) { searched.push(q); return { results: [source] }; } },
+  });
+  assert.deepEqual(searched, ['新款小红 别名']);
+});
+
+test('角色正文被限定在 JSON answer 内，修正也保留最终格式约束', async () => {
+  const { buildMessages } = await import('../src/chat-client.js');
+  {
+    let reviews = 0;
+    const out = await answerKnowledgeQuestion({ question: '不是这个谐音？', kind: 'banter',
+      personaContext: '说话像群友，只给正文。',
+      chatClient: { async complete(h, i, o) {
+        if (o.usageSource === 'knowledge-review') return JSON.stringify({ supported: ++reviews > 1 });
+        const messages = buildMessages(h, i, o);
+        assert.equal(messages.at(-2).role, 'system');
+        assert.match(messages.at(-2).content, /必须输出严格 JSON 对象/);
+        assert.match(messages.at(-2).content, /仅作用于 answer 字符串/);
+        const value = '{"answer":"是这个谐音，我刚才读岔了。","sourceIds":[]}';
+        assert.doesNotThrow(() => o.validateResponse(value));
+        assert.throws(() => o.validateResponse('是这个谐音，我刚才读岔了。'), /结构化响应无效/);
+        return value;
+      } },
+    });
+    assert.equal(out.checked, true);
+  }
+});
+
+test('空搜索造成的泛泛澄清不能阻止后台续查，真实歧义才等待用户', async () => {
+  const result = await answerKnowledgeQuestion({ question: '测试梗最早来自哪里',
+    chatClient: { async complete(_h, _i, o) {
+      if (o.usageSource === 'knowledge-coverage') return '{"sufficient":false,"needsUserInput":false,"clarification":"你说的是哪种梗？","queries":[]}';
+      if (o.usageSource === 'knowledge-review') return '{"supported":true,"needsResearch":true}';
+      return '{"answer":"出处我还真说不准。","sourceIds":[]}';
+    } }, webSearchEnabled: false,
+  });
+  assert.equal(result.checked, true); assert.equal(result.needsResearch, true);
+});
