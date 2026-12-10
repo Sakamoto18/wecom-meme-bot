@@ -2254,9 +2254,9 @@ async function generateConversationReplyDraft(options) {
       removeInternalReplyMetadata(String(reminder ?? '')).trim(),
     ));
     return {
-      answer: videoLearning.action === 'remind'
-        ? (reminderText || unresolvedKnowledgeReply({ history, local: true }))
-        : '',
+      // Task coalescing suppresses duplicate background notifications, never
+      // the answer to a fresh addressed question. No extra model call needed.
+      answer: reminderText || unresolvedKnowledgeReply({ history, local: true }),
       mode: 'learning-pending',
       learningTaskKey: videoLearning.taskKey || '',
       references: [],

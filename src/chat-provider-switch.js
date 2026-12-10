@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { waitForReplyPriority } from './reply-priority.js';
 import { safeLogger } from './reply-resilience.js';
 import { OpenAICompatibleChatClient, ChatProviderError, CHAT_CONTINUATION, buildMessages } from './chat-client.js';
 import { MAX_TRANSCRIPT_BYTES, MAX_BODY_BYTES, supportedMessageContent, transcriptBytes } from '../services/commandcode-http-adapter/protocol.mjs';
@@ -67,6 +68,7 @@ export class SwitchableChatClient {
     } catch { return 'official'; }
   }
   async complete(history, input, options = {}) {
+    await waitForReplyPriority();
     if (this.route === 'commandcode-http-trial') {
       const source = /^[a-z0-9_-]{1,80}$/i.test(options.usageSource || '') ? options.usageSource : 'unspecified';
       const unsupported = httpIneligibilityReason(history, input, { ...options, systemPrompt: options.systemPrompt ?? this.systemPrompt });

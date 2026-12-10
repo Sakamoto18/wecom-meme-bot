@@ -843,22 +843,27 @@ class AdapterBridge(LongtuQqBridge):
             # images. Missing receipts and connection errors may mean QQ has
             # already accepted the forward; never retry them automatically.
             result = await adapter.send_forward(Target.from_event(event), nodes)
+            try:
+                self._require_gallery_receipt(result)
+            except RuntimeError:
+                logger.warning('图集合并转发缺少有效回执，不重发图片')
+                return False
             logger.info(f"小红书图文合并转发已发送：target={destination} images={len(images)} result={result!r}")
             return True
         except Exception as error:
             if isinstance(error, DeliveryError) and error.outcome == 'unknown':
-                raise
+                logger.warning(f'图集合并转发结果未确认，不重发图片：{error}')
+                return False
             logger.warning(f"小红书图文合并转发失败，改为逐图发送：group={event.get_group_id()} error={error}")
             sent = 0
             for url in images:
                 try:
                     result = await adapter.send(Target.from_event(event), [{"type": "image", "data": {"file": url}}])
-                    if isinstance(result, dict) and (result.get("status") == "failed" or result.get("retcode", 0) not in (0, None)):
-                        raise RuntimeError("QQ 图片接口返回失败")
+                    self._require_gallery_receipt(result)
                     sent += 1
                 except Exception as image_error:
                     logger.warning(f"小红书图片发送失败：group={event.get_group_id()} error={image_error}")
-            return sent > 0
+            return sent == len(images)
 
     async def _recent_group_context(self, event: AstrMessageEvent, payload: dict) -> dict:
         if (event.is_private_chat() or payload.get("observe_only")
@@ -1372,11 +1377,13 @@ class AdapterBridge(LongtuQqBridge):
                     with contextlib.suppress(Exception):
                         await self._react_media_result(event, True)
                 return
-            if gallery_mode:
-                # 合并转发和逐图发送都被 QQ 拒了。下面的原生图片链是最后一次
-                # 尝试，但它走同一个接口发同一批地址，成功概率很低。
+            if gallery_mode or any(item.get('type') == 'forward' for item in response.get('messages', [])):
+                # Partial/unknown delivery is not success, and must not resend
+                # confirmed pictures through AstrBot's fallback chain.
                 with contextlib.suppress(Exception):
                     await self._react_media_result(event, False)
+                yield event.plain_result('图集未能全部确认发送成功，请稍后重试。')
+                return
 
             reply_chains = self._reply_chains_from_backend(response)
 

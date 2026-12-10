@@ -16,6 +16,7 @@ from .video_delivery_cache import VideoDeliveryCache, VideoForwardRejected
 from .qq_sticker import QqSticker
 from .crazy_thursday import generate_crazy_thursday_copy, nearby_holiday_context, parse_crazy_thursday_entry_command
 from .group_context import fetch_recent_group_context
+from .reply_activity import activity_for, track_reply
 
 import aiohttp
 from aiohttp import web
@@ -279,6 +280,7 @@ class LongtuQqBridge(Star):
     async def _start_internal_send_server(self):
         app = web.Application(client_max_size=16 * 1024)
         app.router.add_post('/send-video', self._handle_internal_send_video)
+        app.router.add_get('/operations', self._handle_operations)
         self.internal_send_runner = web.AppRunner(app, access_log=None)
         await self.internal_send_runner.setup()
         site = web.TCPSite(
@@ -287,6 +289,13 @@ class LongtuQqBridge(Star):
         )
         await site.start()
         logger.info('QQ 主动视频发送内网接口已启动')
+
+    async def _handle_operations(self, request: web.Request):
+        expected = self._api_token()
+        provided = request.headers.get('Authorization', '').removeprefix('Bearer ').strip()
+        if not expected or not hmac.compare_digest(provided, expected):
+            return web.json_response({'ok': False, 'error': 'unauthorized'}, status=401)
+        return web.json_response({'ok': True, **activity_for(self).status()})
 
     async def _handle_internal_send_video(self, request: web.Request):
         expected = self._api_token()
@@ -3183,6 +3192,7 @@ class LongtuQqBridge(Star):
         }
 
     @filter.on_waiting_llm_request(priority=1000)
+    @track_reply
     async def rescue_pure_mention_before_default_llm(
         self,
         event: AstrMessageEvent,
@@ -3260,10 +3270,12 @@ class LongtuQqBridge(Star):
         return minimum, maximum
 
     async def _sleep_before_reply(self, event: AstrMessageEvent, response: dict) -> None:
-        """Pace conversation only; repeats and resolved media send immediately."""
+        """Only pace unsolicited replies; direct answers send as soon as ready."""
         if getattr(event, 'get_platform_name', lambda: '')() in ('qq_official', 'qq_official_webhook'):
             return
         if not isinstance(response, dict) or not response.get("messages"):
+            return
+        if not response.get('active_reply'):
             return
         # A +1 must join the ongoing repeat run before the group moves on, and
         # a "let me look it up" reminder should land before the lookup does.
@@ -3318,6 +3330,7 @@ class LongtuQqBridge(Star):
             self.relation_import_sessions.pop(key, None)
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1001)
+    @track_reply
     async def on_official_qq_message(self, event: AstrMessageEvent):
         """Official trial has its own event boundary; OneBot remains untouched."""
         if event.get_platform_name() not in ('qq_official', 'qq_official_webhook'):
@@ -3327,6 +3340,7 @@ class LongtuQqBridge(Star):
 
     @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1000)
+    @track_reply
     async def on_qq_message(self, event: AstrMessageEvent):
         """回复唤醒消息，并静默观察允许群中的普通消息。"""
         merchant_text = (self._raw_text(event) or event.message_str or '').strip()

@@ -290,3 +290,32 @@ test('显式取消本地生产次数上限后仍保留计数和独立评测预�
   const quota = await (await fetch(url + '/quota', { headers: { Authorization: `Bearer ${settings.token}` } })).json();
   assert.equal(quota.localDaily.used, 3); assert.equal(quota.localDaily.cap, null); assert.equal(quota.localDaily.remaining, null);
 });
+
+test('后台只占一个槽位；群聊立即进入保留槽并越过排队学习', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'http-priority-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settings = { token: 'p'.repeat(40), evalToken: 'e'.repeat(40), credentialFile: path.join(dir, 'prod.key'), evalCredentialFile: path.join(dir, 'eval.key'),
+    ledger: path.join(dir, 'ledger.jsonl'), workDir: dir, maxRequests: 10, maxInflight: 2, timeoutMs: 25000, idleMs: 12000 };
+  writeFileSync(settings.credentialFile, ''); writeFileSync(settings.evalCredentialFile, 'fake-key');
+  const started = [], releases = new Map();
+  const adapter = createHttpAdapter({ settings, upstream: async ({ body }) => {
+    const name = body.messages[0].content; started.push(name);
+    await new Promise(resolve => releases.set(name, resolve));
+    return { message: { content: name }, finishReason: 'stop', usage: {} };
+  } });
+  adapter.server.listen(0, '127.0.0.1'); await once(adapter.server, 'listening');
+  t.after(() => { for (const resolve of releases.values()) resolve(); adapter.server.closeAllConnections(); adapter.server.close(); });
+  const url = `http://127.0.0.1:${adapter.server.address().port}/v1/chat/completions`;
+  const send = (name, priority) => fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${settings.evalToken}`, 'X-Longtu-Priority': priority },
+    body: JSON.stringify(body({ messages: [{ role: 'user', content: name }] })) });
+  const until = async check => { for (let i = 0; !check(); i++) { assert.ok(i < 200, 'queue did not progress'); await new Promise(r => setTimeout(r, 5)); } };
+  const learning1 = send('learning1', 'background'); await until(() => releases.has('learning1'));
+  const learning2 = send('learning2', 'background'); await until(() => adapter.state().waiting === 1);
+  assert.deepEqual(started, ['learning1']);
+  const reply1 = send('reply1', 'foreground'); await until(() => releases.has('reply1'));
+  const reply2 = send('reply2', 'foreground'); await until(() => adapter.state().waitingReplies === 1);
+  releases.get('learning1')(); await learning1; await until(() => releases.has('reply2'));
+  assert.deepEqual(started, ['learning1', 'reply1', 'reply2']);
+  releases.get('reply1')(); await reply1; assert.ok(!releases.has('learning2'));
+  releases.get('reply2')(); await reply2; await until(() => releases.has('learning2'));
+  releases.get('learning2')(); await learning2; assert.equal(adapter.state().active, 0);
+});

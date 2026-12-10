@@ -60,6 +60,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         bridge_type = RegisteredAdapter if mode == 'adapter' else main.LongtuQqBridge
         with patch.object(fixtures, 'LongtuQqBridge', bridge_type):
             result = fixtures.build(copy.deepcopy(response))
+        # Delivery timing is covered separately; transport parity must not sleep randomly.
+        result[0]._sleep_before_reply = AsyncMock()
         self.addAsyncCleanup(result[0].video_delivery_cache.close) if hasattr(result[0], 'video_delivery_cache') else None
         return result
 
@@ -127,17 +129,20 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(payload['forward_image_base64s'], [])
 
     async def test_unknown_gallery_never_retries_or_falls_back(self):
-        for result in (None, {}):
-            bridge, event, _, _ = self.build(fixtures.GALLERY)
+        for result, mode in ((None, 'media-gallery'), ({}, 'media-gallery'), ({}, 'chat')):
+            response = {**fixtures.GALLERY, 'mode': mode}
+            bridge, event, reactions, _ = self.build(response)
             event.bot.call_action = AsyncMock(return_value=result)
-            with self.assertRaises(DeliveryError) as raised:
-                await fixtures.drive(bridge, event)
-            self.assertEqual(raised.exception.outcome, 'unknown')
+            yielded = await fixtures.drive(bridge, event)
+            self.assertEqual(reactions, [False])
+            self.assertEqual(len(yielded), 1)
+            self.assertIn('未能全部确认', yielded[0].text)
             event.bot.call_action.assert_awaited_once()
         bridge, event, _, _ = self.build(fixtures.GALLERY)
         event.bot.call_action = AsyncMock(side_effect=asyncio.TimeoutError())
-        with self.assertRaises(DeliveryError):
-            await fixtures.drive(bridge, event)
+        yielded = await fixtures.drive(bridge, event)
+        self.assertEqual(len(yielded), 1)
+        self.assertIn('未能全部确认', yielded[0].text)
         event.bot.call_action.assert_awaited_once()
 
     async def test_outer_bundle_deadline_does_not_fall_back(self):
@@ -158,3 +163,44 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ReplyActivityIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_operational_status_is_authenticated_and_tracks_real_handler_delivery(self):
+        import json
+        from astrbot_plugin_longtu_bridge.reply_activity import activity_for
+        for mode in ('legacy', 'adapter'):
+            selection = RegisteredAdapter if mode == 'adapter' else main.LongtuQqBridge
+            with patch.object(fixtures, 'LongtuQqBridge', selection):
+                bridge, event, _, _ = fixtures.build({'mode': 'chat', 'messages': [{'type': 'text', 'text': 'hello'}]})
+            bridge._api_token = lambda: 'local-test-token'
+            bridge._sleep_before_reply = AsyncMock()
+            denied = await bridge._handle_operations(SimpleNamespace(headers={}))
+            self.assertEqual(denied.status, 401)
+            generator = bridge.on_qq_message(event)
+            await generator.__anext__()
+            status = await bridge._handle_operations(SimpleNamespace(headers={'Authorization': 'Bearer local-test-token'}))
+            self.assertEqual(json.loads(status.body)['activeMessages'], 1)
+            self.assertEqual(activity_for(bridge).status()['idleSeconds'], 0)
+            await generator.aclose()
+            self.assertEqual(activity_for(bridge).status()['activeMessages'], 0)
+            if hasattr(bridge, 'video_delivery_cache'):
+                await bridge.video_delivery_cache.close()
+
+    async def test_delayed_reply_is_busy_before_first_yield(self):
+        from astrbot_plugin_longtu_bridge.reply_activity import activity_for
+        bridge, event, _, _ = fixtures.build({'mode': 'chat', 'messages': [{'type': 'text', 'text': 'hello'}]})
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def delay(*args):
+            entered.set()
+            await release.wait()
+        bridge._sleep_before_reply = delay
+        generator = bridge.on_qq_message(event)
+        pending = asyncio.create_task(generator.__anext__())
+        await asyncio.wait_for(entered.wait(), 2)
+        self.assertEqual(activity_for(bridge).status()['activeMessages'], 1)
+        release.set()
+        await pending
+        self.assertEqual(activity_for(bridge).status()['activeMessages'], 1)
+        await generator.aclose()
+        self.assertEqual(activity_for(bridge).status()['activeMessages'], 0)

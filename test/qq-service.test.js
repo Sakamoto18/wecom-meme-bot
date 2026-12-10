@@ -5415,3 +5415,17 @@ test('月度节流在写入摘要前拦截会话与成员自动整理', async ()
   await service.scheduleMemberMemorySummary('g', 'u');
   assert.deepEqual(lanes, ['proactive', 'proactive']);
 });
+
+test('同群已在学习的视频被再次直接提问时仍有回复', async () => {
+  const { service } = createService({
+    replyTurnPlanner: { enabled: false, wantsVideoLearning: async () => true },
+    videoLearning: { gate: () => ({ action: 'silent', taskKey: 'existing-link', directLink: true, topicExplicit: false }) },
+  });
+  const result = await service.handleMessage({
+    message_id: 'existing-learning-new-question', message_type: 'group', group_id: '239375116',
+    user_id: 'sender-1', bot_user_id: 'bot-1', quoted_user_id: 'bot-1',
+    text: '学一下这个视频 https://www.bilibili.com/video/BV1aa411c7xx', media_share: true,
+  });
+  assert.equal(result.mode, 'learning-pending');
+  assert.ok(result.messages.some(message => message.type === 'text' && message.text.trim()));
+});

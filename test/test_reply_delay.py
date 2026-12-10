@@ -39,19 +39,19 @@ class ReplyDelayTests(unittest.IsolatedAsyncioTestCase):
             for mode in ('media', 'media-gallery', 'media-unavailable', 'management-relation-import'):
                 for cached in (False, True):
                     await self.bridge._sleep_before_reply(self.event, {
-                        'mode': mode, 'cached': cached, 'messages': [{'type': 'text', 'text': 'result'}],
+                        'mode': mode, 'cached': cached, 'active_reply': True, 'messages': [{'type': 'text', 'text': 'result'}],
                     })
             sleep.assert_not_awaited()
 
-    async def test_chat_keeps_existing_delay_and_silent_observations_do_not_sleep(self):
+    async def test_proactive_chat_keeps_delay_and_silent_observations_do_not_sleep(self):
         with patch.object(asyncio, 'sleep', new_callable=AsyncMock) as sleep, patch.object(random, 'uniform', return_value=30) as sample:
-            await self.bridge._sleep_before_reply(self.event, {'mode': 'chat', 'messages': [{'type': 'text'}]})
+            await self.bridge._sleep_before_reply(self.event, {'mode': 'chat', 'active_reply': True, 'messages': [{'type': 'text'}]})
             sample.assert_called_once_with(15, 45)
             sleep.assert_awaited_once_with(30)
             sleep.reset_mock()
             await self.bridge._sleep_before_reply(self.event, {'messages': []})
             self.bridge.config['reply_delay_enabled'] = False
-            await self.bridge._sleep_before_reply(self.event, {'messages': [{'type': 'text'}]})
+            await self.bridge._sleep_before_reply(self.event, {'active_reply': True, 'messages': [{'type': 'text'}]})
             sleep.assert_not_awaited()
 
     async def test_group_repeat_skips_even_explicitly_configured_delay(self):
@@ -83,7 +83,7 @@ class ReplyDelayTests(unittest.IsolatedAsyncioTestCase):
             started.set()
             await finish.wait()
         with patch.object(asyncio, 'sleep', side_effect=sleep):
-            chat = asyncio.create_task(self.bridge._sleep_before_reply(self.event, {'mode': 'chat', 'messages': [{}]}))
+            chat = asyncio.create_task(self.bridge._sleep_before_reply(self.event, {'mode': 'chat', 'active_reply': True, 'messages': [{}]}))
             try:
                 await asyncio.wait_for(started.wait(), .5)
                 await asyncio.wait_for(asyncio.gather(*[
@@ -96,3 +96,12 @@ class ReplyDelayTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 finish.set()
                 await chat
+
+    async def test_direct_group_and_private_answers_never_wait_even_when_delay_enabled(self):
+        self.bridge.config = {'reply_delay_enabled': True, 'reply_delay_min_seconds': 60, 'reply_delay_max_seconds': 60}
+        with patch.object(asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+            for private in (False, True):
+                self.event.is_private_chat = lambda: private
+                for mode in ('model', 'chat', 'longtu', 'grounded-knowledge'):
+                    await self.bridge._sleep_before_reply(self.event, {'mode': mode, 'messages': [{'type': 'text', 'text': 'answer'}]})
+            sleep.assert_not_awaited()

@@ -3263,3 +3263,24 @@ test('已确定的局部用法与人格答案不执行随后会丢弃的全库�
     assert.deepEqual(calls,['knowledge-answer','knowledge-review']);
   }
 });
+
+test('已存在学习任务不能吞掉新的提问；链接与陌生梗都零额外提醒调用', async () => {
+  for (const directLink of [false, true]) {
+    const calls = [];
+    const result = await generateConversationReply({
+      content: '再看看这个梗', modelInput: '再看看这个梗',
+      turnPlan: normalizeTurnPlan({ current_task: '解释这个梗', search: { culture_needed: true, culture_queries: ['似了'] } }),
+      ...(directLink ? { videoLearningRequest: { directLink: true, preferredBvid: 'BV1aa411c7xx' } } : {}),
+      videoLearningGate: () => ({ action: 'silent', taskKey: 'existing-task', topic: '似了' }),
+      chatClient: { isConfigured: true, async complete(_history, _input, options) {
+        calls.push(options.usageSource);
+        if (options.usageSource === 'meme-research-assess') return JSON.stringify({ kind: 'meme', term: '似了', needsResearch: true });
+        throw Error('Unexpected paid reminder');
+      } }, webSearchEnabled: false,
+    });
+    assert.equal(result.mode, 'learning-pending');
+    assert.equal(result.learningTaskKey, 'existing-task');
+    assert.ok(result.answer.trim().length > 0);
+    assert.ok(!calls.includes('video-learning-reminder'));
+  }
+});

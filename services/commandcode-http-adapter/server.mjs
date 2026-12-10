@@ -31,15 +31,23 @@ export function createHttpAdapter({ settings, upstream = requestUpstream, now = 
   mkdirSync(path.dirname(settings.ledger), { recursive: true });
   let attempts = 0, evaluationAttempts = 0, active = 0;
   const waiting = [];
-  const acquire = signal => new Promise((resolve, reject) => {
+  const dispatch = () => {
+    while (active < settings.maxInflight && waiting.length) {
+      const foreground = waiting.findIndex(entry => entry.priority === 'foreground');
+      // Background jobs run one at a time, only when no reply is in flight.
+      // With the production two-slot limit this always reserves a reply slot.
+      if (foreground < 0 && active > 0) break;
+      waiting.splice(foreground < 0 ? 0 : foreground, 1)[0].start();
+    }
+  };
+  const acquire = (signal, priority) => new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new HttpAdapterError(499, 'client_cancelled'));
-    if (active < settings.maxInflight) { active++; resolve(); return; }
     if (waiting.length >= 128) return reject(new HttpAdapterError(503, 'adapter_busy'));
-    const entry = { start() { signal.removeEventListener('abort', abort); active++; resolve(); } };
-    const abort = () => { const i = waiting.indexOf(entry); if (i >= 0) waiting.splice(i, 1); reject(new HttpAdapterError(499, 'client_cancelled')); };
-    signal.addEventListener('abort', abort, { once: true }); waiting.push(entry);
+    const entry = { priority, start() { signal.removeEventListener('abort', abort); active++; resolve(); } };
+    const abort = () => { const i = waiting.indexOf(entry); if (i >= 0) waiting.splice(i, 1); reject(new HttpAdapterError(499, 'client_cancelled')); dispatch(); };
+    signal.addEventListener('abort', abort, { once: true }); waiting.push(entry); dispatch();
   });
-  const release = () => { active--; waiting.shift()?.start(); };
+  const release = () => { active--; dispatch(); };
   const productionDays = new Map(), day = () => now().toISOString().slice(0, 10);
   if (existsSync(settings.ledger)) for (const line of readFileSync(settings.ledger, 'utf8').split('\n').filter(Boolean)) {
     const row = JSON.parse(line);
@@ -60,6 +68,7 @@ export function createHttpAdapter({ settings, upstream = requestUpstream, now = 
   const state = () => ({ transport: 'http', model: MODEL, ready: ready(false), evaluationReady: ready(true),
     credentialsPresent: Boolean(credential(false)), evaluationCredentialsPresent: Boolean(credential(true)),
     maxRequests: settings.maxRequests, attempts, active, maxInflight: settings.maxInflight,
+    waiting: waiting.length, waitingReplies: waiting.filter(entry => entry.priority === 'foreground').length,
     evaluationAttempts, productionMaxRequestsPerDay: settings.productionMaxRequestsPerDay === null ? null : settings.productionMaxRequestsPerDay ?? 0,
     productionDayUtc: day(), productionAttemptsToday: productionDays.get(day()) || 0,
     timeoutMs: settings.timeoutMs, idleMs: settings.idleMs, retries: 0,
@@ -92,7 +101,8 @@ export function createHttpAdapter({ settings, upstream = requestUpstream, now = 
       validateRequest(body);
       if (controller.signal.aborted) throw new HttpAdapterError(499, 'client_cancelled');
       if (!credentialReady(isEval)) throw new HttpAdapterError(503, 'adapter_credentials_unavailable');
-      await acquire(controller.signal); reserved = true;
+      const priority = req.headers['x-longtu-priority'] === 'background' ? 'background' : 'foreground';
+      await acquire(controller.signal, priority); reserved = true;
       if (!budgetReady(isEval)) {
         const error = new HttpAdapterError(isEval ? 503 : 429, isEval ? 'evaluation_request_budget_exhausted' : 'production_daily_budget_exhausted');
         if (!isEval) {
@@ -104,7 +114,7 @@ export function createHttpAdapter({ settings, upstream = requestUpstream, now = 
       }
       const nextId = randomUUID();
       const startedAt = now().toISOString();
-      record({ at: startedAt, kind: 'start', id: nextId, model: MODEL, credentialKind: isEval ? 'evaluation' : 'adapter' });
+      record({ at: startedAt, kind: 'start', id: nextId, model: MODEL, priority, credentialKind: isEval ? 'evaluation' : 'adapter' });
       id = nextId; attempts++;
       if (isEval) evaluationAttempts++; else {
         const startedDay = startedAt.slice(0, 10); productionDays.set(startedDay, (productionDays.get(startedDay) || 0) + 1);

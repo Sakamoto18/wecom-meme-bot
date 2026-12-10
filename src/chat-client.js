@@ -1,3 +1,5 @@
+import { currentReplyPriority, waitForReplyPriority } from './reply-priority.js';
+
 const DEFAULT_TIMEOUT_MS = 60_000;
 
 // Distinguish provider failures from accounting/caller failures before a
@@ -94,6 +96,7 @@ export class OpenAICompatibleChatClient {
   }
 
   async complete(history, userContent, options = {}) {
+    await waitForReplyPriority();
     if (!this.isConfigured) {
       throw new Error('普通对话服务尚未配置');
     }
@@ -139,6 +142,8 @@ export class OpenAICompatibleChatClient {
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
           'Content-Type': 'application/json',
+          ...(this.model?.startsWith('commandcode-http/')
+            ? { 'X-Longtu-Priority': currentReplyPriority() } : {}),
         },
         body: JSON.stringify({
           model: this.model,

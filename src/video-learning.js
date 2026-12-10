@@ -1,3 +1,4 @@
+import { runInBackground, waitForReplyPriority } from './reply-priority.js';
 import { MemeResearch } from './meme-research.js';
 import { UNCERTAINTY_VOICE_POLICY, unresolvedKnowledgeReply } from './knowledge-response-policy.js';
 import { requestBrowserWatch } from './browser-watch-client.js';
@@ -607,9 +608,15 @@ export class VideoLearningCoordinator {
   }
 
   async tick() {
+    // gate() starts this detached from a live reply; never inherit its priority.
+    return runInBackground(() => this.tickBackground());
+  }
+
+  async tickBackground() {
     if (this.running) return;
     this.running = true;
     try {
+      await waitForReplyPriority();
       // Persisted curriculum tasks must re-enter their own queue: otherwise a
       // restart would watch yesterday's task before checking today's uploads.
       const queuedOptions = { excludeTopicPrefix: this.curriculum.enabled ? `curriculum:${this.curriculum.mid}:` : '' };

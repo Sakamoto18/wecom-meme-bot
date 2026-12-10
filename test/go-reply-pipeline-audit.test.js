@@ -184,13 +184,13 @@ test('all early reply modes share safe diagnostics while preserving text and exp
   }
 });
 
-test('real learning-pending branch remains silent when the reminder has already been sent', async () => {
+test('a new addressed question gets a nonempty answer without repeating the learning reminder call', async () => {
   const result = await generateConversationReply({ content: '学一下这个视频',
     videoLearningRequest: { directLink: true, preferredUrl: 'https://www.bilibili.com/video/BV1aa411c7xx' },
     videoLearningGate: () => ({ action: 'silent', taskKey: 'pending-task' }),
-    chatClient: { isConfigured: true, async complete() { assert.fail('silence does not need generation'); } },
+    chatClient: { isConfigured: true, async complete() { assert.fail('joined task needs no new reminder generation'); } },
     webSearchEnabled: false });
-  assert.equal(result.mode, 'learning-pending'); assert.equal(result.answer, '');
+  assert.equal(result.mode, 'learning-pending'); assert.ok(result.answer.trim());
 });
 
 test('summary failures are observed, never detached unhandled rejections', async () => {

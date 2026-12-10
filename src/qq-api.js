@@ -1,4 +1,5 @@
 import { WebMemeConfirmation } from './web-meme-confirmation.js';
+import { withReplyPriority, replyPriorityState } from './reply-priority.js';
 import { RocoKnowledge } from './roco-knowledge.js';
 import { selectMerchantItems } from './roco-merchant-selection.js';
 import { timingSafeEqual } from 'node:crypto';
@@ -287,11 +288,21 @@ export function createQqApiServer(options) {
   const videoLearningReport = options.videoLearningReport ?? (() => null);
   const commandCodeQuota = options.commandCodeQuota ?? (async () => null);
 
+  let activeMessages = 0;
   const server = createServer(async (request, response) => {
+    let handlingMessage = false;
     try {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
       if (request.method === 'GET' && url.pathname === '/healthz') {
         sendJson(response, 200, await health());
+        return;
+      }
+
+      if (request.method === 'GET' && url.pathname === '/v1/qq/operations') {
+        if (!isAuthorized(request, apiToken)) {
+          sendJson(response, 401, { ok: false, error: '认证失败' }); return;
+        }
+        sendJson(response, 200, { ok: true, activeMessages, ...replyPriorityState() });
         return;
       }
 
@@ -528,9 +539,11 @@ export function createQqApiServer(options) {
         return;
       }
 
+      activeMessages++; handlingMessage = true;
       const payload = await readJsonBody(request);
       const rawResult = await replayMediaRequest(
-        request.headers['x-longtu-media-request'], payload, () => service.handleMessage(payload),
+        request.headers['x-longtu-media-request'], payload,
+        () => withReplyPriority(payload.observe_only !== true, () => service.handleMessage(payload)),
       );
       const result = await renderWebLearningResponse(rawResult, renderLearningReport);
       if (result.mode === 'web-meme-learning-report' && service.webMemeLearning) {
@@ -558,7 +571,7 @@ export function createQqApiServer(options) {
         ok: false,
         error: statusCode >= 500 ? 'QQ Bot 服务暂时不可用' : error.message,
       });
-    }
+    } finally { if (handlingMessage) activeMessages--; }
   });
 
   server.on('clientError', (_error, socket) => {

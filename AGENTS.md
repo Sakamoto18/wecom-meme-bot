@@ -1,5 +1,7 @@
 # Bot semantic routing
 
+- Group replies have highest priority. Background learning, proactive replies, reports and deployments must not cancel a pending reply. Before stopping/restarting the backend, Go adapter or AstrBot, run `node scripts/wait-for-reply-idle.mjs` successfully and stop immediately afterwards. The guard covers backend work, bridge delivery (including delayed sends) and Go requests. If busy, missing or timed out, abort the restart; never force-stop. Health checks alone do not establish that replies finished. Keep planned restart windows brief; this guard does not provide transport replay during downtime.
+
 - User requirement: do not add keyword lists, substring matching, or regexes to decide natural-language intent, context retrieval, or historical-image relevance. Let the model judge the complete current request with bounded history, sender ownership, and candidate evidence.
 - A historical message/image is a candidate, never a current attachment. Respect an empty model selection; invalid output or timeout must not force the latest image or the asker's image into the answer.
 - Explicit quoted message IDs, protocol/URL parsing, permissions, resource limits, and documented command syntax may use deterministic rules. These are not semantic intent inference.
