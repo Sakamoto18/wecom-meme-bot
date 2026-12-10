@@ -37,7 +37,7 @@ test('统一载体保留分支 JSON 结构、完整上下文和源顺序，去�
 const cases = [
   ['reference-answer', { personaReferences: [{ id: 'r1', text: '只供了解原句' }],
     turnPlan: normalizeTurnPlan({ reference_use: { kind: 'explain', ids: ['r1'] } }) }],
-  ['local-language', { turnPlan: normalizeTurnPlan({ knowledge_kind: 'banter',
+  ['model', { turnPlan: normalizeTurnPlan({ knowledge_kind: 'banter',
     local_language: { understood: true, meaning: '群内用法', answers_current_request: true } }) }],
   ['grounded-knowledge', { turnPlan: normalizeTurnPlan({ knowledge_kind: 'fact' }) }],
   ['grounded-knowledge', { hasImageContext: true, turnPlan: normalizeTurnPlan({ knowledge_kind: 'fact' }) }],

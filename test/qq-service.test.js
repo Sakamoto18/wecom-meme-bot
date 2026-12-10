@@ -1287,12 +1287,12 @@ test('本地 OCR 结果作为待校对资料进入视觉模型提示词', async 
     .filter((block) => block?.type === 'text')
     .map((block) => block.text)
     .join('\n');
-  assert.match(promptText, /本地 OCR 开始/);
+  assert.match(promptText, /本地 OCR 候选/);
   assert.match(promptText, /预算已经批了/);
   assert.match(promptText, /周五复盘/);
   // OCR 是资料而非事实来源，提示词必须要求模型对照图片校正。
-  assert.match(promptText, /以图片为准/);
-  assert.match(promptText, /visual_wordplay/);
+  assert.match(promptText, /结合原图校对/);
+  assert.match(promptText, /不预设它必须是梗/);
   assert.equal(analysis.items[0].visualWordplay, '预算→预言');
 });
 
@@ -1489,8 +1489,8 @@ test('画作赏析使用主体关系取证，不复用通用图片缓存', async
   const analysis = await service.analyzeImages(blocks, '赏析一下这幅奶蛙画', '', { artAppraisal: true });
   assert.equal(analysis.items[0].subject, '奶蛙');
   assert.equal(analysis.items[0].relationship, '群体向前挤，墙顶个体停留旁观');
-  assert.match(prompts[0].find((block) => block?.type === 'text').text, /不要把它泛化成“黄色生物”/);
-  assert.match(prompts[0].find((block) => block?.type === 'text').text, /search_queries 必须保持空数组/);
+  assert.match(prompts[0].find((block) => block?.type === 'text').text, /奶蛙画/);
+  assert.match(prompts[0].find((block) => block?.type === 'text').text, /任何图片类型都可以提供线索/);
 });
 
 test('本地 OCR 不可用时退回纯视觉识别且不影响回复', async () => {
@@ -1682,9 +1682,9 @@ test('QQ 图片会以视觉消息进入模型，并用 OCR 结果选择契合龙
   assert.equal(calls[0].modelInput.find((part) => part.type === 'image_url')
     ?.image_url.detail, 'original');
   assert.equal(calls[0].options.usageSource, 'image-understanding');
-  assert.equal(typeof calls[1].modelInput, 'string');
-  assert.match(calls[1].modelInput, /图片可见文字：原神/);
-  assert.equal(calls[1].modelInput.includes('data:image/'), false);
+  assert.ok(Array.isArray(calls[1].modelInput));
+  assert.match(JSON.stringify(calls[1].modelInput), /图片可见文字：原神/);
+  assert.equal(calls[1].modelInput.filter(b => b.type === 'image_url').length, 1);
   assert.deepEqual(result.messages.map((message) => message.type), ['text', 'image']);
 });
 
@@ -1730,14 +1730,14 @@ test('多张图片视觉分析会保留逐图顺序并附带整体总结', async
   assert.match(calls[1].modelInput[0].text, /第 2 张图片/);
   assert.equal(calls[0].modelInput.filter((part) => part.type === 'image_url').length, 1);
   assert.equal(calls[1].modelInput.filter((part) => part.type === 'image_url').length, 1);
-  const finalModelInput = String(calls[2].modelInput);
+  const finalModelInput = JSON.stringify(calls[2].modelInput);
   assert.match(finalModelInput, /第1张图片：/);
   assert.match(finalModelInput, /第2张图片：/);
   assert.ok(finalModelInput.indexOf('第1张图片：')
     < finalModelInput.indexOf('第2张图片：'));
   assert.doesNotMatch(finalModelInput, /回复时必须按照第 1 张到最后一张/);
-  assert.match(calls[2].options.additionalSystemPrompt, /只有用户要求逐张或按顺序总结时才逐张列出/);
-  assert.equal(typeof calls[2].modelInput, 'string');
+  assert.match(calls[2].options.additionalSystemPrompt, /当前原话、原图、引用和相关前文/);
+  assert.equal(calls[2].modelInput.filter(b => b.type === 'image_url').length, 2);
 });
 
 test('图片默认按识别出的具体线索联网，无需用户额外要求搜索', async () => {
@@ -1784,7 +1784,7 @@ test('图片默认按识别出的具体线索联网，无需用户额外要求�
     image_base64s: [png],
   });
   assert.equal(searchCalls, 2);
-  assert.match(queries[1], /事实核查/);
+  assert.equal(queries[1], 'xkcd Standards 927');
 });
 
 test('引用 Bot 自己的表情包只保留文字；用户新图和引用真人图片仍走视觉', async () => {
@@ -1900,7 +1900,7 @@ test('明确查原帖时用截图正文和引用文字补检索，不把视觉�
             description: '知乎问题截图及一条回答',
             visible_text: ['如何看待哔哩哔哩推出的大会员服务？', '今天我一直在看大家的意见，做一个集中回复'],
             keywords: ['知乎 大会员'],
-            search_queries: [],
+            search_queries: ['如何看待哔哩哔哩推出的大会员服务 来源'],
           });
         }
         return '找到了。叔叔那条回复就在原帖下面，核心是集中回应用户意见。';
@@ -1921,8 +1921,8 @@ test('明确查原帖时用截图正文和引用文字补检索，不把视觉�
   assert.match(result.messages[0].text, /找到了/);
   assert.equal(calls.filter((call) => call.options.usageSource === 'image-understanding').length, 1);
   const finalCall = calls.find((call) => call.options.usageSource !== 'image-understanding');
-  assert.equal(typeof finalCall.input, 'string');
-  assert.doesNotMatch(finalCall.input, /data:image/);
+  assert.ok(Array.isArray(finalCall.input));
+  assert.equal(finalCall.input.filter(b => b.type === 'image_url').length, 1);
 });
 
 test('明确 @ 图片时最终回答保留原图，避免 OCR/截图文字误导视觉结论', async () => {
@@ -1970,8 +1970,8 @@ test('明确 @ 图片时最终回答保留原图，避免 OCR/截图文字误导
     finalCall.input.filter((part) => part.type === 'image_url').length,
     1,
   );
-  assert.match(finalCall.options.additionalSystemPrompt, /原图的像素观察为第一证据/);
-  assert.match(finalCall.options.additionalSystemPrompt, /图片文字主张/);
+  assert.match(finalCall.options.additionalSystemPrompt, /原图里的文字也是重要内容/);
+  assert.match(finalCall.options.additionalSystemPrompt, /图片摘要、历史机器人回答、梗候选和检索结果都可能误读/);
 });
 
 test('指定大型群的被动主动插话不联网，明确引用仍允许检索', async () => {
@@ -2065,10 +2065,10 @@ test('32 条合并转发中的 19 张图片全部提取并与原文一起汇总�
   assert.equal(searched, false);
   const final = calls.find(c => c.options.usageSource === 'conversation-reply');
   assert.ok(final, '转发中的攻击词不应该覆盖用户的总结请求');
-  assert.match(final.input, /图内正文19/);
-  assert.match(final.input, /最后结论：周五执行/);
-  assert.match(final.input, /图片来源：合并转发图片 19/);
-  assert.ok(final.input.indexOf('图内正文1') < final.input.indexOf('图内正文19'));
+  assert.match(JSON.stringify(final.input), /图内正文19/);
+  assert.match(JSON.stringify(final.input), /最后结论：周五执行/);
+  assert.match(JSON.stringify(final.input), /图片来源：合并转发图片 19/);
+  assert.ok(JSON.stringify(final.input).indexOf('图内正文1') < JSON.stringify(final.input).indexOf('图内正文19'));
   assert.match(final.options.additionalSystemPrompt, /总结用户提供的聊天记录/);
   assert.match(result.messages[0].text, /周五执行/);
 });
@@ -4797,7 +4797,7 @@ test('视觉分析保留现实锚点、信息类型和角色主体类型', async
   assert.equal(analysis.items[0].informationKind, 'unknown');
 });
 
-test('要求重新看图时绕过错误识图缓存并替换旧结果', async () => {
+test('相同图的缓存按问题和上下文隔离，不靠纠错关键词', async () => {
   let calls = 0;
   const { service } = createService({ chatClient: { isConfigured: true, async complete() {
     calls++;
@@ -4812,11 +4812,11 @@ test('要求重新看图时绕过错误识图缓存并替换旧结果', async ()
   const corrected = await service.analyzeImages(blocks, '睁大眼睛看清楚这是什么，如何评价');
   assert.equal(calls, 2);
   assert.equal(corrected.items[0].subjectKind, 'document');
-  assert.equal((await service.analyzeImages(blocks, '如何评价')).items[0].subjectKind, 'document');
-  assert.equal(calls, 2);
+  assert.equal((await service.analyzeImages(blocks, '如何评价', '', { contextHint: '群友刚指出这是一篇文章' })).items[0].subjectKind, 'document');
+  assert.equal(calls, 3);
 });
 
-test('纯游戏角色图要求评价时直接拒绝，不进入模型或联网', async () => {
+test('纯游戏角色图要求评价时进入正常模型', async () => {
   const png = (await createPng()).toString('base64');
   const calls = [];
   let searches = 0;
@@ -4852,10 +4852,10 @@ test('纯游戏角色图要求评价时直接拒绝，不进入模型或联网',
     text: '评价一下这张图',
     image_base64: png,
   });
-  assert.equal(result.mode, 'character-image-skip');
-  assert.match(result.messages[0].text, /二次元角色图我不评/);
+  assert.equal(result.mode, 'model');
+  assert.doesNotMatch(result.messages[0].text, /二次元角色图我不评/);
   assert.equal(searches, 0);
-  assert.equal(calls.filter((options) => options.usageSource === 'conversation-reply').length, 0);
+  assert.equal(calls.filter((options) => options.usageSource === 'conversation-reply').length, 1);
 });
 
 test('普通模型轮只调用一次回合规划器，并把战术卡交给回复引擎', async () => {
@@ -4962,7 +4962,7 @@ test('官方群当前商店查询返回商人动作，旁观和普通游戏问�
   assert.notEqual(guide.mode, 'merchant-current');
 });
 
-test('纯角色图跳过评价时不调用回合规划器', async () => {
+test('纯角色图也交给同一回合规划器', async () => {
   const png = (await createPng()).toString('base64');
   let plannerCalls = 0;
   const { service } = createService({
@@ -4996,8 +4996,8 @@ test('纯角色图跳过评价时不调用回合规划器', async () => {
     text: '评价一下这张图',
     image_base64: png,
   });
-  assert.equal(result.mode, 'character-image-skip');
-  assert.equal(plannerCalls, 0);
+  assert.equal(result.mode, 'model');
+  assert.equal(plannerCalls, 1);
 });
 
 test('带纯角色图的普通接梗仍正常回复，不静默', async () => {
@@ -5063,7 +5063,7 @@ test('纯游戏角色图问身份时仍允许识别', async () => {
   assert.equal(calls.filter((options) => options.usageSource === 'conversation-reply').length, 1);
 });
 
-test('被动热聊遇到纯游戏角色图不主动接话', async () => {
+test('被动图片由模型判断是否接话，不按角色类别否决', async () => {
   const png = (await createPng()).toString('base64');
   const { service } = createService({
     chatClient: {
@@ -5094,8 +5094,8 @@ test('被动热聊遇到纯游戏角色图不主动接话', async () => {
     allowVisualTriage: true,
     question: '',
   });
-  assert.equal(result.reason, 'passive-image-character-skip');
-  assert.equal(result.text, undefined);
+  assert.equal(result.source, 'vision');
+  assert.ok(result.text);
 });
 
 test('会话只存用户原话和短图片摘要，不再存整段视觉提示输入', async () => {

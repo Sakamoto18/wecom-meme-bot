@@ -70,7 +70,7 @@ test('解析合法战术卡并保留具体检索词', () => {
   assert.equal(plan.search.freshness, 'current');
   assert.deepEqual(plan.search.factQueries, ['PHP2Shell CVE-2025-12345 RCE']);
   assert.equal(plan.meme.informationKind, 'news');
-  assert.match(buildTurnPlanPrompt(plan), /首句必须把具体现实主体\/规则和接梗判断放在同一句/);
+  assert.match(buildTurnPlanPrompt(plan), /不强制首句结构/);
 });
 
 test('只把规划器明确标记的当前商店查询转成结构化动作', () => {
@@ -89,7 +89,7 @@ test('战术卡保留群聊说话动作并在非法值时回落', () => {
     speech_act: 'correction_with_banter',
   });
   assert.equal(plan.speechAct, 'correction_with_banter');
-  assert.match(buildTurnPlanPrompt(plan), /本轮说话动作：直接给修正后的事实/);
+  assert.match(buildTurnPlanPrompt(plan), /speech_act=correction_with_banter/);
   assert.equal(normalizeTurnPlan({ speech_act: 'essay' }).speechAct, 'reaction');
 });
 
@@ -185,7 +185,7 @@ test('有现实锚点默认先接梗，明确求证默认先给判断', () => {
     first_beat: 'unknown',
   });
   assert.equal(verdict.firstBeat, 'verdict');
-  assert.match(buildTurnPlanPrompt(verdict), /先给真\/假\/无法确认/);
+  assert.match(buildTurnPlanPrompt(verdict), /不要求固定的真假开场/);
 });
 
 test('规划上下文把昨天换算成绝对日期，并要求证据日期对得上', async () => {

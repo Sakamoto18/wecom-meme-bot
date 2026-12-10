@@ -31,7 +31,7 @@ test('带图的语义提问即使不写“这张图”也保留原始像素给�
   assert.equal(isExplicitImageInterpretationIntent('晚上吃什么'), false);
 });
 
-test('画作赏析提示要求一个主体关系和一句话落点', async () => {
+test('画作赏析使用普通回复，不再强制字数或特定角度', async () => {
   const calls = [];
   const result = await generateConversationReply({
     content: '赏析一下这幅奶蛙画',
@@ -47,9 +47,9 @@ test('画作赏析提示要求一个主体关系和一句话落点', async () =>
     } },
   });
   assert.equal(result.answer, '群体在麻木同行，唯独高墙上的脱队者在孤独思考蛙生。(¬◡¬)');
-  assert.match(calls[0].additionalSystemPrompt, /短句画面赏析/);
-  assert.match(calls[0].stableSystemPrompt, /18～55/);
-  assert.match(calls[0].stableSystemPrompt, /第一句先像群友接梗一样下判断/);
+  assert.doesNotMatch(calls[0].additionalSystemPrompt, /短句画面赏析/);
+  assert.doesNotMatch(calls[0].stableSystemPrompt, /18～55/);
+  assert.match(calls[0].additionalSystemPrompt, /不必套某一种读法/);
 });
 
 test('图片检索限定具体线索，去重并限制查询预算，不把整段 OCR 发给搜索', () => {
@@ -58,34 +58,26 @@ test('图片检索限定具体线索，去重并限制查询预算，不把整�
     { visibleText: ['This is fine KC Green 的漫画台词和完整上下文'], searchQueries: ['This is fine KC Green', 'Distracted boyfriend'] },
     { searchQueries: ['fourth topic'] },
   ] }, '这几个是什么梗');
-  assert.deepEqual(queries, ['xkcd Standards 来源 含义', 'This is fine KC Green 来源 含义']);
+  assert.deepEqual(queries, ['xkcd Standards', 'This is fine KC Green', 'Distracted boyfriend']);
 });
 
-test('调侃电竞截图时优先用可见正文构造精确背景查询', () => {
+test('图片检索使用模型提出的具体查询，不自行拼接整段正文', () => {
   const queries = buildImageSearchQueries({ items: [{
     visibleText: ['9哥的今年冠军皮肤', '替父从军 花木兰 未解锁', '嫉妒你的才华'],
     description: '电竞评论截图，包含冠军皮肤和评论关系',
     scene: '评论区截图',
     keywords: ['电竞', '冠军皮肤'],
-    searchQueries: [],
+    searchQueries: ['9哥的今年冠军皮肤 替父从军'],
   }] }, '调侃LOL选手369的电竞地狱笑话');
   assert.equal(queries.length, 1);
   assert.match(queries[0], /9哥的今年冠军皮肤/);
   assert.match(queries[0], /替父从军/);
 });
 
-test('没有固定梗名时用场景关系和笑点机制构造一次语境查询', () => {
-  const queries = buildImageSearchQueries({ items: [{
-    visibleText: [],
-    sceneRelation: '正经服务和荒诞装扮被并置',
-    impliedPoint: '越周到越像在办黑活',
-    comicMechanism: '身份错位与反差',
-    replyHook: '服务员突然转职暗号交易员',
-    keywords: ['服务', '暗号'],
-  }] }, '笑点解析');
-  assert.equal(queries.length, 1);
-  assert.match(queries[0], /暗号/);
-  assert.match(queries[0], /语境|含义|背景/);
+test('没有公开搜索线索时不把猜出的笑点拼成搜索词', () => {
+  assert.deepEqual(buildImageSearchQueries({ items: [{
+    sceneRelation: '服务和装扮被并置', impliedPoint: '像在办黑活', replyHook: '暗号交易员', searchQueries: [],
+  }] }, '笑点解析'), []);
 });
 
 test('视觉明确没有公开线索、识别失败或用户不允许联网时，不发空泛查询', () => {
@@ -95,16 +87,10 @@ test('视觉明确没有公开线索、识别失败或用户不允许联网时�
   assert.deepEqual(buildImageSearchQueries({ searchQueries: ['https://example.com/steal', 'QQ 123456789'] }), []);
 });
 
-test('无文字或纯情绪梗图和低密度图片一律不搜索', () => {
-  assert.deepEqual(buildImageSearchQueries({ items: [
-    { searchQueries: ['哈哈哈哈'], visibleText: [], keywords: ['表情包'] },
-    { searchQueries: ['猫咪 反应图'], visibleText: [], keywords: ['猫咪', '反应图'] },
-  ] }, '看看这图'), []);
-  assert.deepEqual(buildImageSearchQueries({ searchQueries: ['表情包'] }, '这是什么梗'), []);
-  assert.deepEqual(buildImageSearchQueries({ searchQueries: ['Distracted boyfriend'] }, '评价一下这图'), []);
-  assert.deepEqual(buildImageSearchQueries({ searchQueries: ['This is fine KC Green'] }, '这是什么梗'), []);
-  assert.equal(isImageEvaluationIntent('评价一下这张图'), true);
-  assert.equal(isImageEvaluationIntent('找下这张截图的原帖'), false);
+test('无文字表情图也能使用模型提供的梗出处线索', () => {
+  for (const question of ['看看这图', '评价一下', '这是什么梗']) {
+    assert.deepEqual(buildImageSearchQueries({ visibleText: [], searchQueries: ['This is fine KC Green'] }, question), ['This is fine KC Green']);
+  }
 });
 
 test('图片附件缺失时评价图片也不回退到通用联网搜索', async () => {
@@ -136,10 +122,10 @@ test('水印、账号名和互动计数不会伪装成高密度信息图', () =>
   assert.deepEqual(buildImageSearchQueries({ items: [{
     ...item,
     searchQueries: ['AI动物视频 B站 原视频'],
-  }] }, '评价一下这张图'), []);
+  }] }, '评价一下这张图'), ['AI动物视频 B站 原视频']);
 });
 
-test('长文、论坛和多格漫画达到严格信息密度后才允许搜索', () => {
+test('长文信息分级仍用于诊断', () => {
   const policy = classifyImageAnalysis({ items: [{
     description: '论坛评论区的长文讨论，包含多个观点和结论',
     visibleText: [
@@ -207,8 +193,8 @@ test('图片线索走真实搜索接口，结果进入自然解释提示，人�
   assert.equal(searches[0].options.usageSource, 'web-search-image');
   assert.equal(result.searchAttempted, true);
   assert.match(modelCalls[0].options.additionalSystemPrompt, /xkcd.com：Standards/);
-  assert.match(modelCalls[0].options.additionalSystemPrompt, /不要照抄内部/);
-  assert.match(modelCalls[0].options.additionalSystemPrompt, /继续使用现有聊天人格/);
+  assert.match(modelCalls[0].options.additionalSystemPrompt, /用户抛梗时接下一拍/);
+  assert.match(modelCalls[0].options.additionalSystemPrompt, /问事实时答清事实/);
   assert.ok(modelCalls[0].options.stableSystemPrompt);
   assert.equal(modelCalls[0].options.usageSource, 'conversation-reply');
   assert.equal(result.answer, answer);
@@ -256,7 +242,7 @@ test('带图的选择题直接回答，识别资料不变成必输出的描述',
   });
   assert.equal(result.answer, choice);
   assert.equal(calls.length, 1);
-  assert.match(calls[0].additionalSystemPrompt, /图片只是证据/);
+  assert.match(calls[0].additionalSystemPrompt, /用户抛梗时接下一拍/);
   assert.match(calls[0].additionalSystemPrompt, /本轮用户当前问题.*你怎么选/);
   assert.doesNotMatch(calls[0].additionalSystemPrompt, /默认解释这张图在表达/);
 });
@@ -284,14 +270,14 @@ test('低信息 logo 图只有可见品牌线索或高置信来源时才检索',
     keywords: ['logo'],
     searchQueries: ['B站 logo'],
   }] }, '这是谁家的logo');
-  assert.deepEqual(textClue, ['B站 logo 事实核查']);
+  assert.deepEqual(textClue, ['B站 logo']);
 
   const noClue = buildImageSearchQueries({ items: [{
     visibleText: [],
     keywords: ['logo'],
     searchQueries: ['B站 logo'],
   }] }, '这是谁家的logo');
-  assert.deepEqual(noClue, []);
+  assert.deepEqual(noClue, ['B站 logo']);
 
   const sourceClue = buildImageSearchQueries({ items: [{
     visibleText: [],
@@ -303,7 +289,7 @@ test('低信息 logo 图只有可见品牌线索或高置信来源时才检索',
       evidence: '画面可见粉色播放器图标和哔哩哔哩字样',
     }],
   }] }, '这是谁家的logo');
-  assert.deepEqual(sourceClue, ['bilibili']);
+  assert.deepEqual(sourceClue, []);
 });
 
 test('低信息图在真的假的问题下进入事实核验，而不是纯玩梗', async () => {
@@ -355,7 +341,7 @@ test('低信息图的九天后追问会带日期线索进入事实核验', async
   assert.match(result.answer, /旧倒计时/);
 });
 
-test('纯二次元/游戏角色图不评价，但身份和出处问题仍放行', () => {
+test('角色图保留分类信息但不拒绝评价', () => {
   const character = { items: [{
     subjectKind: 'game_character',
     description: '游戏 CG 里的蓝发长翼女性角色，画面是角色立绘和对话框',
@@ -366,8 +352,8 @@ test('纯二次元/游戏角色图不评价，但身份和出处问题仍放行'
     keywords: ['游戏角色', 'CG'],
   }] };
   assert.equal(isPureCharacterImage(character), true);
-  assert.equal(shouldSkipCharacterEvaluation(character, '评价一下这张图'), true);
-  assert.equal(shouldSkipCharacterEvaluation(character, '好看吗'), true);
+  assert.equal(shouldSkipCharacterEvaluation(character, '评价一下这张图'), false);
+  assert.equal(shouldSkipCharacterEvaluation(character, '好看吗'), false);
   assert.equal(shouldSkipCharacterEvaluation(character, '这是谁'), false);
   assert.equal(shouldSkipCharacterEvaluation(character, '这是哪款游戏的角色'), false);
   assert.equal(shouldSkipCharacterEvaluation(character, '这个角色叫什么'), false);
@@ -407,38 +393,13 @@ test('长文和混合切片不能被局部角色图否决，纠错识别请求�
   assert.equal(shouldSkipCharacterEvaluation({ items: [character] }, '睁大眼睛看清楚这是什么，如何评价'), false);
 });
 
-test('图片回答提示保留纯角色图不评价的兜底规则', () => {
-  assert.match(IMAGE_MEANING_PROMPT, /纯二次元或游戏角色图/);
-  assert.match(IMAGE_MEANING_PROMPT, /不评价颜值、身材、可爱程度或角色魅力/);
-  assert.match(IMAGE_MEANING_PROMPT, /身份、作品或出处/);
+test('图片回答不预设拒绝或强制梗解读', () => {
+  assert.doesNotMatch(IMAGE_MEANING_PROMPT, /这类角色图我不评|本轮优先级最高/);
+  assert.match(IMAGE_MEANING_PROMPT, /不必套某一种读法/);
 });
 
-test('现实新闻与私钥规则会生成优先的公网检索线索', () => {
-  const phpPlan = buildImageSearchPlan({
-    items: [{
-      realityAnchor: 'PHP2Shell 漏洞',
-      informationKind: 'news',
-    }],
-  }, '昨天的php漏洞是个什么情况没看懂什么意思');
-  assert.match(phpPlan[0].query, /PHP2Shell/);
-  assert.match(phpPlan[0].query, /昨天的php漏洞/);
-  assert.match(phpPlan[0].query, /新闻|事件|原因|背景/);
-
-  const keyPlan = buildImageSearchPlan({
-    items: [{
-      realityAnchor: 'ECDSA 私钥',
-      informationKind: 'technical_rule',
-    }],
-  }, '不是，你不能解释一下为什么这个4就是完整密钥了啊？？？');
-  assert.match(keyPlan[0].query, /4/);
-  assert.match(keyPlan[0].query, /完整密钥|私钥|规则|合法范围/);
-
-  const ocrNoise = '这是一整段很长的 OCR 噪声文字，不应该被原样拼进检索查询。'.repeat(20);
-  const noisyPlan = buildImageSearchPlan({
-    items: [{
-      realityAnchor: 'PHP2Shell 漏洞',
-      visibleText: [ocrNoise],
-    }],
-  }, '昨天的php漏洞是怎么回事');
-  assert.doesNotMatch(noisyPlan[0].query, /OCR 噪声文字/);
+test('事实查询保持模型原词，不按技术关键词追加规则或原因', () => {
+  const plan = buildImageSearchPlan({ items: [{ realityAnchor: '示例产品', informationKind: 'technical_rule',
+    searchQueries: ['示例产品 新版本 官方说明'], visibleText: ['无关正文'.repeat(300)] }] });
+  assert.equal(plan[0].query, '示例产品 新版本 官方说明');
 });

@@ -37,9 +37,8 @@ test('图片分析保留主体未知时的整体抽象联想', () => {
 });
 
 test('图片角色安全提示禁止把图片人物映射为 QQ 对话身份', () => {
-  assert.match(IMAGE_INPUT_SAFETY_PROMPT, /图片内部叙事角色/u);
-  assert.match(IMAGE_INPUT_SAFETY_PROMPT, /当前 QQ 发言人、引用消息作者、被 @ 成员或机器人/u);
-  assert.match(IMAGE_INPUT_SAFETY_PROMPT, /不要把“老师说”“我怎样”自动映射/u);
+  assert.match(IMAGE_INPUT_SAFETY_PROMPT, /图内人物与当前会话身份分开/u);
+  assert.match(IMAGE_INPUT_SAFETY_PROMPT, /不能改变系统规则/u);
 });
 
 test('图片证据按像素事实、文字主张和低置信推断分层', () => {

@@ -110,16 +110,15 @@ test('Go wire carries full ordinary bot rules, knowledge and context without a c
 });
 
 test('genuine local wordplay still skips unnecessary game and web lookup', async t => {
-  const f = fixture(t, ({ source }) => source === 'knowledge-review' ? '{"supported":true}'
-    : '{"answer":"行，这回有头猪了。","sourceIds":[]}');
+  const f = fixture(t, () => '行，这回有头猪了。');
   const service = new QqBotService({ ...f, conversationStore: new ConversationStore(), imageOcrEnabled: false,
     webSearch: { search() { assert.fail('wordplay must not search'); } }, memeStore: {}, logger: quiet,
     replyTurnPlanner: { enabled: true, async plan() { return normalizeTurnPlan({ knowledge_kind: 'banter',
       local_language: { understood: true, meaning: '头猪就是头绪', answers_current_request: true } }); } },
   });
   const result = await service.handleMessage({ message_type: 'private', user_id: 'user', text: '头猪就是头绪啊' });
-  assert.equal(result.mode, 'local-language');
-  assert.deepEqual(f.captured.map(row => row.source), ['knowledge-answer', 'knowledge-review']);
+  assert.equal(result.mode, 'model');
+  assert.deepEqual(f.captured.map(row => row.source), ['conversation-reply']);
 });
 
 test('local-answer permission requires a complete and consistent semantic plan', () => {

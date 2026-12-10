@@ -44,6 +44,19 @@ function textOf(value) {
  * what the final reply should say.
  */
 export function classifySearchPolicy(options = {}) {
+  // One semantic planner owns retrieval for the current turn. Do not let
+  // lexical/image-density heuristics reopen or veto its decision.
+  if (options.plannerPlan?.search) {
+    const search = options.plannerPlan.search;
+    const fact = search.factNeeded === true, culture = search.cultureNeeded === true;
+    return { factEligible: fact, textFactEligible: false, cultureEligible: culture,
+      plannerFactRequested: fact, plannerCultureRequested: culture,
+      plannerFreshness: search.freshness || 'none', recentEventRequested: fact && search.freshness === 'current',
+      verificationRequested: options.plannerPlan.mode === 'verification',
+      explicitImageSearch: fact || culture, lowInformationImage: false,
+      semanticImageSearch: options.hasImageContext === true && culture,
+      confidence: fact || culture ? 'high' : 'none', reason: 'semantic-turn-plan' };
+  }
   const content = textOf([options.content, options.currentQuestion].filter(Boolean).join('\n'));
   const attackStyle = options.attackStyle === true;
   const imageSearch = options.imageSearch === true;

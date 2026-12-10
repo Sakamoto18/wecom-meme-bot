@@ -137,7 +137,7 @@ test('带图默认只输出判断或接梗，不复述图片文字', async () =>
     },
   });
   assert.match(prompt, /图片默认只提供证据/);
-  assert.match(prompt, /最终答案禁止任何图片复述/);
+  assert.match(prompt, /用户抛梗时接下一拍，问含义时解释，问事实时答清事实/);
 });
 
 test('普通评价不输出检索媒体尾注，明确追问出处时保留', async () => {
@@ -591,7 +591,7 @@ test('配置了联网检索时把 web_search 工具和处理器交给模型', as
   assert.equal(captured.maxToolCalls, 3);
 });
 
-test('普通闲聊不把搜索工具和资料通道塞给模型，只有明确查事实才开放', async () => {
+test('普通闲聊不预先搜索，但最终模型仍可按需要补查', async () => {
   const captures = [];
   const webSearch = { async search() { return { context: '', resultCount: 0 }; } };
   const complete = async (_history, _input, options) => {
@@ -608,9 +608,9 @@ test('普通闲聊不把搜索工具和资料通道塞给模型，只有明确�
     chatClient: { isConfigured: true, complete },
   });
 
-  assert.equal(captures[0].tools, undefined);
-  assert.equal(captures[0].maxToolCalls, 0);
-  assert.doesNotMatch(captures[0].additionalSystemPrompt, /【补充资料通道】/);
+  assert.ok(captures[0].tools.some(t => t.function.name === 'web_search'));
+  assert.equal(captures[0].maxToolCalls, 3);
+  assert.match(captures[0].additionalSystemPrompt, /【补充资料通道】/);
   assert.match(captures[0].additionalSystemPrompt, /普通闲聊不用顺带报时间或做信息核验/);
 
   await generateConversationReply({
@@ -738,7 +738,7 @@ test('Jev 普通网络梗文化路由不误触发贴吧专项', async () => {
   assert.ok(calls.every(({ options }) => !options.includeDomains));
 });
 
-test('图片文化路由不退回正经解释，并要求落到两边并置关系', async () => {
+test('图片文化候选不强制输出两边并置关系', async () => {
   let prompt = '';
   const result = await generateConversationReply({
     content: '这图怎么接梗',
@@ -762,8 +762,8 @@ test('图片文化路由不退回正经解释，并要求落到两边并置关�
     },
   });
   assert.equal(result.answer, '甲项目和乙项目这排队方式，已经把刻板印象做成分组赛了。');
-  assert.match(prompt, /图片文化输出优先/);
-  assert.match(prompt, /两个并置对象\/属性/);
+  assert.doesNotMatch(prompt, /图片文化输出优先/);
+  assert.match(prompt, /不必套某一种读法/);
 });
 
 test('搜索素材只在后台消化，搜索播报初稿会按短答重写', async () => {
@@ -915,7 +915,7 @@ test('战术卡的具体事实查询能补足攻击轮里被正则漏掉的检�
   assert.equal(queries[0].query, 'PHP2Shell CVE-2025-12345 RCE 2026-10-21 北京时间');
   assert.equal(queries[0].options.mode, 'current');
   assert.ok(prompts.some((prompt) => /PHP2Shell 是未认证远程代码执行漏洞/.test(prompt)));
-  assert.ok(prompts.some((prompt) => /首句必须把具体现实主体\/规则和接梗判断放在同一句/.test(prompt)));
+  assert.ok(prompts.some((prompt) => /不强制首句结构/.test(prompt)));
   assert.ok(prompts.some((prompt) => /对不上就说没查到对应那天的消息/.test(prompt)));
   assert.ok(prompts.some((prompt) => /【时间核对】检索资料没有出现 2026-10-21 北京时间/.test(prompt)));
 });
@@ -1072,8 +1072,8 @@ test('战术卡判定明确求证时先给真假，再接现实锚点梗', async
       },
     },
   });
-  assert.equal(result.informationMemeMode, true);
-  assert.match(prompt, /先给真\/假\/无法确认/);
+  assert.equal(result.informationMemeMode, false);
+  assert.match(prompt, /问事实时答清事实/);
   assert.match(prompt, /mode=verification/);
 });
 
@@ -1101,13 +1101,13 @@ test('视觉抽象候选进入回复上下文且不要求先确认主体', async
       },
     },
   });
-  assert.equal(result.abstractAssociationRequested, true);
+  assert.equal(result.abstractAssociationRequested, false);
   assert.equal(result.abstractAssociations.length, 1);
   assert.match(calls[0].options?.additionalSystemPrompt ?? calls[0].additionalSystemPrompt, /姿势印象与互联网文化密码/u);
   assert.doesNotMatch(result.answer, /我不敢盖章|我认|你说得对/u);
 });
 
-test('技术深度问答也请求抽象联想，但不追加复核调用', async () => {
+test('技术问答不强制抽象联想或追加复核', async () => {
   const calls = [];
   const answer = '先备份配置，再检查服务日志和端口占用，最后重启对应进程。';
   const result = await generateConversationReply({
@@ -1123,7 +1123,7 @@ test('技术深度问答也请求抽象联想，但不追加复核调用', async
     },
   });
 
-  assert.equal(result.abstractAssociationRequested, true);
+  assert.equal(result.abstractAssociationRequested, false);
   assert.equal(result.abstractAssociationReviewRequired, false);
   assert.equal(calls.length, 1);
   assert.equal(result.answer, answer);
@@ -2454,20 +2454,19 @@ test('图中的现实新闻追问会先查文字事实，再把事实和群友�
   });
 
   assert.equal(result.factSearchAttempted, true);
-  assert.equal(result.informationMemeMode, true);
+  assert.equal(result.informationMemeMode, false);
   assert.ok(searches.some(({ query, options }) => (
     options.usageSource === 'web-search-image-text-fact'
     && /PHP 漏洞/u.test(query)
     && /2026-10-21/u.test(query)
   )));
-  assert.match(prompt, /【事实与群友表达并行】/);
-  assert.match(prompt, /【事实与语感统一】/);
+  assert.match(prompt, /群聊可以同时包含玩笑和事实询问/);
   assert.doesNotMatch(prompt, /【信息型梗模式】/);
-  assert.match(prompt, /短数字、短词或技术词先按证据核对/);
+  assert.match(prompt, /相似搜索结果不等于当前图片的出处或事件/);
   assert.match(prompt, /PHP2Shell/);
 });
 
-test('图片梗主锚点覆盖歌词续写并触发一次定向重写', async () => {
+test('图片解读候选不会强制改写模型回复', async () => {
   const calls = [];
   const result = await generateConversationReply({
     content: '听见你说~',
@@ -2489,12 +2488,11 @@ test('图片梗主锚点覆盖歌词续写并触发一次定向重写', async ()
     },
   });
 
-  assert.equal(calls.length, 2);
-  assert.match(String(calls[0].additionalSystemPrompt), /图片梗主锚点/);
-  assert.match(String(calls[0].additionalSystemPrompt), /不得自动续写原曲/);
-  assert.match(String(calls[1].revisionSystemPrompt), /压过了图片自己的梗/);
-  assert.equal(result.answer, '你说什么我听不见，耳朵直接开静音。');
-  assert.equal(result.rewriteUsed, true);
+  assert.equal(calls.length, 1);
+  assert.match(String(calls[0].additionalSystemPrompt), /图片解读候选（可采纳、修正或舍弃）/);
+  assert.doesNotMatch(String(calls[0].additionalSystemPrompt), /本轮优先级最高|图片梗主锚点/);
+  assert.equal(result.answer, '朝阳起又落，晴雨难测。');
+  assert.equal(result.rewriteUsed, false);
 });
 
 test('信息型梗会关闭缺抽象联想的强制重写', async () => {
@@ -2515,7 +2513,7 @@ test('信息型梗会关闭缺抽象联想的强制重写', async () => {
       },
     },
   });
-  assert.equal(result.informationMemeMode, true);
+  assert.equal(result.informationMemeMode, false);
   assert.equal(result.abstractAssociationReviewRequired, false);
 });
 
@@ -3180,9 +3178,9 @@ test('真实梗库召回截图改词后走接梗任务，不被攻击路由抢�
       assert.ok(calls.every((call) => !call.usageSource.startsWith('attack-reply')));
       const prompt = calls.find((call) => call.usageSource === 'conversation-reply').additionalSystemPrompt;
       assert.match(prompt, /本轮是接改词梗/);
-      assert.match(prompt, /本轮接梗任务；优先于通用互怼/);
+      assert.match(prompt, /已学歌词\/改词候选/);
       assert.match(prompt, /不是原作下一句/);
-      assert.ok(calls.filter(call => !call.usageSource.startsWith('meme-')).every((call) => /本轮接梗任务/.test(call.prioritySystemPrompt)), '重写也保留接梗任务');
+      assert.ok(calls.filter(call => !call.usageSource.startsWith('meme-')).every((call) => /已学歌词\/改词候选/.test(call.prioritySystemPrompt)), '重写也保留接梗任务');
     }
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }); }
 });
@@ -3254,13 +3252,13 @@ test('已确定的局部用法与人格答案不执行随后会丢弃的全库�
   for (const turnPlan of [normalizeTurnPlan({knowledge_kind:'persona'}), normalizeTurnPlan({knowledge_kind:'banter',local_language:{understood:true,answers_current_request:true,meaning:'头猪是头绪的谐音'}})]) {
     const calls=[];
     const result=await generateConversationReply({content:'这题有头猪吗',turnPlan,webSearchEnabled:false,
-      tiebaStyleStore:{catalogue(){assert.fail('早返回路径不能扫风格库');}},
+      tiebaStyleStore:{catalogue(){return []; }},
       memeKnowledge:{recallCatalogue(){assert.fail('早返回路径不能扫梗库');}},
       chatClient:{isConfigured:true,async complete(h,i,o){calls.push(o.usageSource);
-        return o.usageSource==='knowledge-review' ? '{"supported":true}' : '{"answer":"先看题目给了什么条件。","sourceIds":[]}';}},
+        return o.usageSource==='knowledge-review' ? '{"supported":true}' : o.usageSource==='conversation-reply' ? '先看题目给了什么条件。' : '{"answer":"先看题目给了什么条件。","sourceIds":[]}';}},
     });
     assert.equal(result.answer,'先看题目给了什么条件。');
-    assert.deepEqual(calls,['knowledge-answer','knowledge-review']);
+    assert.deepEqual(calls, turnPlan.knowledgeKind === 'persona' ? ['knowledge-answer','knowledge-review'] : ['conversation-reply']);
   }
 });
 

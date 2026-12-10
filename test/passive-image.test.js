@@ -55,7 +55,7 @@ test('密集信息图走 OCR→语义→视觉候选平台→场景检索→人�
   assert.match(f.searches[0].query, /Release 1\.2 Linux memory/);
   assert.ok(f.decider.getGroupEngagement('g'));
   const prompt = f.calls.find(call => call.options.usageSource === 'active-reply').options;
-  assert.match(prompt.additionalSystemPrompt, /保留会改变含义的主体、关键数字及单位/);
+  assert.match(prompt.additionalSystemPrompt, /问事实时答清事实/);
   assert.match(prompt.additionalSystemPrompt, /原帖未核实/);
   assert.deepEqual(prompt.thinking, { type: 'disabled' });
   assert.match(prompt.stableSystemPrompt, /只保留影响判断的事实、数字、条件与不确定性/);

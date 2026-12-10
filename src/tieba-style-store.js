@@ -163,6 +163,20 @@ export class TiebaStyleStore {
       .all(limit).map(({body,...row}) => ({ ...JSON.parse(body), ...row, countType:'literal substring occurrences',
         recurrent:row.threads >= 3 && row.distinctReplies >= 3 }));
   }
+  recordApplication(trace) {
+    const date = new Date(this.now() + 8 * 3600_000).toISOString().slice(0, 10);
+    const previous = this.state('application', {});
+    const report = previous.date === date ? previous : { date, turns: 0, states: {}, selected: 0, injected: 0, reviews: {}, reviewedUsed: 0 };
+    report.turns++;
+    report.states[trace.status] = (report.states[trace.status] || 0) + 1;
+    if (trace.selectedId) report.selected++;
+    if (trace.injectedSources?.length) report.injected++;
+    if (trace.reviewedUsed === true) report.reviewedUsed = (report.reviewedUsed || 0) + 1;
+    if (trace.review) report.reviews[trace.review] = (report.reviews[trace.review] || 0) + 1;
+    report.last = { at: this.now(), status: trace.status, selectedId: trace.selectedId,
+      injectedSources: trace.injectedSources, review: trace.review, reviewedUsed: trace.reviewedUsed };
+    this.setState('application', report);
+  }
   status() {
     const db = this.open();
     return { forums:TIEBA_FORUMS.map(forum => ({ forum,
@@ -176,7 +190,7 @@ export class TiebaStyleStore {
       legacyPending:db.prepare(`SELECT COUNT(*) n FROM tieba_comments WHERE forum=? AND context_known=1
         AND learning_version<? AND EXISTS(SELECT 1 FROM tieba_cards WHERE comment=tieba_comments.id)`).get(forum,STYLE_VERSION).n,
       cursors:this.state(`crawl:${forum}`),
-    })), styleVersion:STYLE_VERSION, lastRun:this.state('lastRun'), learning:this.state('learning'), coverage:'observed public replies; not full-forum coverage' };
+    })), styleVersion:STYLE_VERSION, application:this.state('application'), lastRun:this.state('lastRun'), learning:this.state('learning'), coverage:'observed public replies; not full-forum coverage' };
   }
   close() { this.db?.close(); this.db = null; }
 }

@@ -289,3 +289,55 @@ test('后台费用额度耗尽仍保留采集和待学评论，不标记学会',
     assert.equal(f.store.catalogue().length,0);
   }finally{f.close();}
 });
+
+for (const kind of ['image', 'quote', 'fact']) test(`完整${kind}语境可采用贴吧卡片，注入与复核分开记录`, async () => {
+  const f = fixture();
+  try {
+    add(f.store); f.store.saveLearning(f.store.learningBatch(), [card()]);
+    const id = f.store.catalogue()[0].id;
+    const calls = [];
+    const reply = await generateConversationReply({
+      content: '这个怎么说', currentQuestion: '这个怎么说', modelInput: '引用：赛前吹赢，输了开始怪设备',
+      hasImageContext: kind === 'image', hasQuotedContent: kind === 'quote',
+      imageBlocks: kind === 'image' ? [{ type: 'image_url', image_url: { url: 'data:image/png;base64,fixture' } }] : [],
+      imageSemanticFrame: '画面显示输了开始怪设备',
+      questionEvidence: { userText: '这个怎么说', quotedText: '赛前吹赢，输了开始怪设备', images: [{ description: '赛后评论截图' }] },
+      knowledgeContext: '已知测试事实：设备日志没有故障。',
+      turnPlan: { mode: kind === 'fact' ? 'verification' : 'banter', knowledgeKind: kind === 'fact' ? 'fact' : 'banter',
+        styleUse: true, search: { factNeeded: false, cultureNeeded: false }, attack: { decision: 'none' } },
+      webSearchEnabled: false, tiebaStyleStore: f.store,
+      chatClient: { isConfigured: true, async complete(h, input, options) {
+        calls.push(options.usageSource);
+        const sent = JSON.stringify([h, input, options]);
+        if (kind === 'image') assert.match(sent, /data:image\/png;base64,fixture/);
+        if (options.usageSource === 'tieba-style-select') return JSON.stringify({ id, anchor: '输了开始怪设备',
+          mapping: '引用里的借口与卡片对应', application, confidence: 'high' });
+        assert.match(sent, /评论区接话参考/);
+        assert.match(sent, /设备日志没有故障/);
+        if (options.usageSource === 'knowledge-coverage') return '{"sufficient":true}';
+        if (options.usageSource === 'knowledge-review') return '{"supported":true}';
+        if (options.usageSource === 'knowledge-answer') return '{"answer":"日志没故障，设备又来客串背锅位了。","sourceIds":[]}';
+        if (options.usageSource === 'tieba-style-output-review') return '{"action":"keep","used":true}';
+        return '片头都没换就开第二季了。';
+      } },
+    });
+    assert.equal(reply.tiebaStyle.status, 'selected');
+    assert.ok(reply.tiebaStyle.injectedSources.includes(kind === 'fact' ? 'knowledge-answer' : 'conversation-reply'));
+    assert.equal(reply.tiebaStyle.review, 'kept');
+    const audit = f.store.status().application;
+    assert.equal(audit.selected, 1); assert.equal(audit.injected, 1);
+    assert.ok(calls.includes('tieba-style-output-review'));
+  } finally { f.close(); }
+});
+
+test('语义判断不宜玩笑时无需扫描风格库，不阻断正常事实回答', async () => {
+  const result = await generateConversationReply({ content: '认真说下这个配置',
+    turnPlan: { mode: 'explanation', knowledgeKind: 'fact', styleUse: false, search: {}, attack: { decision: 'none' } },
+    webSearchEnabled: false, tiebaStyleStore: { catalogue() { assert.fail('must not scan'); } },
+    chatClient: { isConfigured: true, async complete(h, i, o) {
+      return o.usageSource === 'knowledge-review' ? '{"supported":true}' : '{"answer":"这里需要 8 GB 内存。","sourceIds":[]}';
+    } },
+  });
+  assert.equal(result.tiebaStyle.status, 'not-applicable');
+  assert.equal(result.answer, '这里需要 8 GB 内存。');
+});

@@ -48,10 +48,10 @@ test('群内已解释的谐音直接接话，不访问网页或梗学习队列',
     turnPlan: { knowledgeKind: 'banter', localLanguage: { understood: true, answersCurrentRequest: true, meaning: '头猪在本轮是头绪的谐音替换' } },
     chatClient: { isConfigured: true, async complete(_h, _i, o) {
       if (o.usageSource === 'knowledge-review') return '{"supported":true}';
-      return '{"answer":"行，这回有头猪了。","sourceIds":[]}';
+      return '行，这回有头猪了。';
     } }, webSearch: { search() { assert.fail('must not search'); } }, videoLearningGate() { assert.fail('must not learn video'); },
   });
-  assert.equal(result.mode, 'local-language'); assert.equal(result.searchAttempted, false);
+  assert.equal(result.mode, 'model'); assert.equal(result.searchAttempted, false);
   assert.match(result.answer, /头猪/);
 });
 
