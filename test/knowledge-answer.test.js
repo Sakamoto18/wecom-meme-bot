@@ -188,3 +188,24 @@ test('空搜索造成的泛泛澄清不能阻止后台续查，真实歧义才�
   });
   assert.equal(result.checked, true); assert.equal(result.needsResearch, true);
 });
+
+test('续查无新证据复用结论，不重复生成审核；同网址更新或新线索恢复生成', async () => {
+  let drafts = 0, reviews = 0;
+  const opts = { question: '该概念的机制是什么', sources: [source], webSearchEnabled: false,
+    chatClient: { async complete(_h, _i, o) {
+      if (o.usageSource === 'knowledge-coverage') return '{"sufficient":false,"queries":[]}';
+      if (o.usageSource === 'knowledge-review') { reviews++; return '{"supported":true,"needsResearch":true}'; }
+      drafts++; return '{"answer":"已知部分是红卡，其他机制还没弄清。","sourceIds":[1]}';
+    } },
+  };
+  const first = await answerKnowledgeQuestion(opts);
+  const second = await answerKnowledgeQuestion({ ...opts, previousResolution: JSON.parse(JSON.stringify(first)) });
+  assert.equal(second.answerReused, true); assert.equal(drafts, 1); assert.equal(reviews, 1);
+  await answerKnowledgeQuestion({ ...opts, previousResolution: first,
+    sources: [source, { ...source, description: source.description + '新增机制：NP充能。' }] });
+  assert.equal(drafts, 2); assert.equal(reviews, 2);
+  await answerKnowledgeQuestion({ ...opts, previousResolution: first, history: [{ role: 'user', content: '我是问新版本' }] });
+  assert.equal(drafts, 3);
+  await answerKnowledgeQuestion({ ...opts, previousResolution: { ...first, errors: ['上次结构化输出失败'] } });
+  assert.equal(drafts, 4, '瞬时调用失败仍能重试');
+});

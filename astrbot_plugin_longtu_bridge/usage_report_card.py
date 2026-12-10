@@ -125,6 +125,18 @@ def quota_time(value):
     return datetime.fromtimestamp(number(value) / 1000, TZ).strftime('%m-%d %H:%M')
 
 
+def quota_progress(window):
+    """Match the dashboard's integer percentage; unknown is never zero."""
+    used, cap = window.get('used'), window.get('cap')
+    try:
+        used, cap = float(used), float(cap)
+        if not math.isfinite(used) or not math.isfinite(cap) or used < 0 or cap <= 0:
+            return None
+        return used / cap
+    except (TypeError, ValueError):
+        return None
+
+
 def commandcode_quota_panel(report):
     quota = report.get('commandCodeQuota') or {}
     if not quota.get('enabled'):
@@ -147,13 +159,17 @@ def commandcode_quota_panel(report):
             cap_label = '上限约' if window.get('capBasis') == 'balance-plus-period-usage' else '上限'
             summary = f'已用 {quota_amount(used)} / {cap_label} {quota_amount(cap)} · 剩余 {quota_amount(remaining)}'
             if used is not None and cap is not None and number(cap):
-                summary += f' · {percent(used, cap)}'
+                summary += f' · {math.floor(number(used) / number(cap) * 100 + .5)}%'
             detail = f"重置 {quota_time(window.get('resetAt'))} 北京时间"
             if key == 'monthly' and window.get('capBasis') == 'balance-plus-period-usage':
                 detail += ' · 总额由本账期已用 + 余额还原'
             if window.get('exceeded'):
                 detail += ' · 额度已耗尽'
-        rows.append(dict(label=label, summary=summary, detail=detail))
+        ratio = quota_progress(window) if window.get('status') == 'reported' else None
+        rows.append(dict(id=key, label=label, summary=summary, detail=detail,
+                         ratio=ratio, percentage=f'{math.floor(ratio * 100 + .5)}%' if ratio is not None else '—',
+                         used=window.get('used'), cap=window.get('cap'), remaining=window.get('remaining'),
+                         resetAt=window.get('resetAt'), exceeded=window.get('exceeded') is True))
     local = quota.get('localDaily') or {}
     if local:
         if local.get('cap') is None:
@@ -167,7 +183,10 @@ def commandcode_quota_panel(report):
                 detail=f"本地防异常上限，非套餐限额 · 按 UTC 日统计 · 重置 {quota_time(local.get('resetAt'))} 北京时间"))
     notes = ['同一笔用量同时计入各窗口；任一上限耗尽即受限，短窗口重置不返还月度额度。',
              '账户当前快照含 CLI 等全部用量，与日报时段不同；$ 为套餐额度，非额外现金消费。']
-    return dict(title='Command Code Go · 用量与限额（USD 套餐额度）', subtitle=subtitle, rows=rows, notes=notes)
+    bars = [r for r in rows if r.get('id') in ('five-hour', 'weekly', 'monthly')]
+    details = [r for r in rows if r not in bars]
+    return dict(title='Command Code Go · 用量与限额（USD 套餐额度）', subtitle=subtitle,
+                rows=rows, bars=bars, details=details, notes=notes)
 
 
 def commandcode_quota_lines(report):
@@ -331,7 +350,7 @@ def render_usage_report(report, names=None):
         exa_height = 112 + len(exa_rows) * 58 if exa_rows and page_index == len(pages) - 1 else 0
         catchup_height = 84 + len(catchup_rows) * 34 if catchup_title and page_index == len(pages) - 1 else 0
         purpose_height = 136 + len(purpose_rows) * 76 if purpose_rows and page_index == len(pages) - 1 else 0
-        quota_height = 180 + len(quota_panel['rows']) * 68 if quota_panel and page_index == len(pages) - 1 else 0
+        quota_height = 410 + len(quota_panel['details']) * 58 if quota_panel and page_index == len(pages) - 1 else 0
         notes_top = chart_bottom + 31 + quota_height + exa_height + catchup_height + purpose_height
         height = notes_top + 69 + len(notes) * 31
         image = Image.new('RGB', (WIDTH, height), '#F2F5FA')
@@ -411,11 +430,38 @@ def render_usage_report(report, names=None):
             draw.rounded_rectangle((32, top, 1168, top + quota_height - 20), radius=18, fill='white')
             text(56, top + 18, quota_panel['title'], 27)
             text(56, top + 57, quota_panel['subtitle'], 19, MUTED, 1080)
-            for i, row in enumerate(quota_panel['rows']):
-                y = top + 98 + i * 68
-                text(56, y, row['label'], 23, width=290)
-                text(350, y + 2, row['summary'], 21, COLORS[0], 790)
-                text(350, y + 32, row['detail'], 17, MUTED, 790)
+            labels = {'five-hour': '5 小时限额', 'weekly': '每周限额', 'monthly': '每月限额'}
+            for i, row in enumerate(quota_panel['bars']):
+                x, y, bar_width = 56 + i * 366, top + 105, 342
+                color = '#D86259' if row['exceeded'] else '#27A987'
+                text(x, y, labels[row['id']], 23)
+                text(x + 255, y - 5, row['percentage'], 30, color, 87)
+                ratio = min(1, max(0, row['ratio'])) if row['ratio'] is not None else 0
+                # Fill each segment proportionally: a tiny positive usage is
+                # visible without representing 3% as a whole 5% block.
+                count, gap = 24, 4
+                segment_width = (bar_width - (count - 1) * gap) / count
+                for segment in range(count):
+                    left = x + segment * (segment_width + gap)
+                    draw.rectangle((left, y + 46, left + segment_width, y + 70), fill='#E8EDF3')
+                    fraction = min(1, max(0, ratio * count - segment))
+                    if fraction > 0:
+                        draw.rectangle((left, y + 46, left + max(1, segment_width * fraction), y + 70), fill=color)
+                if row['ratio'] is None:
+                    text(x, y + 86, '用量 / 限额未获取', 18, MUTED, bar_width)
+                else:
+                    text(x, y + 86, f"已用 {quota_amount(row['used'])}", 18, INK, bar_width)
+                    cap_label = '上限约' if '上限约' in row['summary'] else '上限'
+                    text(x, y + 114, f"{cap_label} {quota_amount(row['cap'])} · 剩余 {quota_amount(row['remaining'])}", 17, MUTED, bar_width)
+                reset_label = '续订 / 重置' if row['id'] == 'monthly' else '重置'
+                text(x, y + 148, f"{quota_time(row['resetAt'])} {reset_label}", 18, MUTED, bar_width)
+                if row['exceeded']:
+                    text(x, y + 178, '额度已耗尽', 18, color, bar_width)
+            for i, row in enumerate(quota_panel['details']):
+                y = top + 310 + i * 58
+                text(56, y, row['label'], 20, MUTED, 280)
+                text(350, y, row['summary'], 19, INK, 790)
+                text(350, y + 28, row['detail'], 17, MUTED, 790)
             for i, note in enumerate(quota_panel['notes']):
                 text(56, top + quota_height - 82 + i * 30, note, 18, MUTED, 1090)
         if exa_height:

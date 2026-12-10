@@ -2,9 +2,11 @@ import { DRAFT_PROMPT, REVIEW_PROMPT, sourcesFrom, validateWebMemeReview } from 
 import { CHARACTER_FOUNDATION } from './character-foundation.js';
 import { answerKnowledgeQuestion } from './knowledge-answer.js';
 import { LOCAL_MEANING_POLICY } from './knowledge-response-policy.js';
+import { createHash } from 'node:crypto';
 
 const clean = (v, n = 600) => String(v ?? '').replace(/\s+/gu, ' ').trim().slice(0, n);
 const DAY = 86_400_000;
+const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const day = now => Math.floor((now + 8 * 3600_000) / DAY);
 const nextDay = now => (day(now) + 1) * DAY - 8 * 3600_000;
 const decode = text => JSON.parse(String(text).trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu, '$1'));
@@ -78,10 +80,15 @@ export class MemeResearch {
     if (['fact', 'persona', 'banter', 'unclear'].includes(assessment.kind)) {
       const resolution = await answerKnowledgeQuestion({ chatClient: this.chatClient, webSearch: this.webSearch,
         question, history, sources,
+        previousResolution: state.resolution,
         previousSearches: state.attempts.filter(a => !a.error).map(a => a.query),
         kind: assessment.kind, initialQueries: assessment.queries });
       for (const source of resolution.evidence) {
-        if (state.sources.some(s => s.url === source.url)) continue;
+        const existing = state.sources.find(s => s.url === source.url);
+        if (existing) {
+          if (!existing.researchObservation) Object.assign(existing, { title: source.title, text: source.text });
+          continue;
+        }
         state.nextSourceId = Math.max(state.nextSourceId || 0, ...state.sources.map(s => s.id), 0) + 1;
         state.sources.push({ ...source, id: state.nextSourceId, domain: new URL(source.url).hostname });
       }
@@ -171,11 +178,19 @@ export class MemeResearch {
           persist();
         }
         if (!state.sources.length) { state.uncertainties = ['还没有可审核的正文或观看证据']; continue; }
-        const draft = await this.model(inputs(), `${DRAFT_PROMPT}\n本任务只学习公共梗的机制、接法和适用场景。与回答无关的私人争议、平台审核动机、最早作者、精确日期不要收录；若用户明确问这些，需另找一手证据。保留原文的推测和限定，不能把“可能”改写成已证实的因果。可以参考实际观看记录，但字幕/ASR不等于听觉确认；材料明确记载的空耳梗可以描述为“网友将其空耳为”，不能声称亲耳确认。`, 'draft', 2400);
-        const review = await this.model({ ...inputs(), draft }, REVIEW_PROMPT, 'review', 1500);
-        Object.assign(state, validateWebMemeReview(draft, review, state.sources), { draft, review });
-        persist();
+        const reviewFingerprint = fingerprint({ question: task.question,
+          clues: current().metadata?.researchInputs || [], sources: state.sources });
+        if (state.reviewFingerprint !== reviewFingerprint) {
+          const draft = await this.model(inputs(), `${DRAFT_PROMPT}\n本任务只学习公共梗的机制、接法和适用场景。与回答无关的私人争议、平台审核动机、最早作者、精确日期不要收录；若用户明确问这些，需另找一手证据。保留原文的推测和限定，不能把“可能”改写成已证实的因果。可以参考实际观看记录，但字幕/ASR不等于听觉确认；材料明确记载的空耳梗可以描述为“网友将其空耳为”，不能声称亲耳确认。`, 'draft', 2400);
+          const review = await this.model({ ...inputs(), draft }, REVIEW_PROMPT, 'review', 1500);
+          Object.assign(state, validateWebMemeReview(draft, review, state.sources), { draft, review });
+          state.reviewFingerprint = reviewFingerprint; persist();
+        }
         if (state.confidence !== 'high') continue;
+        if (state.saved && state.entry && state.savedFingerprint === reviewFingerprint) {
+          return { entry: state.entry, pending: !state.videoComplete,
+            retryAt: this.now() + 60 * 60_000, state, materialSeconds };
+        }
         const use = await this.model({ term: task.topic, claims: state.claims, sources: state.sources }, USE, 'usage', 1000);
         const hooks = (Array.isArray(use.hooks) ? use.hooks : []).filter(h => {
           const s = state.sources.find(s => s.id === h.sourceId);
@@ -193,7 +208,7 @@ export class MemeResearch {
           sourceUrls: sources.map(s => s.url), sourceDomains: [...new Set(sources.map(s => s.domain))],
         };
         if (this.memeKnowledge.put(entry, { ttlMs: 3650 * DAY }) !== true) throw new Error('知识写入未成功');
-        state.entry = entry; state.saved = true; state.savedAt = this.now(); persist();
+        state.entry = entry; state.savedFingerprint = reviewFingerprint; state.saved = true; state.savedAt = this.now(); persist();
         // Verified meaning may be available before a blocked video can be watched.
         // Keep the same task pending for video enrichment, without withholding known facts.
         return { entry, pending: !state.videoComplete, retryAt: this.now() + 10 * 60_000, state, materialSeconds };

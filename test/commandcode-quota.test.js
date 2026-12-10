@@ -148,6 +148,8 @@ test('受鉴权的 quota 端点贯通日报；查询不触发推理、不占次�
   assert.equal(result.report.commandCodeQuota.localDaily.resetAt, Date.parse('2026-12-09T00:00:00Z'));
   assert.equal(result.report.pricing.estimatedCostCny, 1); assert.equal(fetches, 3);
   assert.equal(adapter.state().attempts, 2); assert.equal(adapter.state().evaluationAttempts, 1);
+  time += 1000; await reader(); assert.equal(fetches, 6, '日报强制更新额度，不沿用五分钟缓存');
+  assert.equal(adapter.state().attempts, 2, '读取额度不消耗模型请求');
   time = Date.parse('2026-12-09T00:00:01Z');
   assert.equal((await reader()).localDaily.used, 0);
 });

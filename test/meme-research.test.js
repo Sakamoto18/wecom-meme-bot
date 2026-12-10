@@ -69,6 +69,12 @@ test('从用户线索检索、实际观看、独立审核、保存接法，重�
 
 test('不足的证据会用于下一轮换查询，不把用户说法入库', async t => {
   const f = fixture(t); let reviews = 0;
+  const search = f.webSearch.search;
+  f.webSearch.search = async (...args) => {
+    const result = await search(...args);
+    return f.searches.length < 2 ? result : { results: [...result.results,
+      { url: 'https://additional.example.org/usage', title: '新的一手实例', description: bodies[0] + '这条新增资料展示另一种独立使用实例。' }] };
+  };
   const complete = f.client.complete;
   f.client.complete = async (h, i, o) => o.usageSource.endsWith('-review') && ++reviews === 1
     ? JSON.stringify({ confidence: 'low', approvedClaims: [], uncertainties: ['尚需独立二创实例'] }) : complete(h, i, o);
@@ -205,4 +211,21 @@ test('后台无新结果不发重复进度，查明后只向等待者送达一�
   await coordinator.processResearchTask(f.store.getTask(f.task.taskKey));
   await coordinator.processResearchTask(f.store.getTask(f.task.taskKey));
   assert.equal(notifications, 1); assert.equal(f.store.getTask(f.task.taskKey).status, 'completed');
+});
+
+test('相同材料不重复生成和审核梗义，新线索仍能触发新一轮判断', async t => {
+  const f = fixture(t); let drafts = 0, reviews = 0;
+  const complete = f.client.complete;
+  f.client.complete = async (h, i, o) => {
+    if (o.usageSource === 'meme-research-draft') drafts++;
+    if (o.usageSource === 'meme-research-review') { reviews++; return '{"confidence":"low","approvedClaims":[],"uncertainties":["缺独立资料"]}'; }
+    return complete(h, i, o);
+  };
+  await f.learner.run(f.task);
+  await f.learner.run(f.task);
+  assert.equal(drafts, 1); assert.equal(reviews, 1);
+  f.store.updateTask(f.task.taskKey, { metadata: { ...f.task.metadata, researchInputs: [{ question: '新的用户线索', context: [] }] } });
+  await f.learner.run(f.store.getTask(f.task.taskKey));
+  assert.equal(drafts, 2); assert.equal(reviews, 2);
+  assert.equal(f.memory.lookupExact('测试梗'), null);
 });

@@ -6,7 +6,7 @@ export function createCommandCodeQuotaReader({ env = process.env, fetchImpl = gl
   try {
     url = new URL(baseUrl);
     if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || url.username || url.password) throw Error('invalid');
-    url.pathname = '/quota'; url.search = ''; url.hash = '';
+    url.pathname = '/quota'; url.search = '?refresh=1'; url.hash = '';
   } catch { return async () => ({ enabled: true, status: 'unavailable', windows: [], errors: ['adapter:invalid-address'] }); }
   return async () => {
     try {

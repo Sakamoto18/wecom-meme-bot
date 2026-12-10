@@ -63,6 +63,25 @@ def quota_sample():
 
 
 class RenderTests(unittest.TestCase):
+    def test_progress_bars_match_dashboard_rounding_without_hiding_unknown_values(self):
+        quota = quota_sample()
+        for window, used in zip([quota['windows'][0], quota['windows'][2], quota['windows'][3]],
+                                [.083298168, .434686602, .434686602]):
+            window['used'] = used
+        panel = commandcode_quota_panel({'commandCodeQuota': quota})
+        self.assertEqual([row['percentage'] for row in panel['bars']], ['3%', '7%', '4%'])
+        self.assertEqual([row['id'] for row in panel['bars']], ['five-hour', 'weekly', 'monthly'])
+        self.assertEqual(len(panel['details']), 2)
+        self.assertIn('快照', panel['subtitle'])
+        quota['windows'][0]['used'] = None
+        self.assertIsNone(commandcode_quota_panel({'commandCodeQuota': quota})['bars'][0]['ratio'])
+        quota['windows'][0].update(used=0)
+        self.assertEqual(commandcode_quota_panel({'commandCodeQuota': quota})['bars'][0]['percentage'], '0%')
+        quota['windows'][0].update(used=3, exceeded=True)
+        self.assertEqual(commandcode_quota_panel({'commandCodeQuota': quota})['bars'][0]['percentage'], '100%')
+        quota['windows'][0].update(used=float('nan'))
+        self.assertEqual(commandcode_quota_panel({'commandCodeQuota': quota})['bars'][0]['percentage'], '—')
+
     def test_cancelled_local_cap_does_not_render_as_zero_allowance(self):
         report = channel_sample()
         report['commandCodeQuota'] = quota_sample()
@@ -83,7 +102,7 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(len(pages), len(before))
         self.assertEqual(Image.open(io.BytesIO(pages[0])).height, Image.open(io.BytesIO(before[0])).height)
         text = '\n'.join(str(call.args[2]) for call in draw.call_args_list)
-        for expected in ['5 小时窗口', '7 天窗口', '月度（订阅账期）', '上限 $3.00', '上限 $6.00',
+        for expected in ['5 小时限额', '每周限额', '每月限额', '上限 $3.00', '上限 $6.00',
                          '上限约 $10.00', '平台未返回独立日限额', '上限 1,000 次', '剩余 972 次',
                          '短窗口重置不返还月度额度', '非额外现金消费', '账户额度见下方', '按 UTC 日统计', 'USD 套餐额度']:
             self.assertIn(expected, text)

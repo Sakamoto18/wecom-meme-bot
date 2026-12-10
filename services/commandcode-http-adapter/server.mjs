@@ -73,9 +73,9 @@ export function createHttpAdapter({ settings, upstream = requestUpstream, now = 
       isEval = authorized(req.headers.authorization, settings.evalToken);
       if (!isEval && !authorized(req.headers.authorization, settings.token)) throw new HttpAdapterError(401, 'unauthorized');
       if (req.method === 'GET' && req.url === '/status') return json(res, 200, state());
-      if (req.method === 'GET' && req.url === '/quota') {
+      if (req.method === 'GET' && ['/quota', '/quota?refresh=1'].includes(req.url)) {
         if (isEval) throw new HttpAdapterError(403, 'production_credential_required');
-        const quota = await accountQuota();
+        const quota = await accountQuota({ force: req.url === '/quota?refresh=1' });
         const used = productionDays.get(day()) || 0, cap = settings.productionMaxRequestsPerDay === null ? null : settings.productionMaxRequestsPerDay ?? 0;
         return json(res, 200, { ...quota, localDaily: { used, cap, remaining: cap === null ? null : Math.max(0, cap - used),
           resetAt: Date.parse(`${day()}T00:00:00Z`) + 86400_000, timezone: 'UTC', scope: 'bot-production', unit: 'requests' } });
