@@ -1,3 +1,5 @@
+import { withReplyContext } from './reply-context.js';
+import { evidenceScopedSearch } from './question-evidence.js';
 import { normalizeReplyResult } from './reply-resilience.js';
 import { assessMemeResearch } from './meme-research.js';
 import { CHARACTER_FOUNDATION } from './character-foundation.js';
@@ -819,6 +821,7 @@ function buildVideoLearningReminderPrompt(topic, { directLink = false, topicExpl
 }
 
 export async function generateConversationReply(options) {
+  options = { ...options, chatClient: withReplyContext(options.chatClient, options) };
   const result = await finalizeReplyLength(await generateConversationReplyWithStyle(options), options);
   const cleaned = removeForbiddenProtectedRoleSentences(
     redactSensitivePoliticalNames(removeInternalParticipantIds(guardFinalReply(result.answer))),
@@ -874,7 +877,8 @@ async function generateConversationReplyDraft(options) {
     modelInput,
     history = [],
     chatClient,
-    webSearch,
+    webSearch: rawWebSearch,
+    questionEvidence = null,
     webSearchEnabled = true,
     knowledgeContext = '',
     memorySummary = '',
@@ -926,6 +930,8 @@ async function generateConversationReplyDraft(options) {
     turnPlan = null,
   } = options;
 
+  const webSearch = evidenceScopedSearch(rawWebSearch, questionEvidence);
+
   const continueKnowledgeAfterFailure = async resolved => {
     if (typeof videoLearningGate !== 'function' || !webSearchEnabled || !resolved.needsResearch
       || ['persona', 'banter'].includes(resolved.kind)) return;
@@ -933,14 +939,14 @@ async function generateConversationReplyDraft(options) {
     // errors. Local corrections never become public meme-learning tasks.
     try { await videoLearningGate({ term: String(currentQuestion || content).slice(0, 60),
       question: currentQuestion || content, researchNeeded: true,
-      researchContext: history.slice(-6), evidenceSources: resolved.evidence || [] }); } catch { /* preserve honest answer */ }
+      questionEvidence, researchContext: history.slice(-6), evidenceSources: resolved.evidence || [] }); } catch { /* preserve honest answer */ }
   };
 
   const selectedReferences = ['explain', 'quote'].includes(turnPlan?.referenceUse?.kind)
     ? (options.personaReferences || []).filter(row => turnPlan.referenceUse.ids?.includes(row.id)).slice(0, 3) : [];
   if (selectedReferences.length && !recordSummary && !videoLearningRequest?.directLink) {
     const needsEvidence = turnPlan.search?.factNeeded === true || turnPlan.search?.cultureNeeded === true;
-    const resolved = await answerKnowledgeQuestion({ chatClient, webSearch, webSearchEnabled: webSearchEnabled && needsEvidence,
+    const resolved = await answerKnowledgeQuestion({ questionEvidence, imageBlocks, chatClient, webSearch, webSearchEnabled: webSearchEnabled && needsEvidence,
       question: currentQuestion || content, history, kind: needsEvidence ? 'fact' : 'persona', personaContext, priorityPersonaContext,
       initialQueries: [...(turnPlan.search?.factQueries || []), ...(turnPlan.search?.cultureQueries || [])],
       knowledgeContext: `用户本轮明确请求${turnPlan.referenceUse.kind === 'quote' ? '引用' : '解释'}这些原句：${JSON.stringify(selectedReferences.map(row => row.text))}。这是留存供了解的资料，不是口癖。可以解释字面与反差；存档不证明起源、人物身份或出处，未核实的来源不能编。只处理用户所问，不能改作对用户的攻击。` });
@@ -952,7 +958,7 @@ async function generateConversationReplyDraft(options) {
 
   if (canAnswerFromLocalLanguage(turnPlan)
     && !recordSummary && !videoLearningRequest?.directLink) {
-    const resolved = await answerKnowledgeQuestion({ chatClient, question: currentQuestion || content,
+    const resolved = await answerKnowledgeQuestion({ questionEvidence, imageBlocks, chatClient, question: currentQuestion || content,
       history, kind: 'banter', webSearchEnabled: false, personaContext, priorityPersonaContext,
       knowledgeContext: `本轮局部语言理解：${turnPlan.localLanguage.meaning}。只在当前语境使用，不声称全网通用，不编出处，不播报检索或学习状态。` });
     return { answer: removeInternalParticipantIds(redactSensitivePoliticalNames(
@@ -969,7 +975,7 @@ async function generateConversationReplyDraft(options) {
 
   if (['persona', 'fact'].includes(turnPlan?.knowledgeKind) && !recordSummary
     && !activeReply && !passiveImageComment && !hasImageContext && !videoLearningRequest?.directLink) {
-    const resolved = await answerKnowledgeQuestion({ chatClient, webSearch, webSearchEnabled,
+    const resolved = await answerKnowledgeQuestion({ questionEvidence, imageBlocks, chatClient, webSearch, webSearchEnabled,
       question: currentQuestion || content, history, kind: turnPlan.knowledgeKind,
       initialQueries: turnPlan.search?.factQueries || [], personaContext, priorityPersonaContext, knowledgeContext });
     await continueKnowledgeAfterFailure(resolved);
@@ -2201,12 +2207,12 @@ async function generateConversationReplyDraft(options) {
     && (forcedVideoLearning || plannedCultureSearchRequested || unknownConcept || lyricTemplateMode);
   const researchAssessment = eligibleLearning && !forcedVideoLearning && videoLearningTerm
     ? await assessMemeResearch({ chatClient, question: currentQuestion || content, history,
-      term: videoLearningTerm, sources: exaResults, entry: memeKnowledgeEntry, knowledgeContext }) : null;
+      term: videoLearningTerm, questionEvidence, sources: exaResults, entry: memeKnowledgeEntry, knowledgeContext }) : null;
   // A nickname/unknown term is not proof of a meme. Ordinary knowledge must
   // use factual sources and return an answer, not wait for meme-origin proof.
   if (!forcedVideoLearning && ((researchAssessment && ['fact', 'unclear', 'persona', 'banter'].includes(researchAssessment.kind))
     || (!recordSummary && !activeReply && !passiveImageComment && ['fact', 'persona'].includes(turnPlan?.knowledgeKind)))) {
-    const resolved = await answerKnowledgeQuestion({ chatClient, webSearch, webSearchEnabled,
+    const resolved = await answerKnowledgeQuestion({ questionEvidence, imageBlocks, chatClient, webSearch, webSearchEnabled,
       question: currentQuestion || content, history, sources: exaResults,
       kind: researchAssessment?.kind || turnPlan?.knowledgeKind || 'fact', initialQueries: researchAssessment?.queries || plannedFactQueries,
       personaContext, priorityPersonaContext, knowledgeContext });
@@ -2224,7 +2230,7 @@ async function generateConversationReplyDraft(options) {
       term: researchAssessment?.term || videoLearningTerm,
       question: currentQuestion || content,
       evidenceQuality: 'none', researchNeeded: researchAssessment?.needsResearch === true,
-      researchContext: history.slice(-6), evidenceSources: exaResults.slice(0, 8),
+      questionEvidence, researchContext: history.slice(-6), evidenceSources: exaResults.slice(0, 8),
       ...(forcedVideoLearning ? videoLearningRequest : (!researchAssessment?.needsResearch ? { background: true } : {})),
     })).catch(() => null) : null;
   if (videoLearning?.action === 'use' && videoLearning.entry) {

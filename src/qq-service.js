@@ -1,3 +1,4 @@
+import { buildQuestionEvidence, isImageRequestError } from './question-evidence.js';
 import { normalizeBilibiliCard } from './bilibili-card-recovery.js';
 import {
   buildModelInput,
@@ -1455,11 +1456,6 @@ export function formatImageAnalysisContext(analysis) {
     !orderedItems.length && analysis.scene ? `图片场景：${analysis.scene}` : '',
     '【图片理解结果结束】',
   ].filter(Boolean).join('\n');
-}
-
-function isImageRequestError(error) {
-  const message = String(error?.message ?? error ?? '');
-  return /unsupported image|invalid image|image_url|\.image\[|图片/.test(message);
 }
 
 function imageIndexFromRequestError(error) {
@@ -3788,7 +3784,7 @@ export class QqBotService {
       const recordContext = options.forwardedContext ?? '';
       const recordSummary = Boolean(recordContext
         && /总结|概括|梳理|提炼|汇总|说(?:了)?(?:什么|啥)|什么内容|读一下|念一下/u.test(options.imageQuestion ?? content));
-      const imageQuestion = options.imageQuestion ?? content;
+      const imageQuestion = buildQuestionEvidence({ message, question: options.imageQuestion ?? content }).userText;
       // A quoted screenshot often contains the title or the original question
       // that the user wants us to verify. Keep that text as search context,
       // but keep imageQuestion itself as the user's actual question for the
@@ -3950,6 +3946,7 @@ export class QqBotService {
       const historicalImageAnalysis = historicalContextImageEntries.length > 0
         ? {
           items: historicalContextImageEntries.map((entry) => ({
+            sourceLabel: `上下文历史图片 ${entry.candidateIndex}（${entry.label}）`,
             description: entry.summary,
             visibleText: entry.summary ? [entry.summary] : [],
             keywords: [],
@@ -3966,6 +3963,11 @@ export class QqBotService {
       // One tactical card per actual model-generation turn. Deterministic
       // branches (commands, repeats, pure character art, record summaries and
       // pure mentions) have already returned above or are explicitly skipped.
+      const questionEvidence = buildQuestionEvidence({ message, question: options.imageQuestion ?? content,
+        quotedText: quotedQuestionContext, recordContext,
+        imageAnalysis: { items: [...(historicalImageAnalysis?.items || []), ...(imageAnalysis?.items || (imageAnalysis ? [imageAnalysis] : []))] },
+        imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
+      });
       let turnPlan = null;
       const localLanguageEntries = message.chattype === 'group'
         ? this.conversationStore.getLocalLanguage?.(message.chatid) || [] : [];
@@ -3974,7 +3976,7 @@ export class QqBotService {
         && !options.pureBotMention
         && String(content ?? '').trim()) {
         turnPlan = await this.replyTurnPlanner.plan({
-          content, localLanguageEntries, personaReferences,
+          content: imageQuestion, questionEvidence, localLanguageEntries, personaReferences,
           currentQuestion: imageQuestion,
           now: Date.now(),
           history,
@@ -4175,6 +4177,7 @@ export class QqBotService {
           : null,
         videoLearningRequest: options.videoLearningRequest ?? null,
         currentQuestion: imageQuestion,
+        questionEvidence: { ...questionEvidence, rawImageCount: blocks.filter(b => b.type === 'image_url').length },
         modelInput: input,
         imageBlocks: blocks,
         hasImageContext,

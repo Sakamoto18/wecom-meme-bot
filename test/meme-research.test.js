@@ -229,3 +229,44 @@ test('相同材料不重复生成和审核梗义，新线索仍能触发新一�
   assert.equal(drafts, 2); assert.equal(reviews, 2);
   assert.equal(f.memory.lookupExact('测试梗'), null);
 });
+
+test('图片续查持久保留图片证据，重启任务仍按图中文字查来源', async t => {
+  const f = fixture(t);
+  const questionEvidence = { userText: '查一下这个人', quotedText: '',
+    attachments: [{ sourceLabel: '引用图片 1', digest: 'image-a' }],
+    images: [{ sourceLabel: '引用图片 1', visibleText: ['星河访谈'] }],
+    transportParticipants: [{ id: '333888', name: '引用作者昵称' }] };
+  f.store.updateTask(f.task.taskKey, { metadata: { research: true, researchInputs: [{
+    question: questionEvidence.userText, context: [], questionEvidence }], waiters: [] } });
+  const stages = [];
+  f.client.complete = async (_h, input, o) => {
+    const d = JSON.parse(input); stages.push(o.usageSource);
+    assert.deepEqual(d.questionEvidence, questionEvidence);
+    if (o.usageSource === 'meme-research-assess') return '{"kind":"fact","needsResearch":false,"queries":["星河访谈 来源"]}';
+    if (o.usageSource === 'knowledge-coverage') return JSON.stringify({ sufficient: d.sources.length > 0,
+      queries: ['引用作者昵称 真人', '星河访谈 来源'] });
+    if (o.usageSource === 'knowledge-review') return '{"supported":true,"needsResearch":false}';
+    return '{"answer":"图中文字是星河访谈，先沿公开节目来源核对。","sourceIds":[]}';
+  };
+  const result = await f.learner.run(f.store.getTask(f.task.taskKey));
+  assert.equal(result.pending, false);
+  assert.deepEqual(f.searches, ['星河访谈 来源']);
+  assert.ok(stages.includes('knowledge-answer')); assert.ok(stages.includes('knowledge-review'));
+});
+
+test('相同指代问题配不同图片不合并后台任务，同图新证据可补充', async t => {
+  const f = fixture(t);
+  const coordinator = new VideoLearningCoordinator({ store: f.store, logger: quiet, chatClient: f.client });
+  coordinator.tick = async () => {}; coordinator.research = f.learner;
+  const base = { term: '查一下这个人', question: '查一下这个人', researchNeeded: true,
+    waiter: { chatType: 'group', groupId: 'group', userId: 'user', messageId: 'msg' } };
+  const ev = { userText: base.question, attachments: [{ sourceLabel: '引用图片 1', digest: 'a' }], images: [] };
+  assert.equal(coordinator.gate({ ...base, term: '', questionEvidence: ev }), null);
+  const a = coordinator.gate({ ...base, questionEvidence: ev });
+  const b = coordinator.gate({ ...base, questionEvidence: { ...ev, attachments: [{ sourceLabel: '引用图片 1', digest: 'b' }] } });
+  assert.notEqual(a.taskKey, b.taskKey);
+  const updated = { ...ev, quotedText: '新提供的标题' };
+  const c = coordinator.gate({ ...base, questionEvidence: updated });
+  assert.equal(c.taskKey, a.taskKey);
+  assert.deepEqual(f.store.getTask(a.taskKey).metadata.researchInputs.at(-1).questionEvidence, updated);
+});

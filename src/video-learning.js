@@ -295,14 +295,19 @@ export class VideoLearningCoordinator {
     background = false,
     researchNeeded = false,
     researchContext = [],
+    questionEvidence = null,
     evidenceSources = [],
   } = {}) {
     if (directLink) {
       return this.queueDirectLink({ question, waiter, preferredUrl, preferredBvid });
     }
     const topic = learningTopic(term);
-    const key = topicKey(topic);
-    if (!key || key.length < 2) return null;
+    const baseKey = topicKey(topic);
+    if (!baseKey || baseKey.length < 2) return null;
+    // Identical deictic questions about different pictures are distinct jobs.
+    const imageKey = questionEvidence?.attachments?.length
+      ? createHash('sha256').update(JSON.stringify(questionEvidence.attachments)).digest('hex').slice(0, 16) : '';
+    const key = baseKey + (imageKey ? `:image:${imageKey}` : '');
     const learned = this.knowledgeFor(topic);
     if (learned && !researchNeeded) return { action: 'use', entry: learned };
     if (!researchNeeded && (KNOWN_EVIDENCE.has(evidenceQuality) || this.corpusKnows(topic))) return null;
@@ -329,12 +334,12 @@ export class VideoLearningCoordinator {
         topic,
         question,
         metadata: { waiters: [], background: true, preferredBvid: bvid, research: Boolean(this.research),
-          researchInputs: [{ question: clean(question, 1200), context: researchContext.slice(-6) }],
+          researchInputs: [{ question: clean(question, 1200), context: researchContext.slice(-6), questionEvidence }],
           evidenceSources: evidenceSources.slice(0, 8) },
       }).task;
-      if (active && question && !(active.metadata?.researchInputs || []).some(i => i.question === clean(question, 1200))) {
+      if (active && question && !(active.metadata?.researchInputs || []).some(i => i.question === clean(question, 1200) && JSON.stringify(i.questionEvidence || null) === JSON.stringify(questionEvidence))) {
         this.store.updateTask(active.taskKey, { metadata: { ...active.metadata,
-          researchInputs: [...(active.metadata?.researchInputs || []), { question: clean(question, 1200), context: researchContext.slice(-6) }].slice(-8),
+          researchInputs: [...(active.metadata?.researchInputs || []), { question: clean(question, 1200), context: researchContext.slice(-6), questionEvidence }].slice(-8),
           evidenceSources: evidenceSources.slice(0, 8), watchRetryAt: 0 } });
       }
       if (!active) this.logger.log?.(`视频学梗：后台学习来源视频 topic=${topic} bvid=${bvid || '-'} task=${queued.taskKey}`);
@@ -356,12 +361,12 @@ export class VideoLearningCoordinator {
     const sameChat = waiters.some((item) => item.chatType === waiter.chatType
       && item.groupId === waiter.groupId && (waiter.chatType === 'group' || item.userId === waiter.userId));
     const inputs = task.metadata?.researchInputs || [];
-    const newInput = question && !inputs.some(i => i.question === clean(question, 1200));
+    const newInput = question && !inputs.some(i => i.question === clean(question, 1200) && JSON.stringify(i.questionEvidence || null) === JSON.stringify(questionEvidence));
     this.store.updateTask(task.taskKey, { metadata: { ...task.metadata,
       research: Boolean(this.research), costDemandPending: true, watchRetryAt: 0,
       evidenceSources: evidenceSources.length ? evidenceSources.slice(0, 8) : task.metadata?.evidenceSources || [],
       ...(newInput ? { researchInputs: [...inputs, { question: clean(question, 1200),
-        context: researchContext.slice(-6) }].slice(-8), watchRetryAt: 0 } : {}),
+        context: researchContext.slice(-6), questionEvidence }].slice(-8), watchRetryAt: 0 } : {}),
       waiters: waiters.some(item => item.key === entry.key) ? waiters : [...waiters, entry],
     } });
     this.logger.log?.(`视频学梗：${joined ? '加入' : '新建'}任务 topic=${topic} task=${task.taskKey}`);
