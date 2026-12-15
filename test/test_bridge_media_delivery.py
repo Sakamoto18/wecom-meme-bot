@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import logging
+import time
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -10,6 +11,7 @@ source = ast.parse((Path(__file__).resolve().parents[1] / 'astrbot_plugin_longtu
 bridge = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'LongtuQqBridge')
 methods = [n for n in bridge.body if getattr(n, 'name', '') in (
     '_reply_chain_from_backend', '_reply_chains_from_backend', '_deliver_reply_chains', '_send_forward_from_backend', '_require_gallery_receipt', '_send_media_limit_card',
+    '_send_media_card', '_send_onebot_segments',
 )]
 
 class Component:
@@ -30,6 +32,7 @@ exec(compile(ast.fix_missing_locations(ast.Module(body=[sticker_class], type_ign
 QqSticker = sticker_namespace['QqSticker']
 
 namespace = {'AstrMessageEvent': object, 'logger': logging.getLogger('test'), 'asyncio': asyncio,
+             'time': time, 'CARD_RENDER_TIMEOUT_SECONDS': 60, 'CARD_SEND_TIMEOUT_SECONDS': 30,
              'Comp': SimpleNamespace(Image=Image, Video=Video, Plain=Plain), 'QqSticker': QqSticker}
 exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(name='Bridge', bases=[], keywords=[], body=methods, decorator_list=[])], type_ignores=[])), '<bridge-methods>', 'exec'), namespace)
 Bridge = namespace['Bridge']

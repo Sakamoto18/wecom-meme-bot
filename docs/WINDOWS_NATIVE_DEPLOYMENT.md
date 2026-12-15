@@ -228,6 +228,8 @@ Windows 现有 `.env.qq` 的 `XHS_PROVIDER_TIMEOUT_SECONDS=20` 小于浏览器�
 
 ### 群友复读立即发送（2026-11-03）
 
+2026-12-15 更新：复读已移出群内模型队列，NapCat 改为固定等待 2 秒，原模型回复继续输出；下文记录的是旧版部署。
+
 Bridge 对 `repeat-reply` 跳过发送前的随机等待，群友「+1」复读命中后立即发送；普通聊天仍按原配置打散，每轮复读仍只跟一次。项目插件与 AstrBot 实际插件目录中的 `main.py`、`_conf_schema.json` 已同步，替换前后均校验 SHA-256。备份和部署清单位于 `C:\migration-backup\repeat-no-delay-20261103-150216`。
 
 本地 4 项延迟测试与 7 项复读相关测试通过；Windows Python 3.12 以 `-X utf8` 运行部署包内的 4 项延迟测试通过。仅重启 AstrBot，日志确认 Bridge 加载、OneBot 重连成功，三个监听端口恢复，Backend 健康检查通过；NapCat、Backend、Provider 的监听进程 PID 保持不变。未向群或私聊发送测试消息。

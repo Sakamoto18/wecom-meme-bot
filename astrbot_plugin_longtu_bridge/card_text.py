@@ -21,6 +21,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 ASSETS_VERSION = 'twemoji-15'
+# Includes bounded cover downloads and the first system-browser launch.
+CARD_RENDER_TIMEOUT_SECONDS = 60
 
 
 def emoji_directory():

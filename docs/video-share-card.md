@@ -41,7 +41,9 @@ npm run check && npm test
 python -m unittest test.test_card_text test.test_video_card test.test_usage_report_card test.test_merchant_alert
 ```
 
-在安装 AstrBot 的 Python 环境运行完整 Bridge 测试，`LONGTU_BRIDGE_TEST_PLUGIN_ROOT` 指向隔离候选目录。`scripts/verify-video-card.py PLUGIN_DIR message.json result.png` 使用真实 Bridge 方法取封面并生成本地 PNG，不发送消息。测试默认用模拟数据，不调用付费模型、不发 QQ 验证消息。Linux 镜像仍需在有 Docker 的目标机验证构建及其实际字形覆盖。
+在安装 AstrBot 的 Python 环境运行完整 Bridge 测试，`LONGTU_BRIDGE_TEST_PLUGIN_ROOT` 指向隔离候选目录。`scripts/verify-video-card.py PLUGIN_DIR message.json result.png` 使用真实 Bridge 方法取封面并生成本地 PNG；它只能证明生成成功。用户已授权固定在 `1109147947` 实际发送验收，修复后须核对图片消息回执与卡片在视频前的顺序，再报告验证完成；模拟测试和付费模型评测仍遵守 [AGENTS.md](../AGENTS.md)。Linux 镜像仍需在有 Docker 的目标机验证构建及其实际字形覆盖。
+
+简介卡生成最多等待 60 秒（含取图与浏览器冷启动），QQ 图片上传另有 30 秒回执期限；两阶段分别记录耗时。视频、图集和限制提示共用卡片发送方法，官方 QQ 使用相同生成期限。原来的 12 秒总期限会取消约 17 秒的首张冷启动，造成只有视频送达。卡片必须有有效 `message_id` 才记成功；上传结果不明时不自动重发，原视频继续发送。
 
 媒体缓存有效期依照媒体 TTL，不随可选卡片元数据变化；跨群分享继续复用解析结果。平台 logo 来源及许可见 `assets/logos/README.md`。
 

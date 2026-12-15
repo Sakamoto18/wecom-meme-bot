@@ -728,45 +728,6 @@ class AdapterBridge(LongtuQqBridge):
             self.forward_nodes_cache.pop(oldest_id, None)
         return nodes
 
-    async def _send_media_limit_card(self, event: AstrMessageEvent, response: dict) -> bool:
-        """Send a source cover before a size/duration limit explanation.
-
-        The resolver deliberately refuses to register long media, so this
-        path cannot use the regular video card delivery branch. Cover delivery
-        remains independent and best effort: a CDN failure must not hide the
-        precise limit message.
-        """
-        message = next((item for item in response.get("messages", [])
-                        if item.get("type") == "media-limit"), None)
-        if not message or not message.get("coverUrl"):
-            return False
-        try:
-            card = await asyncio.wait_for(self._video_card(message), timeout=12)
-            if not card:
-                return False
-            bot = getattr(event, "bot", None)
-            adapter = transport_for(self, bot=bot)
-            if not adapter.available:
-                return False
-            private = event.is_private_chat()
-            action = "send_private_msg" if private else "send_group_msg"
-            destination = ({"user_id": int(event.get_sender_id())} if private
-                            else {"group_id": int(event.get_group_id())})
-            result = await adapter.send(
-                Target.from_event(event), [{"type": "image", "data": {"file": f"base64://{card}"}}],
-            )
-            if isinstance(result, dict) and (result.get("status") == "failed"
-                                              or result.get("retcode", 0) not in (0, None)):
-                return False
-            remember_outbound = getattr(self, '_remember_outbound_image', None)
-            if callable(remember_outbound):
-                remember_outbound(event, result, str(card))
-            logger.info(f"媒体限制卡片：独立封面已发送 target={destination} result={result!r}")
-            return True
-        except Exception as error:
-            logger.warning(f"媒体限制卡片发送失败（继续发送限制提示）：{error}")
-            return False
-
     async def _deliver_reply_chains(self, event, reply_chains, prefix):
         """Keep text in AstrBot; deliver standalone QQ stickers via OneBot.
 
@@ -817,21 +778,7 @@ class AdapterBridge(LongtuQqBridge):
         images = [str(url) for url in message.get("images", []) if str(url).startswith(("http://", "https://"))][:18]
         if not images:
             return False
-        # The introduction is a separate image. Forward nodes contain only the
-        # original gallery, including its first image, in source order.
-        try:
-            card = await self._video_card({**message, "coverUrl": images[0]})
-            if card:
-                result = await adapter.send(Target.from_event(event),
-                    [{"type": "image", "data": {"file": f"base64://{card}"}}])
-                if isinstance(result, dict) and (result.get("status") == "failed" or result.get("retcode", 0) not in (0, None)):
-                    raise RuntimeError("QQ 简介卡片接口返回失败")
-                remember_outbound = getattr(self, '_remember_outbound_image', None)
-                if callable(remember_outbound):
-                    remember_outbound(event, result, str(card))
-                logger.info(f"图文简介卡片：独立图片消息已发送 target={destination} result={result!r}")
-        except Exception as error:
-            logger.warning(f"图文简介卡片发送失败：{error}")
+        await self._send_media_card(event, {**message, "coverUrl": images[0]})
         sender_id = str(event.get_self_id() or "2170902293")
         sender_name = str(getattr(getattr(event, "message_obj", None), "self_id", "") or "龙玉涛")
         nodes = [{

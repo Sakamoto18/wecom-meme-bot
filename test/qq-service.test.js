@@ -1222,6 +1222,94 @@ test('同群并发接龙只复读一次，不同群分别计数', async () => {
   assert.equal(calls.length, 0);
 });
 
+for (const proactive of [false, true]) {
+  test(`${proactive ? '主动' : '直接'}模型回复未完成时先复读，原回复随后继续且不被同一提问者的复读替换`, async () => {
+    const started = Promise.withResolvers(), finish = Promise.withResolvers();
+    let modelCalls = 0, modelDone = false;
+    const modelInputs = [];
+    const { service } = createService({
+      chatClient: { isConfigured: true, async complete(_history, content) {
+        modelCalls++;
+        modelInputs.push(content);
+        started.resolve();
+        await finish.promise;
+        return '这是原来问题的完整回答。';
+      } },
+      activeReplyDecider: proactive ? { async shouldReply() { return { reply: true, reason: 'test' }; } } : undefined,
+    });
+    const base = { message_type: 'group', group_id: `busy-repeat-${proactive}`, bot_user_id: 'bot' };
+    const pending = service.handleMessage({ ...base, message_id: 'question', user_id: 'asker',
+      text: proactive ? '这也太巧了' : '给我解释一下这个概念', observe_only: proactive,
+      mentions: proactive ? [] : [{ user_id: 'bot' }],
+    }).then(result => { modelDone = true; return result; });
+    const tasks = [pending];
+    let timer;
+    try {
+      await started.promise;
+      const repeat = { ...base, text: '这也太巧了', observe_only: true };
+      if (!proactive) tasks.push(service.handleMessage({ ...repeat, message_id: 'first', user_id: 'other' }));
+      // Duplicate delivery must not count as a new person's vote or mutate a pending turn.
+      assert.equal((await service.handleMessage({ ...repeat,
+        message_id: proactive ? 'question' : 'first', user_id: 'duplicate-sender',
+      })).mode, 'duplicate');
+      const repeated = service.handleMessage({ ...repeat, message_id: 'second', user_id: proactive ? 'other' : 'asker' });
+      tasks.push(repeated);
+      const result = await Promise.race([repeated, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('复读被尚未完成的模型回复阻塞')), 500);
+      })]);
+      assert.equal(result.mode, 'repeat-reply');
+      assert.equal(result.messages[0].text, repeat.text);
+      assert.equal(modelDone, false);
+      assert.equal(modelCalls, 1);
+      for (const user_id of ['third', 'asker', 'fourth']) {
+        assert.equal((await service.handleMessage({ ...repeat, message_id: user_id, user_id })).mode, 'observed');
+      }
+      assert.equal(modelCalls, 1);
+    } finally {
+      clearTimeout(timer);
+      finish.resolve();
+      await Promise.all(tasks);
+    }
+    const answer = await pending;
+    assert.notEqual(answer.mode, 'superseded');
+    assert.ok(answer.messages.some(item => item.text?.includes('原来问题')));
+    // The normal reply may include an intent check; every call still answers
+    // the original question, never a replacement follow-up made from the +1.
+    assert.ok(modelInputs.every(input => JSON.stringify(input).includes(
+      proactive ? '这也太巧了' : '给我解释一下这个概念')));
+  });
+}
+
+test('排队中的插话按到达顺序打断复读，旧观察消息处理时不再改变复读轮次', async () => {
+  const { service } = createService({ peerBotUsers: new Set(['peer']) });
+  const finish = Promise.withResolvers();
+  const locked = service.runGroupExclusive('repeat-arrival-order', () => finish.promise);
+  const base = { group_id: 'repeat-arrival-order', bot_user_id: 'bot', observe_only: true, text: '？' };
+  const pending = [];
+  let timer;
+  try {
+    pending.push(service.handleMessage({ ...base, user_id: 'first' }));
+    pending.push(service.handleMessage({ ...base, user_id: 'peer', text: '其他 Bot 的回复' }));
+    const afterBreak = service.handleMessage({ ...base, user_id: 'second' });
+    pending.push(afterBreak);
+    const repeated = service.handleMessage({ ...base, user_id: 'third' });
+    pending.push(repeated);
+    const result = await Promise.race([repeated, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('复读没有绕过队列')), 500);
+    })]);
+    assert.equal(result.mode, 'repeat-reply');
+    finish.resolve();
+    assert.equal((await afterBreak).mode, 'observed');
+    await Promise.all(pending);
+    // Processing the old first message must not overwrite the already handled run.
+    assert.equal((await service.handleMessage({ ...base, user_id: 'fourth' })).mode, 'observed');
+  } finally {
+    clearTimeout(timer);
+    finish.resolve();
+    await Promise.all([locked, ...pending]);
+  }
+});
+
 test('付费主动回复预算暂停时仍复读一次，并记录打断消息以允许下一轮', async () => {
   const { service, calls } = createService();
   let paidWork = 0;

@@ -4547,7 +4547,7 @@ export class QqBotService {
     return summaryTask;
   }
 
-  recordMemberObservation(payload, message) {
+  recordMemberObservation(payload, message, { allowModelWork = true } = {}) {
     if (payload.messageType !== 'group'
       || !payload.text
       || payload.pureBotMention
@@ -4570,7 +4570,7 @@ export class QqBotService {
       payload.userId,
       observation,
     );
-    if (appended && this.backgroundSummariesEnabled(payload.groupId, {
+    if (appended && allowModelWork && this.backgroundSummariesEnabled(payload.groupId, {
       passive: payload.observeOnly,
     })) {
       this.scheduleMemberMemorySummary(payload.groupId, payload.userId);
@@ -4635,7 +4635,7 @@ export class QqBotService {
     }
   }
 
-  recordGroupEvent(payload, message, conversationContent) {
+  recordGroupEvent(payload, message, conversationContent, { allowModelWork = true } = {}) {
     try {
       const topicEnabled = this.groupMemory?.isEnabled?.(payload.groupId) === true;
       const styleEnabled = this.groupMemory?.isStyleEnabled?.(payload.groupId) === true;
@@ -4663,7 +4663,7 @@ export class QqBotService {
         kind: payload.hasImage ? 'image' : 'text',
         authorType,
         assignTopic: topicEnabled && payload.pureBotMention !== true,
-        scheduleSummary: topicEnabled,
+        scheduleSummary: topicEnabled && allowModelWork,
         createdAt: this.now(),
       });
     } catch (error) {
@@ -4750,6 +4750,14 @@ export class QqBotService {
         { countMessage: false, confirmIdentity: true },
       );
     }
+  }
+
+  recordMessageContext(payload, message, conversationContent, options) {
+    this.recordParticipants(payload);
+    this.inferPlainTextTargets(payload, message);
+    this.recordMemberObservation(payload, message, options);
+    this.recordGroupEvent(payload, message, conversationContent, options);
+    this.learnSharedCultureFromCorrection(payload, message, conversationContent);
   }
 
   inferPlainTextTargets(payload, message) {
@@ -4841,29 +4849,6 @@ export class QqBotService {
     if (!peerBotMessage && payload.userId !== payload.botUserId) {
       this.consumeAbstractAssociationFeedback(conversationId, conversationContent);
     }
-    const repeat = this.repeatDetector?.detect({
-      ...payload,
-      isPeerBot: peerBotMessage,
-    });
-    if (repeat) {
-      // Keep the original message in group memory, but do not spend an LLM
-      // call just to join an obvious repeat. The bridge marks this as an
-      // active reply so it is sent without quoting the triggering message.
-      await this.observeMessage(payload, message, { allowModelWork: false });
-      return {
-        mode: 'repeat-reply',
-        messages: [{ type: 'text', text: repeat.text }],
-        active_reply: true,
-        active_reply_priority: 'may',
-      };
-    }
-    // Once we have joined a repeat run, further copies are observations only,
-    // even after the passive decision cooldown expires.
-    if (this.repeatDetector?.hasHandledRun?.(payload)) {
-      return this.observeMessage(payload, message, { allowModelWork: false });
-    }
-    // Repeat detection is local and must see every observation, including
-    // messages which break a run while optional paid work is paused.
     const task = () => this.handleProactiveMessage(payload, message, conversationContent,
       { historicalContextImageCandidates, peerBotMessage });
     if (this.usageTracker?.costControl?.enabled) {
@@ -4871,6 +4856,22 @@ export class QqBotService {
       return outcome.ran ? outcome.value : this.observeMessage(payload, message, { allowModelWork: false });
     }
     return task();
+  }
+
+  async handleRepeatMessage(payload, repeat) {
+    const message = buildQqCompatibleMessage(payload);
+    if (this.botNames.size > 0) message.bot_names = [...this.botNames];
+    const content = buildConversationContent(payload);
+    const localOnly = { allowModelWork: false };
+    this.recordMessageContext(payload, message, content, localOnly);
+    this.consumeAbstractAssociationFeedback(getConversationId(message), content);
+    const observed = await this.observeMessage(payload, message, localOnly);
+    return repeat ? {
+      mode: 'repeat-reply',
+      messages: [{ type: 'text', text: repeat.text }],
+      active_reply: true,
+      active_reply_priority: 'may',
+    } : observed;
   }
 
   async handleProactiveMessage(payload, message, conversationContent,
@@ -5603,20 +5604,49 @@ export class QqBotService {
         + `self_mentioned=${selfMentioned ? 'yes' : 'no'}`,
       );
     }
+    const conversationTarget = payload.messageType === 'group' ? payload.groupId : payload.userId;
+    const dedupeKey = payload.messageId
+      ? `${payload.messageType}:${conversationTarget}:${payload.messageId}` : '';
+    if (dedupeKey && this.processedMessageIds.has(dedupeKey)) {
+      return { mode: 'duplicate', messages: [] };
+    }
+    if (dedupeKey) {
+      this.processedMessageIds.add(dedupeKey);
+      setTimeout(() => this.processedMessageIds.delete(dedupeKey), this.dedupeTtlMs).unref();
+    }
     const commandText = stripBotMention(payload.text);
-    const followup = this.followupTurns.accept(payload, {
-      direct: this.isDirectHumanEngagementTrigger(payload), peer: this.isPeerBotMessage(payload),
-      command: commandText.startsWith('/') || Boolean(payload.bilibiliCard)
+    const command = commandText.startsWith('/') || Boolean(payload.bilibiliCard)
         || mediaCandidates({ text: payload.text, richSegments: payload.richSegments })
           .some(candidate => ['bilibili', 'xiaohongshu', 'douyin', 'kuaishou'].includes(candidate.provider))
         || Boolean(parseWebMemeManagement(commandText)
         || parseWebMemeLearningRequest(commandText) || parseWebMemeQuery(commandText)
-        || parseCurriculumRetry(commandText) || isCurriculumRetryIntent(commandText) || parseLongtuManagementCommand(commandText)),
+        || parseCurriculumRetry(commandText) || isCurriculumRetryIntent(commandText) || parseLongtuManagementCommand(commandText));
+    // Inspect each unique arrival before follow-up merging or the model queue.
+    // A repeat must neither wait for nor supersede the author's pending answer.
+    let repeatRun = null;
+    if (payload.messageType === 'group') {
+      if (payload.observeOnly && !command) {
+        const repeat = this.repeatDetector?.detect({ ...payload, isPeerBot: this.isPeerBotMessage(payload) });
+        if (repeat || this.repeatDetector?.hasHandledRun?.(payload)) repeatRun = { repeat };
+      } else {
+        this.repeatDetector?.reset?.(payload.groupId);
+      }
+    }
+    const followup = repeatRun ? null : this.followupTurns.accept(payload, {
+      direct: this.isDirectHumanEngagementTrigger(payload), peer: this.isPeerBotMessage(payload), command,
     });
     if (followup?.duplicate) return { mode: 'duplicate', messages: [] };
     if (followup?.waiting) return { mode: 'awaiting-followup', messages: [] };
     const handle = async () => {
-      try { return await this.handleUsageTrackedMessage(payload); }
+      try {
+        const result = await this.handleUsageTrackedMessage(payload, repeatRun);
+        if (dedupeKey && result?.mode === 'usage-limited') this.processedMessageIds.delete(dedupeKey);
+        return result;
+      }
+      catch (error) {
+        if (dedupeKey) this.processedMessageIds.delete(dedupeKey);
+        throw error;
+      }
       finally { followup?.finish?.(); }
     };
     const largeGroup = payload.messageType === 'group'
@@ -5637,7 +5667,7 @@ export class QqBotService {
     return handle();
   }
 
-  async handleUsageTrackedMessage(payload) {
+  async handleUsageTrackedMessage(payload, repeatRun) {
     const retryText = stripBotMention(payload.text);
     let retryCommand = parseCurriculumRetry(retryText);
     if ((retryCommand || isCurriculumRetryIntent(retryText)) && !this.isPeerBotMessage(payload)) {
@@ -5680,21 +5710,6 @@ export class QqBotService {
       return { mode: 'web-meme-learning-report', learning_request_id: learningRequestId,
         messages: [{ type: 'text', text: this.webMemeLearning.query(scope, learningQuery) }] };
     }
-    const conversationTarget = payload.messageType === 'group'
-      ? payload.groupId
-      : payload.userId;
-    const dedupeKey = payload.messageId
-      ? `${payload.messageType}:${conversationTarget}:${payload.messageId}`
-      : '';
-    if (dedupeKey && this.processedMessageIds.has(dedupeKey)) {
-      return { mode: 'duplicate', messages: [] };
-    }
-    if (dedupeKey) {
-      this.processedMessageIds.add(dedupeKey);
-      setTimeout(() => {
-        this.processedMessageIds.delete(dedupeKey);
-      }, this.dedupeTtlMs).unref();
-    }
     this.usageTracker?.recordRequest({
       groupId: payload.messageType === 'group' ? payload.groupId : '',
       userId: payload.userId,
@@ -5722,7 +5737,9 @@ export class QqBotService {
         const startedAtStopRevision = payload.messageType === 'group'
           ? this.groupStopRevision(payload.groupId)
           : 0;
-        const result = await this.handleNormalizedMessage(payload);
+        const result = repeatRun
+          ? await this.handleRepeatMessage(payload, repeatRun.repeat)
+          : await this.handleNormalizedMessage(payload);
         if (payload.followupStale?.()) return { mode: 'superseded', messages: [] };
         if (payload.messageType === 'group'
           && result?.messages?.length > 0
@@ -5754,13 +5771,13 @@ export class QqBotService {
         }
         return result;
       };
+      if (repeatRun) return await processMessage();
       return payload.messageType === 'group'
         ? await this.runGroupExclusive(payload.groupId, processMessage)
         : (this.getRelationImport(payload) || parseLongtuManagementCommand(payload.text)?.action?.startsWith('relation-import-'))
           ? await this.runGroupExclusive(`relation-import:${this.relationImportKey(payload)}`, processMessage)
         : await processMessage();
     } catch (error) {
-      if (dedupeKey) this.processedMessageIds.delete(dedupeKey);
       if (error instanceof QqUsageLimitError) {
         const isDailyTokenLimit = error.metric === 'llm-tokens';
         const isPassiveLimit = error.metric === 'llm-passive-tokens';
@@ -6250,11 +6267,7 @@ export class QqBotService {
         messages: personaResult.messages ?? [],
       };
     }
-    this.recordParticipants(payload);
-    this.inferPlainTextTargets(payload, message);
-    this.recordMemberObservation(payload, message);
-    this.recordGroupEvent(payload, message, conversationContent);
-    this.learnSharedCultureFromCorrection(payload, message, conversationContent);
+    this.recordMessageContext(payload, message, conversationContent);
     const adminStopCommand = payload.messageType === 'group'
       && isAdminStopCommand(payload.text);
     if (adminStopCommand) {

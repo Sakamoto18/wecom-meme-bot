@@ -23,12 +23,19 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         import asyncio
         from astrbot_plugin_longtu_bridge.web_learning_progress import request_learning_backend, deliver_learning_report
         event = SimpleNamespace(is_private_chat=lambda: False, get_sender_id=lambda: 'raw-openid', send=AsyncMock())
+        progress_sent = asyncio.Event()
+        async def sent(chain):
+            if event.send.await_count == 3:
+                progress_sent.set()
+        event.send.side_effect = sent
         payload = {'text': '/learn-meme 肥嘟嘟', 'bot_user_id': 'bot', 'mentions': [{'user_id': 'bot'}], 'user_id': 'bound-qq', 'message_id': 'request1'}
         result = {'learning_completed': True, 'messages': [{'type': 'image', 'base64': 'iVBOR'}]}
         async def backend(body):
             if body['text'] == '/learn-status':
                 return {'learning_request_id': 'request1', 'messages': [{'text': '正在审核置信度'}]}
-            await asyncio.sleep(.04)
+            # Wait for both progress notices instead of racing Windows timer
+            # granularity and the load of the rendering integration suite.
+            await asyncio.wait_for(progress_sent.wait(), 5)
             return result
         bridge = SimpleNamespace(_request_backend=AsyncMock(side_effect=backend))
         self.assertEqual(await request_learning_backend(bridge, event, payload, intervals=(.001, .001)), result)

@@ -54,7 +54,7 @@ class ReplyDelayTests(unittest.IsolatedAsyncioTestCase):
             await self.bridge._sleep_before_reply(self.event, {'active_reply': True, 'messages': [{'type': 'text'}]})
             sleep.assert_not_awaited()
 
-    async def test_group_repeat_skips_even_explicitly_configured_delay(self):
+    async def test_group_repeat_waits_two_seconds_independent_of_proactive_settings(self):
         with patch.dict(os.environ, {
             'LONGTU_QQ_REPLY_DELAY_ENABLED': 'true',
             'LONGTU_QQ_REPLY_DELAY_MIN_SECONDS': '60',
@@ -68,7 +68,8 @@ class ReplyDelayTests(unittest.IsolatedAsyncioTestCase):
                         'active_reply': True,
                         'active_reply_priority': 'may',
                     })
-                    sleep.assert_not_awaited()
+                    sleep.assert_awaited_once_with(2)
+                    sleep.reset_mock()
             await self.bridge._sleep_before_reply(self.event, {
                 'mode': 'chat',
                 'messages': [{'type': 'text', 'text': '+1'}],
@@ -76,6 +77,12 @@ class ReplyDelayTests(unittest.IsolatedAsyncioTestCase):
                 'active_reply_priority': 'may',
             })
             sleep.assert_awaited_once_with(60)
+            sleep.reset_mock()
+            with patch.dict(os.environ, {'LONGTU_QQ_REPLY_DELAY_ENABLED': 'false'}):
+                await self.bridge._sleep_before_reply(self.event, {
+                    'mode': 'repeat-reply', 'active_reply': True, 'messages': [{'type': 'text', 'text': '+1'}],
+                })
+            sleep.assert_awaited_once_with(2)
 
     async def test_three_media_groups_finish_while_chat_waits(self):
         started, finish = asyncio.Event(), asyncio.Event()

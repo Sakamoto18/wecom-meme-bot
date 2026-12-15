@@ -21,6 +21,7 @@ from astrbot.api.event import MessageChain
 from .official_groups import official_group_names
 from .official_policy import event_enabled, group_enabled
 from .official_video import OfficialVideoCache, OfficialVideoPreparationError
+from .card_text import CARD_RENDER_TIMEOUT_SECONDS
 
 
 MAX_OFFICIAL_MEDIA_BYTES = 200_000_000
@@ -704,7 +705,7 @@ async def handle_official_message(bridge, event):
         if media and (not media_receipt or media.get('type') == 'forward'
                       or media.get('type') == 'video' and result_media_count == 1):
             try:
-                card = await asyncio.wait_for(bridge._video_card(media), timeout=12)
+                card = await asyncio.wait_for(bridge._video_card(media), timeout=CARD_RENDER_TIMEOUT_SECONDS)
             except Exception as error:
                 logger.warning(f'官方分享简介卡生成失败：{type(error).__name__}')
                 card = ''

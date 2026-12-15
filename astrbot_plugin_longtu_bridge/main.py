@@ -10,7 +10,7 @@ import re
 import time
 from zoneinfo import ZoneInfo
 from .adapters.codec import OneBotCodec
-from .card_text import close_renderer
+from .card_text import CARD_RENDER_TIMEOUT_SECONDS, close_renderer
 from .video_card import render_video_card
 from .usage_report_card import (exa_key_header, exa_key_lines, exa_key_note, render_usage_report,
                                channel_call_summary, model_channel_lines, commandcode_quota_lines)
@@ -117,6 +117,7 @@ MEDIA_FAILURE_EMOJI_ID = "479"
 # Video download + QQ upload can exceed the adapter's ordinary 180s timeout.
 # Override only this call; never extend waits for ordinary messages/reactions.
 VIDEO_SEND_TIMEOUT_SECONDS = 8 * 60
+CARD_SEND_TIMEOUT_SECONDS = 30
 # \u540c\u4e00\u6761\u89c6\u9891\u88ab\u518d\u6b21\u8f6c\u53d1\u65f6\uff0c\u5c01\u9762\u76f4\u63a5\u590d\u7528\u4e0a\u6b21\u4e0b\u8f7d\u5230\u7684\u5b57\u8282\uff0c\u5361\u7247\u56e0\u6b64\u548c\u7b2c\u4e00\u6b21
 # \u5b8c\u5168\u4e00\u81f4\uff0c\u4e5f\u4e0d\u518d\u5411 CDN \u91cd\u590d\u8bf7\u6c42\u3002\u6296\u97f3\u7b7e\u540d\u57df\u540d\u4f1a\u77ed\u65f6\u62d2\u7edd\u91cd\u590d\u8bf7\u6c42\uff0c\u5b9e\u6d4b\u540c
 # \u4e00\u4e2a\u5730\u5740\u5148 403\u3001\u5341\u5206\u949f\u540e\u53c8 200\uff0c\u6240\u4ee5\u9996\u6b21\u5931\u8d25\u8fd8\u8981\u91cd\u8bd5\u51e0\u6b21\u3002
@@ -2817,45 +2818,45 @@ class LongtuQqBridge(Star):
             logger.warning(f"视频分享卡片生成失败：{error}")
             return ""
 
-    async def _send_media_limit_card(self, event: AstrMessageEvent, response: dict) -> bool:
-        """Send a source cover before a size/duration limit explanation.
-
-        The resolver deliberately refuses to register long media, so this
-        path cannot use the regular video card delivery branch. Cover delivery
-        remains independent and best effort: a CDN failure must not hide the
-        precise limit message.
-        """
-        message = next((item for item in response.get("messages", [])
-                        if item.get("type") == "media-limit"), None)
-        if not message or not message.get("coverUrl"):
-            return False
+    async def _send_media_card(self, event: AstrMessageEvent, message: dict) -> bool:
+        """Render and upload independently; only a real QQ receipt is success."""
+        started = time.monotonic()
+        stage = 'render'
+        target = event.get_sender_id() if event.is_private_chat() else event.get_group_id()
+        source_id = str(getattr(getattr(event, 'message_obj', None), 'message_id', '') or '')
         try:
-            card = await asyncio.wait_for(self._video_card(message), timeout=12)
+            card = await asyncio.wait_for(self._video_card(message), timeout=CARD_RENDER_TIMEOUT_SECONDS)
             if not card:
                 return False
-            bot = getattr(event, "bot", None)
-            call_action = getattr(bot, "call_action", None)
-            if not callable(call_action):
-                return False
-            private = event.is_private_chat()
-            action = "send_private_msg" if private else "send_group_msg"
-            destination = ({"user_id": int(event.get_sender_id())} if private
-                            else {"group_id": int(event.get_group_id())})
-            result = await call_action(
-                action, **destination,
-                message=[{"type": "image", "data": {"file": f"base64://{card}"}}],
-            )
-            if isinstance(result, dict) and (result.get("status") == "failed"
-                                              or result.get("retcode", 0) not in (0, None)):
-                return False
+            rendered = time.monotonic()
+            stage = 'send'
+            result = await asyncio.wait_for(self._send_onebot_segments(
+                event, [{"type": "image", "data": {"file": f"base64://{card}"}}],
+            ), timeout=CARD_SEND_TIMEOUT_SECONDS)
+            self._require_gallery_receipt(result)
             remember_outbound = getattr(self, '_remember_outbound_image', None)
             if callable(remember_outbound):
                 remember_outbound(event, result, str(card))
-            logger.info(f"媒体限制卡片：独立封面已发送 target={destination} result={result!r}")
+            logger.info(
+                f"媒体简介卡片已发送：target={target} source_message_id={source_id} "
+                f"receipt={result!r} render_ms={int((rendered - started) * 1000)} "
+                f"send_ms={int((time.monotonic() - rendered) * 1000)}",
+            )
             return True
         except Exception as error:
-            logger.warning(f"媒体限制卡片发送失败（继续发送限制提示）：{error}")
+            # An upload timeout is uncertain. Never retry a possibly accepted
+            # image, and still let the original media delivery continue.
+            logger.warning(
+                f"媒体简介卡片未确认：target={target} source_message_id={source_id} "
+                f"stage={stage} duration_ms={int((time.monotonic() - started) * 1000)} "
+                f"error={type(error).__name__}: {error}",
+            )
             return False
+
+    async def _send_media_limit_card(self, event: AstrMessageEvent, response: dict) -> bool:
+        message = next((item for item in response.get("messages", [])
+                        if item.get("type") == "media-limit"), None)
+        return await self._send_media_card(event, message) if message and message.get("coverUrl") else False
 
     @staticmethod
     def _reply_chains_from_backend(response: dict) -> list[list]:
@@ -2965,20 +2966,8 @@ class LongtuQqBridge(Star):
         images = [str(url) for url in message.get("images", []) if str(url).startswith(("http://", "https://"))][:18]
         if not images:
             return False
-        # The introduction is a separate image. Forward nodes contain only the
-        # original gallery, including its first image, in source order.
-        try:
-            card = await self._video_card({**message, "coverUrl": images[0]})
-            if card:
-                result = await call_action(image_action, **destination,
-                    message=[{"type": "image", "data": {"file": f"base64://{card}"}}])
-                self._require_gallery_receipt(result)
-                remember_outbound = getattr(self, '_remember_outbound_image', None)
-                if callable(remember_outbound):
-                    remember_outbound(event, result, str(card))
-                logger.info(f"图文简介卡片：独立图片消息已发送 target={destination} result={result!r}")
-        except Exception as error:
-            logger.warning(f"图文简介卡片发送失败：{error}")
+        # Keep the introduction separate from the original gallery nodes.
+        await self._send_media_card(event, {**message, "coverUrl": images[0]})
         sender_id = str(event.get_self_id() or "2170902293")
         sender_name = str(getattr(getattr(event, "message_obj", None), "self_id", "") or "龙玉涛")
         nodes = [{
@@ -3171,9 +3160,13 @@ class LongtuQqBridge(Star):
             return
         if not response.get('active_reply'):
             return
-        # A +1 must join the ongoing repeat run before the group moves on, and
-        # a "let me look it up" reminder should land before the lookup does.
-        if response.get("mode") in {"repeat-reply", "learning-pending", "web-meme-learning-report"}:
+        # Join a repeat after a fixed two seconds, independently of model work
+        # and the longer configurable proactive-chat pacing.
+        if response.get("mode") == "repeat-reply":
+            await asyncio.sleep(2)
+            return
+        # A "let me look it up" reminder should land before the lookup does.
+        if response.get("mode") in {"learning-pending", "web-meme-learning-report"}:
             return
         if response.get("mode") == "management-relation-import":
             return
@@ -3743,35 +3736,9 @@ class LongtuQqBridge(Star):
                         f"cover={'yes' if video_message.get('coverUrl') else 'no'} "
                         f"videos={len(video_messages)} previews={len(video_message.get('images') or [])}",
                     )
-                    # Keep the card separate: a cover failure must not cancel
-                    # video delivery, and neither result proves video success.
-                    async def _deliver_card() -> bool:
-                        try:
-                            card = await self._video_card(video_message)
-                            logger.info(f"视频分享卡片：{'generated' if card else 'fallback'}")
-                            if not card:
-                                return
-                            result = await self._send_onebot_segments(
-                                event, [{"type": "image", "data": {"file": f"base64://{card}"}}],
-                            )
-                            if isinstance(result, dict) and (result.get("status") == "failed" or result.get("retcode", 0) not in (0, None)):
-                                raise RuntimeError(f"QQ 图片接口返回失败：{result!r}")
-                            remember_outbound = getattr(self, '_remember_outbound_image', None)
-                            if callable(remember_outbound):
-                                remember_outbound(event, result, str(card))
-                            logger.info(f"视频分享卡片：OneBot 图片回执={result!r}")
-                            logger.info("视频分享卡片：独立图片消息已发送")
-                            return True
-                        except Exception as error:
-                            logger.warning(f"视频分享卡片发送失败（不影响视频）：{error}")
-                            return False
-                    # Keep the visible order consistent with XHS: card first,
-                    # then video. Card delivery is bounded and best effort; a
-                    # failed/slow cover must still fall through to the video.
-                    try:
-                        await asyncio.wait_for(_deliver_card(), timeout=12)
-                    except Exception as error:
-                        logger.warning(f"视频分享卡片等待失败（继续发送视频）：{error}")
+                    # A cold browser may exceed twelve seconds. Rendering and
+                    # QQ upload have separate deadlines, preserving card-first order.
+                    await self._send_media_card(event, video_message)
                     if len(video_messages) > 1:
                         # Prefer a single QQ merged-forward record so a
                         # multi-video share remains one coherent chat item.

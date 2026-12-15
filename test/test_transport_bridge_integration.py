@@ -36,6 +36,113 @@ class AdapterRegressionTests(fixtures.GalleryReactionTests):
 
 
 class IntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cold_card_and_upload_get_separate_deadlines_and_precede_video(self):
+        wait_for = asyncio.wait_for
+        for mode in ('legacy', 'adapter'):
+            bridge, event, _, _ = self.build(fixtures.VIDEO, mode)
+            sent = []
+
+            async def cold_card(message):
+                # Scaled time reproduces a 17-second cold start plus a 14-second
+                # QQ upload, both of which the old shared 12-second limit cut off.
+                await asyncio.sleep(.17)
+                return 'cold-card'
+
+            async def send(action, **kwargs):
+                kind = kwargs['message'][0]['type']
+                if kind == 'image':
+                    await asyncio.sleep(.14)
+                sent.append(kind)
+                return {'message_id': len(sent)}
+
+            bridge._video_card = cold_card
+            event.bot.call_action = send
+            async def scaled_wait(task, timeout):
+                return await wait_for(task, timeout * .01)
+            with patch.object(main.asyncio, 'wait_for', side_effect=scaled_wait):
+                await fixtures.drive(bridge, event)
+            self.assertEqual(sent, ['image', 'video'])
+
+    async def test_card_upload_timeout_does_not_retry_or_block_video(self):
+        for mode in ('legacy', 'adapter'):
+            bridge, event, _, _ = self.build(fixtures.VIDEO, mode)
+            bridge._video_card = AsyncMock(return_value='card')
+            sent = []
+
+            async def send(action, **kwargs):
+                kind = kwargs['message'][0]['type']
+                sent.append(kind)
+                if kind == 'image':
+                    await asyncio.Event().wait()
+                return {'message_id': 1}
+
+            event.bot.call_action = send
+            with patch.object(main, 'CARD_SEND_TIMEOUT_SECONDS', .01):
+                await fixtures.drive(bridge, event)
+            self.assertEqual(sent, ['image', 'video'])
+
+    async def test_missing_card_receipt_is_not_success(self):
+        bridge, event, _, _ = self.build(fixtures.VIDEO, 'legacy')
+        bridge._video_card = AsyncMock(return_value='card')
+        event.bot.call_action = AsyncMock(return_value={})
+        self.assertFalse(await bridge._send_media_card(event, fixtures.VIDEO['messages'][0]))
+        event.bot.call_action.assert_awaited_once()
+
+    async def test_repeat_sends_after_two_seconds_while_same_group_model_reply_continues(self):
+        from astrbot_plugin_longtu_bridge.reply_activity import activity_for
+        for mode in ('legacy', 'adapter'):
+            bridge, question, _, _ = self.build({}, mode)
+            del bridge._sleep_before_reply
+            question.message_str = '原来的问题'
+            repeated = copy.copy(question)
+            repeated.message_str = '复读内容'
+            repeated.message_obj = SimpleNamespace(message_id='556', self_id='2170902293')
+            bridge._raw_text = lambda event: event.message_str
+            bridge._text_for_backend = lambda event, *a, **kw: event.message_str
+            bridge._should_reply = lambda event: event is question
+            bridge._should_observe = lambda event: True
+            bridge._media_group_enabled = lambda *a: False
+            entered, release = asyncio.Event(), asyncio.Event()
+            repeat_waiting, release_repeat = asyncio.Event(), asyncio.Event()
+            delays = []
+
+            async def backend(payload):
+                if payload['text'] == question.message_str:
+                    entered.set()
+                    await release.wait()
+                    return {'mode': 'chat', 'messages': [{'type': 'text', 'text': '原来的模型回复'}]}
+                return {'mode': 'repeat-reply', 'active_reply': True,
+                        'messages': [{'type': 'text', 'text': repeated.message_str}]}
+
+            async def sleep(delay):
+                delays.append(delay)
+                repeat_waiting.set()
+                await release_repeat.wait()
+
+            bridge._request_backend = backend
+            pending = asyncio.create_task(fixtures.drive(bridge, question))
+            repeat_task = None
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                with patch.object(main.asyncio, 'sleep', side_effect=sleep):
+                    repeat_task = asyncio.create_task(fixtures.drive(bridge, repeated))
+                    await asyncio.wait_for(repeat_waiting.wait(), 1)
+                    self.assertEqual(activity_for(bridge).status()['activeMessages'], 2)
+                    self.assertEqual(delays, [2])
+                    release_repeat.set()
+                    sent = await asyncio.wait_for(repeat_task, 1)
+                self.assertFalse(pending.done())
+                self.assertEqual([part.text for part in sent[0].chain], ['复读内容'])
+                self.assertEqual(activity_for(bridge).status()['activeMessages'], 1)
+                release.set()
+                answer = await asyncio.wait_for(pending, 1)
+                self.assertEqual([part.text for part in answer[0].chain], ['原来的模型回复'])
+                self.assertEqual(activity_for(bridge).status()['activeMessages'], 0)
+            finally:
+                release.set()
+                release_repeat.set()
+                await asyncio.gather(pending, *([repeat_task] if repeat_task else []))
+
     async def test_crazy_thursday_collection_and_preview_keep_whitespace_in_both_modes(self):
         body = '  肯    肯  德德德\n肯    肯  德\n\n\n\t基    基\n  '
         for mode in ('legacy', 'adapter'):
