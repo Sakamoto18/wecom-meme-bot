@@ -55,7 +55,7 @@ async function listen(server, t) {
   t.after(() => { server.closeAllConnections(); server.close(); });
   return `http://127.0.0.1:${server.address().port}`;
 }
-async function setup(t, { fail, provider } = {}) {
+async function setup(t, { fail, failStatus = 503, provider } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'go-paths-'));
   let tracker;
   // Windows cannot remove an open SQLite database. Hooks run in registration
@@ -72,7 +72,7 @@ async function setup(t, { fail, provider } = {}) {
     return requestUpstream({ ...options, fetchImpl: async (_url, request) => {
       const wire = JSON.parse(request.body);
       trace.push({ source, body: options.body, wire });
-      if (fail?.(source, wire)) return new Response('offline unavailable', { status: 503 });
+      if (fail?.(source, wire)) return new Response('offline unavailable', { status: failStatus });
       return stream(provider ? provider(source, wire) : events(answer(source)));
     } });
   } });
@@ -137,14 +137,19 @@ for (const official of [false, true]) for (const kind of ['private-text', 'group
   });
 }
 
-test('Go 故障冷却期间，真实 original 图片仍能经官方兜底输出', async t => {
-  const h = await setup(t, { fail: () => true });
+for (const failStatus of [503, 403]) test(`Go ${failStatus === 503 ? '普通故障后仍优先尝试' : '鉴权冷却期间'}，真实 original 图片保留官方兜底`, async t => {
+  const h = await setup(t, { fail: () => true, failStatus });
   await h.chat.complete([], '初始化故障', { usageSource: 'fixture-fault' });
   const send = await api(t, h);
   const png = (await new Jimp({ width: 20, height: 20, color: 0xffffffff }).getBuffer('image/png')).toString('base64');
   const result = await send({ message_id: 'fallback', message_type: 'private', user_id: 'speaker', text: '这图怎么评价', image_base64: png });
   assert.ok(result.messages.some(m => m.text)); assert.ok(h.officialCalls() >= 3);
-  assert.equal(h.trace.length, 1);
+  if (failStatus === 403) assert.equal(h.trace.length, 1);
+  else {
+    assert.ok(h.trace.some(request => request.source === 'image-understanding'));
+    assert.ok(h.trace.some(request => request.source === 'conversation-reply'));
+    assert.equal(h.trace.length, h.officialCalls());
+  }
 });
 
 test('长图切片逐张经过 Go 协议，原图数据与顺序不丢失', async t => {

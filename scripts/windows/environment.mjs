@@ -22,6 +22,7 @@ export function nativeEnvironment(root, saved, overrides = {}, inherited = {}) {
     DOUYIN_PROVIDER_URL: 'http://127.0.0.1:9001/resolve',
     BILIBILI_PROVIDER_URL: 'http://127.0.0.1:9001',
     XHS_PROVIDER_URL: 'http://127.0.0.1:9001/xhs/resolve',
+    XHS_SEARCH_URL: 'http://127.0.0.1:9001/xhs/search',
     QQ_MEDIA_CACHE_DIRECTORY: path.win32.join(root, 'data/windows/media-cache'),
     // Browser cookies encrypted on Linux cannot reliably be opened on Windows.
     DOUYIN_PROFILE: path.win32.join(root, 'data/windows/douyin-profile'),

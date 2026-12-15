@@ -300,7 +300,8 @@ def _metadata_note(html, canonical_url):
     }
 
 
-def parse_public_note(html, canonical_url):
+def initial_note(html, canonical_url):
+    """Read this note's literal SSR state, including text-only notes."""
     parsed = urlsplit(canonical_url)
     if parsed.hostname not in ('www.xiaohongshu.com', 'xiaohongshu.com'):
         return None
@@ -320,14 +321,26 @@ def parse_public_note(html, canonical_url):
         try:
             state = json.loads(raw)
             note = ((state.get('note') or {}).get('noteDetailMap') or {}).get(path[1], {}).get('note')
-            if note and (not note.get('noteId') or note['noteId'] == path[1]):
-                # Some new notes expose EF4/EF5 instead of h264. Use the page's
-                # explicit OG stream, retaining this note's author/description;
-                # never guess codec-specific URLs or return its cover as media.
-                metadata = _metadata_note(html, canonical_url) or {}
-                data = normalize_note(note, fallback_video_url=metadata.get('video_url', ''))
-                data['title'] = data['title'] or metadata.get('title', '')
-                return data
+            if isinstance(note, dict) and (not note.get('noteId') or note['noteId'] == path[1]):
+                return note
+        except (ValueError, TypeError, KeyError):
+            pass
+    return None
+
+
+def parse_public_note(html, canonical_url):
+    if not is_note_url(canonical_url):
+        return None
+    note = initial_note(html, canonical_url)
+    if note:
+        try:
+            # Some new notes expose EF4/EF5 instead of h264. Use the page's
+            # explicit OG stream, retaining this note's author/description;
+            # never guess codec-specific URLs or return its cover as media.
+            metadata = _metadata_note(html, canonical_url) or {}
+            data = normalize_note(note, fallback_video_url=metadata.get('video_url', ''))
+            data['title'] = data['title'] or metadata.get('title', '')
+            return data
         except (ValueError, TypeError, KeyError):
             pass
     return _metadata_note(html, canonical_url)

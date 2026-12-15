@@ -10,7 +10,7 @@ export function searchCharge(info, usdToCny) {
   const reported = typeof raw === 'number' ? raw : raw?.total;
   let usd = null;
   let status = 'unpriced';
-  if (info.provider === 'web') return { usd: 0, cny: 0, status: 'free' };
+  if (['web', 'xiaohongshu'].includes(info.provider)) return { usd: 0, cny: 0, status: 'free' };
   if (info.provider === 'exa') {
     if (typeof reported === 'number' && Number.isFinite(reported) && reported >= 0) {
       usd = reported;

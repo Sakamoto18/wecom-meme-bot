@@ -138,7 +138,8 @@ test('invalid structured Go answer uses official fallback inside the existing re
     }));
   const result = await answerKnowledgeQuestion({ question: '龙玉涛是谁', kind: 'persona', chatClient: chat });
   assert.equal(result.checked, true); assert.match(result.answer, /龙玉涛/);
-  assert.equal(go, 1); assert.equal(official, 2);
+  // The malformed draft must not divert the separate review call from Go.
+  assert.equal(go, 2); assert.equal(official, 2);
 });
 
 for (const fault of ['append', 'async-append', 'logger', 'summary', 'async-summary', 'feedback']) {

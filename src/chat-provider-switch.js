@@ -8,11 +8,17 @@ export const COMMANDCODE_MODEL = 'commandcode-cli/deepseek-v4.1-flash';
 export const COMMANDCODE_HTTP_MODEL = 'commandcode-http/deepseek-v4.1-flash';
 
 export function httpCooldownMs(error) {
-  const defaultMs = error.status === 429 ? 15 * 60_000 : error.status === 402 ? 60 * 60_000
-    : [401, 403].includes(error.status) ? 6 * 60 * 60_000 : 60_000;
-  const untilReset = Number(error.quotaResetAt) - Date.now();
-  return Math.max(1000, Math.min(35 * 86400_000,
-    (untilReset > 0 ? untilReset : 0) || Number(error.retryAfterMs) || defaultMs));
+  // A slow/invalid response is evidence about this request, not an account
+  // outage. In particular, 504 and output validation must not divert the
+  // rest of a reply's catalogue calls to the paid provider.
+  if (![401, 402, 403, 429].includes(error.status)) return 0;
+  const knownWindow = [402, 429].includes(error.status)
+    && ['five-hour', 'daily', 'weekly', 'monthly', 'local-daily'].includes(error.limitKind);
+  const untilReset = knownWindow ? Number(error.quotaResetAt) - Date.now() : 0;
+  if (Number.isFinite(untilReset) && untilReset > 0) return Math.max(1000, Math.min(35 * 86400_000, untilReset));
+  // Unknown rate limits and repaired credentials must get another chance
+  // promptly; an unverified Retry-After cannot lock Go out for hours.
+  return Math.max(1000, Math.min(60_000, Number(error.retryAfterMs) || 60_000));
 }
 
 // Capability decisions concern explicit protocol fields, never keywords in a
@@ -53,7 +59,6 @@ export class SwitchableChatClient {
     Object.assign(this, { official, trial, httpTrial, routeFile, systemPrompt, logger });
     this.logger = safeLogger(logger);
     this.httpCooldownUntil = 0;
-    this.httpProbeActive = false;
   }
   get isConfigured() { return this.official.isConfigured; }
   // Existing health and auxiliary DeepSeek routing continue to describe the
@@ -75,22 +80,22 @@ export class SwitchableChatClient {
       // Local adaptation/validation is not permission to spend on official.
       // Only a configured official route or an unavailable Go service falls back.
       if (unsupported) throw Object.assign(new ChatProviderError(`Go request cannot be represented: ${unsupported}`), { code: 'unsupported_local_request' });
-      const bypass = Date.now() < this.httpCooldownUntil ? 'cooldown' : this.httpProbeActive ? 'probe-active'
+      const bypass = Date.now() < this.httpCooldownUntil ? 'account-cooldown'
         : !this.httpTrial?.isConfigured ? 'not-configured' : '';
       if (bypass) {
-        this.logger.log?.(`[chat-provider] official source=${source} reason=${bypass}`);
+        this.logger.log?.(`[chat-provider] official source=${source} reason=${bypass}; at=${new Date().toISOString()}`);
         return this.official.complete(history, input, options);
       }
       const started = Date.now();
       const deadlineAt = Math.min(Number(options.deadlineAt) || Infinity, started + Number(options.timeoutMs ?? 60_000));
       const available = deadlineAt - started;
-      const reserve = Math.min(10_000, available * 0.35);
-      const probe = this.httpCooldownUntil > 0;
-      if (probe) this.httpProbeActive = true;
       let toolExecuted = false, callerHookFailed = false;
       try {
+        // Give Go the caller's full budget. The adapter owns concurrency and
+        // queues recovery requests too; another in-flight request is not a
+        // reason to send this one straight to official.
         const answer = await this.httpTrial.complete(history, input, { ...options, deadlineAt,
-          timeoutMs: Math.min(options.thinking?.type === 'enabled' ? 65_000 : 30_000, available - reserve),
+          timeoutMs: available,
           onBeforeUpstreamRequest: async info => {
             try { await options.onBeforeUpstreamRequest?.(info); } catch (error) { callerHookFailed = true; throw error; }
           },
@@ -100,26 +105,23 @@ export class SwitchableChatClient {
           ...(typeof options.onToolCall === 'function' ? { onToolCall: async call => {
             toolExecuted = true; return options.onToolCall(call);
           } } : {}) });
-        if (this.httpCooldownUntil <= started) this.httpCooldownUntil = 0;
+        if (this.httpCooldownUntil > 0 && this.httpCooldownUntil <= started) {
+          this.httpCooldownUntil = 0;
+          this.logger.log?.(`[chat-provider] Go recovered source=${source}; at=${new Date().toISOString()}`);
+        }
         return answer;
       } catch (error) {
         if (callerHookFailed || !(error instanceof ChatProviderError)) throw error;
         // Resume from the failed HTTP turn, preserving completed tools and
         // remaining budgets. Never replay a turn when no continuation exists.
-        // A local concurrency limit or a short caller deadline says nothing
-        // about account availability. Do not divert all later turns for it.
-        const localFailure = ['adapter_busy', 'request_timeout'].includes(error.code)
-          || (available <= 15_000 && ![401, 402, 403, 429].includes(error.status));
-        const cooldownMs = localFailure ? 0 : httpCooldownMs(error);
+        const cooldownMs = httpCooldownMs(error);
         if (cooldownMs) this.httpCooldownUntil = Math.max(this.httpCooldownUntil, Date.now() + cooldownMs);
         const remaining = deadlineAt - Date.now();
         const continuation = error[CHAT_CONTINUATION];
         if ((toolExecuted && !continuation) || remaining < 2000) throw error;
-        this.logger.warn?.(`[chat-provider] Go unavailable (${error.code || error.status || 'transport'}); official fallback; source=${source}; limit=${error.limitKind || 'none'}; cooldown=${Math.ceil(cooldownMs / 1000)}s`);
+        this.logger.warn?.(`[chat-provider] Go request failed (${error.code || error.status || 'transport'}); official fallback; source=${source}; limit=${error.limitKind || 'none'}; cooldown=${Math.ceil(cooldownMs / 1000)}s; at=${new Date().toISOString()}`);
         return this.official.complete(history, input, { ...options, deadlineAt, timeoutMs: remaining,
           ...(continuation ? { [CHAT_CONTINUATION]: continuation } : {}) });
-      } finally {
-        if (probe) this.httpProbeActive = false;
       }
     }
     if (this.route !== 'commandcode-trial' || !cliEligible(history, input,

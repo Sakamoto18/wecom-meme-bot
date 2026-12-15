@@ -4,6 +4,8 @@ import { CHARACTER_FOUNDATION } from './character-foundation.js';
 import { answerKnowledgeQuestion } from './knowledge-answer.js';
 import { LOCAL_MEANING_POLICY } from './knowledge-response-policy.js';
 import { createHash } from 'node:crypto';
+import { SEARCH_SOURCE_POLICY, searchSourceOptions } from './search-sources.js';
+import { xhsNoteIdentity } from './xhs-search.js';
 
 const clean = (v, n = 600) => String(v ?? '').replace(/\s+/gu, ' ').trim().slice(0, n);
 const DAY = 86_400_000;
@@ -34,7 +36,7 @@ fact/unclear提供用于核对正式实体、技能、版本、搭配等的查�
   }
 }
 
-const PLAN = `${RESEARCH_BOUNDARY} 你在持续调查一个未知网络梗。根据原问题、新线索、先前材料、审核缺口及失败记录，决定下一轮检索。不要只重复梗名，不要用模型记忆补结论。先网页检索，再找B站原作/解释/二创实例。用资料中发现的别名、人物、原句、机制调整查询；无新路可走也可以返回空查询等下一轮。只输出JSON：{"queries":["最多2个网页查询"],"videoQuery":"1个适合B站的具体查询","reason":"这一步要核实什么"}。已试过的查询不要原样重复；网络错误允许重试。`;
+const PLAN = `${RESEARCH_BOUNDARY} ${SEARCH_SOURCE_POLICY} 你在持续调查一个未知网络梗。根据原问题、新线索、先前材料、审核缺口及失败记录，决定下一轮检索。不要只重复梗名，不要用模型记忆补结论。先检索网页/小红书，再找B站原作/解释/二创实例。用资料中发现的别名、人物、原句、机制调整查询；无新路可走也可以返回空查询等下一轮。只输出JSON：{"queries":["最多2个查询"],"sources":["web","xiaohongshu"],"xhs_read_images":false,"xhs_include_comments":false,"videoQuery":"1个适合B站的具体查询","reason":"这一步要核实什么"}。已试过的查询不要原样重复；网络错误、此前来源未读或需要补读图片/评论时允许复用查询。`;
 const PICK_VIDEO = `${RESEARCH_BOUNDARY} 从候选B站视频中选最能解释当前梗、验证用户线索或学到接话方式的一个。优先直接二创/原素材/完整科普，不因标题相近乱选；以前看过且无必要复看的不选。只输出JSON：{"bvid":"候选中的BV号，没有合适就空","reason":"选择依据"}。`;
 const USE = `${RESEARCH_BOUNDARY} 只根据审核通过的核心含义、用法及材料，整理可复用的聊天接法。只输出JSON：{"aliases":["材料明确支持的别名"],"hooks":[{"text":"短句或改词结构","sourceId":1,"quote":"正文中逐字存在的短句依据"}],"scenarios":["适用场景"],"avoid":["不能硬套的情况"]}。最多3个接法，不编造原句、声音或事实。`;
 
@@ -108,7 +110,8 @@ export class MemeResearch {
       sources: state.sources, attempts: state.attempts.slice(-12), videos: state.videos, videoError: state.videoError || '' });
     const addSources = results => {
       for (const source of sourcesFrom(results, 20)) {
-        const index = state.sources.findIndex(s => s.url === source.url);
+        const index = state.sources.findIndex(s => s.url === source.url
+          || (xhsNoteIdentity(source.url) && xhsNoteIdentity(s.url) === xhsNoteIdentity(source.url)));
         if (index >= 0) {
           // A later excerpt must not replace the more informative watched record.
           if (!state.sources[index].researchObservation || source.researchObservation) {
@@ -128,16 +131,19 @@ export class MemeResearch {
     try {
       for (let round = 0; round < this.limits.rounds; round++) {
         const plan = await this.model(inputs(), PLAN, 'plan', 800);
+        const sourceOptions = searchSourceOptions(plan, ['web', 'xiaohongshu']);
+        const searchKey = fingerprint(sourceOptions);
         const queries = [...new Set((Array.isArray(plan.queries) ? plan.queries : []).map(q => clean(q, 180)).filter(Boolean))]
-          .filter(q => !state.attempts.some(a => a.query === q && !a.error)).slice(0, 2);
+          .filter(q => !state.attempts.some(a => a.query === q && a.searchKey === searchKey && !a.error && !a.partial)).slice(0, 2);
         // Claim queries before network I/O; interrupted attempts are retryable.
         for (const query of queries) {
-          const attempt = { query, at: this.now(), error: 'interrupted' };
+          const attempt = { query, searchKey, at: this.now(), error: 'interrupted' };
           state.attempts.push(attempt); state.attempts = state.attempts.slice(-30); persist();
           try {
             const result = await webSearch.search(task.topic, { query, mode: 'general',
-              semanticCandidates: true, forceRefresh: true, usageSource: 'meme-research-search' });
+              semanticCandidates: true, ...sourceOptions, usageSource: 'meme-research-search' });
             addSources([result]); attempt.error = ''; attempt.count = result.results?.length || 0;
+            attempt.partial = result.partial === true;
           } catch (e) { attempt.error = clean(e.message, 160); }
           persist();
         }

@@ -81,7 +81,11 @@ export async function searchWithSourceScope(webSearch, query, options, scope = {
   }
   let broad, broadError;
   if (!domains.length || !scoped?.resultCount || scope.crossCheck) {
-    try { broad = await webSearch.search(query, { ...options, includeDomains: [] }); }
+    // A broad web cross-check must not silently add an independent social
+    // source excluded by the caller's platform scope.
+    const broadOptions = domains.length && !matchesSearchDomains('https://www.xiaohongshu.com/', domains)
+      ? { ...options, sources: ['web'] } : options;
+    try { broad = await webSearch.search(query, { ...broadOptions, includeDomains: [] }); }
     catch (error) { broadError = error; }
   }
   if (!scoped && !broad) throw broadError || scopedError;

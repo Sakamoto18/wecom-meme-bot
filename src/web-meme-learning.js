@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { xhsNoteIdentity } from './xhs-search.js';
 
 const HELP = '用法：@机器人 /learn-meme 梗名；也可说“联网学习 XXX 这个梗”。会重新检索网页、审核证据并在当前会话返回报告；仅高置信结果入库。';
 const clean = (value, limit = 500) => String(value ?? '').replace(/[\u0000-\u001f\u007f]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, limit);
@@ -48,11 +49,18 @@ export function sourcesFrom(results, limit = 8) {
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue;
       url.hash = '';
       for (const key of [...url.searchParams.keys()]) if (/^(utm_|spm|from$)/iu.test(key)) url.searchParams.delete(key);
-      const body = clean(row.description, 2400);
+      if (row.contentSource === 'xiaohongshu-browser' && row.readStatus?.body !== 'read'
+        && !row.imageText?.length && !row.comments?.length) continue;
+      const body = clean(row.description, row.contentSource === 'xiaohongshu-browser' ? 5000 : 2400);
       const fingerprint = normalized(body);
-      if (body.length < 40 || urls.has(url.href) || bodies.has(fingerprint)) continue;
-      urls.add(url.href); bodies.add(fingerprint);
+      const noteId = xhsNoteIdentity(url.href);
+      const canonicalUrl = noteId ? `https://www.xiaohongshu.com/explore/${noteId}` : url.href;
+      if (body.length < 40 || urls.has(canonicalUrl) || bodies.has(fingerprint)) continue;
+      urls.add(canonicalUrl); bodies.add(fingerprint);
       sources.push({ id: sources.length + 1, url: url.href, title: clean(row.title, 140),
+        ...(noteId ? { canonicalUrl } : {}),
+        ...(row.contentSource ? { contentSource: row.contentSource } : {}),
+        ...(row.readStatus ? { readStatus: row.readStatus } : {}),
         domain: url.hostname.replace(/^www\./u, ''), text: body, ...(row.researchObservation === true ? { researchObservation: true } : {}) });
       if (sources.length === limit) return sources;
     } catch { /* An unusable search row cannot support a claim. */ }
@@ -147,6 +155,7 @@ export class WebMemeLearning {
       const queries = [`${term} 是什么梗 含义 出处`, `${term} 梗 用法 适用场景 来源`];
       const results = await Promise.allSettled(queries.map(query => this.webSearch.search(term, {
         query, mode: 'general', forceRefresh: true, usageSource: 'web-meme-learning-search',
+        semanticCandidates: true, sources: ['web', 'xiaohongshu'],
       })));
       const quotaError = results.find(r => r.status === 'rejected' && r.reason?.name === 'QqUsageLimitError');
       if (quotaError) throw quotaError.reason;

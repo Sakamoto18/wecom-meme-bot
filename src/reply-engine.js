@@ -94,17 +94,21 @@ import {
 } from './relative-time.js';
 import { buildStyleAnchorPrompt, selectStyleAnchors } from './style-anchors.js';
 import { buildTurnPlanPrompt, isConcretePlannerQuery, canAnswerFromLocalLanguage } from './reply-turn-planner.js';
+import { SEARCH_SOURCE_POLICY, searchSourceOptions } from './search-sources.js';
 
 const PURE_MENTION_FALLBACK = '叫我有事？';
 const WEB_SEARCH_TOOL = {
   type: 'function',
   function: {
     name: 'web_search',
-    description: '补充公开网页资料，用于事实过时、冷门知识或需要原帖/出处的情况。',
+    description: `补充公开网页和小红书笔记，用于事实过时、冷门知识或需要原帖/出处的情况。${SEARCH_SOURCE_POLICY}`,
     parameters: {
       type: 'object',
       properties: {
         query: { type: 'string', description: '具体检索词，保留专有名词和原句' },
+        sources: { type: 'array', items: { type: 'string', enum: ['web', 'xiaohongshu'] }, maxItems: 2 },
+        xhs_read_images: { type: 'boolean', description: '需要笔记图片文字时读取少量图片并本地 OCR' },
+        xhs_include_comments: { type: 'boolean', description: '需要社区用法时读取少量已加载评论' },
         mode: {
           type: 'string',
           enum: ['current', 'general', 'meme', 'longtu'],
@@ -1387,14 +1391,17 @@ async function generateConversationReplyDraft(options) {
     if (!webSearchToolsAvailable) return '本轮联网检索未启用，直接使用已有信息回答。';
     try {
       const scope = sourceScopeFromText(query);
+      const sourceOptions = { ...searchSourceOptions(toolArgs), query, semanticCandidates: true };
       const result = scope.includeDomains.length
         ? await searchWithSourceScope(webSearch, query, {
           mode,
           usageSource: 'web-search-tool',
+          ...sourceOptions,
         }, scope)
         : await webSearch.search(query, {
           mode,
           usageSource: 'web-search-tool',
+          ...sourceOptions,
         });
       if (!result?.context) return '检索没有返回可用证据。';
       return [
@@ -1924,7 +1931,10 @@ async function generateConversationReplyDraft(options) {
       const outcomes = await Promise.allSettled(tasks.map((task) => searchWithSourceScope(
         webSearch,
         task.query,
-        { mode: task.mode, usageSource: task.usageSource },
+        { mode: task.mode, usageSource: task.usageSource, query: task.query, semanticCandidates: true,
+          ...(task.usageSource === 'web-search-planner-fact' ? { sources: turnPlan?.search?.factSources } : {}),
+          xhsReadImages: turnPlan?.search?.xhsReadImages,
+          xhsIncludeComments: turnPlan?.search?.xhsIncludeComments },
         task.scope,
       )));
       const successes = outcomes.flatMap((outcome, index) => outcome.status === 'fulfilled'
@@ -1959,6 +1969,9 @@ async function generateConversationReplyDraft(options) {
         const searchOptions = {
           mode: turnPlan?.search?.freshness === 'current' || recentSearchHint ? 'current' : factSearchMode,
           usageSource: 'web-search-planner-fact',
+          query, semanticCandidates: true, sources: turnPlan?.search?.factSources,
+          xhsReadImages: turnPlan?.search?.xhsReadImages,
+          xhsIncludeComments: turnPlan?.search?.xhsIncludeComments,
         };
         return scope.includeDomains.length
           ? searchWithSourceScope(webSearch, query, searchOptions, scope)
@@ -1989,16 +2002,24 @@ async function generateConversationReplyDraft(options) {
   };
 
   const runCultureSearch = async () => {
+    const xhsOptions = { sources: ['xiaohongshu'], query: cultureQuery, mode: cultureSearchMode,
+      semanticCandidates: true, usageSource: 'web-search-culture-xiaohongshu',
+      xhsReadImages: turnPlan?.search?.xhsReadImages,
+      xhsIncludeComments: turnPlan?.search?.xhsIncludeComments };
+    const xhsSelected = turnPlan?.search?.cultureSources?.includes('xiaohongshu');
+    const webSelected = !turnPlan?.search?.cultureSources || turnPlan.search.cultureSources.includes('web');
     const tieba = useLongtuKnowledge && longtuRetrievalEnabled && longtuTiebaSearchEnabled;
     if (tieba) {
       const terms = (jevCulture.terms.length > 0 ? jevCulture.terms : [cultureQuery])
         .slice(0, Math.max(1, Number(longtuRetrievalMaxQueries) || 2));
-      const outcomes = await Promise.allSettled(terms.map((term) => webSearch.search(term, {
+      const tasks = (webSelected ? terms : []).map((term) => webSearch.search(term, {
         mode: 'longtu',
         query: `site:tieba.baidu.com ${term} 龙图 语境 含义`.slice(0, 180),
         includeDomains: ['tieba.baidu.com'],
         usageSource: 'web-search-culture-longtu-tieba',
-      })));
+      }));
+      if (xhsSelected) tasks.push(webSearch.search(cultureQuery, xhsOptions));
+      const outcomes = await Promise.allSettled(tasks);
       const successful = outcomes.filter((outcome) => outcome.status === 'fulfilled')
         .map((outcome) => outcome.value);
       const failed = outcomes.find((outcome) => outcome.status === 'rejected');
@@ -2024,12 +2045,14 @@ async function generateConversationReplyDraft(options) {
           usageSource: 'web-search-culture-lyric-wiki',
         },
       ];
-      const outcomes = await Promise.allSettled(sourceTasks.map((task) => searchWithSourceScope(
+      const tasks = (webSelected ? sourceTasks : []).map((task) => searchWithSourceScope(
         webSearch,
         task.query,
         { mode: 'meme', usageSource: task.usageSource },
         { includeDomains: task.domains, candidates: [], crossCheck: false },
-      )));
+      ));
+      if (xhsSelected) tasks.push(webSearch.search(cultureQuery, xhsOptions));
+      const outcomes = await Promise.allSettled(tasks);
       const successful = outcomes
         .filter((outcome) => outcome.status === 'fulfilled')
         .map((outcome) => outcome.value);
@@ -2046,6 +2069,10 @@ async function generateConversationReplyDraft(options) {
     const searchOptions = {
       mode: cultureSearchMode,
       usageSource: `web-search-culture-${cultureSearchMode}`,
+      query: cultureQuery, semanticCandidates: true,
+      sources: turnPlan?.search?.cultureSources,
+      xhsReadImages: turnPlan?.search?.xhsReadImages,
+      xhsIncludeComments: turnPlan?.search?.xhsIncludeComments,
     };
     const primary = scope.includeDomains.length
       ? searchWithSourceScope(webSearch, cultureQuery, searchOptions, scope)

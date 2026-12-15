@@ -9,6 +9,7 @@ import { MemeKnowledgeStore } from '../src/meme-knowledge.js';
 import { VideoLearningStore } from '../src/video-learning-store.js';
 import { VideoLearningCoordinator } from '../src/video-learning.js';
 import { validateWebMemeReview } from '../src/web-meme-learning.js';
+import { normalizeXhsSearchResults } from '../src/xhs-search.js';
 
 const bodies = [
   '这个测试梗由直播语音倒放产生，网友将空耳编成忍术并配上忍者图像进行二创，受到惊吓时可以用“吓我一跳我释放忍术”接话。',
@@ -20,6 +21,37 @@ const draft = { claims: [
   { kind: 'usage', text: '受惊时以释放忍术夸张接话。', evidence: [{ sourceId: 2, quote: bodies[1] }] },
 ], uncertainties: ['未核实具体原句声音对应'] };
 const review = { confidence: 'high', approvedClaims: [0, 1], independentSources: true };
+
+test('梗研究按模型选择补读小红书评论，复用原笔记身份和搜索缓存', async t => {
+  const f = fixture(t);
+  f.learner.searchVideos = null;
+  let round = 0;
+  const original = f.client.complete.bind(f.client);
+  f.client.complete = async (history, input, options) => {
+    if (options.usageSource.endsWith('-plan')) return JSON.stringify({ queries: ['测试梗 同一原句'],
+      sources: ['xiaohongshu'], xhs_include_comments: ++round > 1 });
+    if (options.usageSource.endsWith('-review')) return JSON.stringify({ confidence: 'low', approvedClaims: [] });
+    return original(history, input, options);
+  };
+  const requests = [];
+  f.webSearch.search = async (_term, options) => {
+    requests.push(options);
+    return { results: normalizeXhsSearchResults([{
+      noteId: 'abc123', url: `https://www.xiaohongshu.com/explore/abc123?xsec_token=fixture${requests.length}`,
+      title: '同一篇笔记', body: bodies[0],
+      comments: options.xhsIncludeComments ? [{ id: '1', text: '补读到的评论接法' }] : [],
+      readStatus: { body: 'read', comments: options.xhsIncludeComments ? 'sampled' : 'unread' },
+    }]) };
+  };
+  const result = await f.learner.run(f.task);
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(options => options.forceRefresh !== true));
+  assert.ok(requests.every(options => options.sources[0] === 'xiaohongshu'));
+  assert.equal(result.state.sources.length, 1);
+  assert.match(result.state.sources[0].text, /补读到的评论接法/);
+  assert.match(result.state.sources[0].url, /fixture2/);
+  assert.equal(result.state.sources[0].id, 1);
+});
 const quiet = { warn() {}, log() {} };
 function fixture(t) {
   const dir = mkdtempSync(path.join(tmpdir(), 'meme-research-'));

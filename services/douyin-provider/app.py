@@ -20,6 +20,7 @@ from browser_asr_worker import worker as asr_worker
 from profile_guard import acquire_profile
 from runtime_config import browser_options, data_path, douyin_profile_path
 from xhs_content import clean_author_name, is_note_url, normalize_note, parse_public_note
+from xhs_search import search_notes, SearchUnavailable
 from work_metadata import PAGE_DATA_SCRIPT, work_id, page_payloads, public_page_payloads, find_work, normalize_work, is_profile_url, ProfileShareError
 
 logger = logging.getLogger('uvicorn.error')
@@ -41,6 +42,7 @@ context_lock = asyncio.Lock()
 bilibili_context_lock = asyncio.Lock()
 xhs_context_lock = asyncio.Lock()
 xhs_resolve_slots = asyncio.BoundedSemaphore(2)
+xhs_search_slots = asyncio.BoundedSemaphore(1)
 # One full 35s resolve plus page cleanup must fit before a queued request fails.
 # HTTP clients allow 85s for queue + resolve + cleanup/transport overhead.
 QUEUE_TIMEOUT = 40
@@ -768,6 +770,37 @@ async def xhs_resolve(req: Req):
         removed = reason.startswith('content_removed')
         logger.warning('XHS resolve %s reason=%s', 'removed' if removed else 'failed', reason[:200])
         return {'status': 'failed', 'removed': removed, 'msg': reason[:300]}
+
+
+class XhsSearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=240)
+    limit: int = Field(default=3, ge=1, le=3)
+    include_comments: bool = False
+    read_images: bool = False
+
+
+@app.post('/xhs/search')
+async def xhs_search(req: XhsSearchRequest):
+    # A saturated background search must not queue ahead of group replies.
+    try:
+        await asyncio.wait_for(xhs_search_slots.acquire(), 0.2)
+    except TimeoutError:
+        return {'status': 'failed', 'code': 'busy'}
+    try:
+        async with asyncio.timeout(35):
+            ctx = await get_xhs_context()
+            return await search_notes(ctx, req.query.strip(), limit=req.limit,
+                                      include_comments=req.include_comments, read_images=req.read_images)
+    except SearchUnavailable as error:
+        return {'status': 'failed', 'code': error.code}
+    except TimeoutError:
+        return {'status': 'failed', 'code': 'timeout'}
+    except Exception:
+        # Do not log browser exceptions: they can contain signed URLs/session data.
+        logger.warning('XHS search unavailable')
+        return {'status': 'failed', 'code': 'unavailable'}
+    finally:
+        xhs_search_slots.release()
 
 
 # 作品被删或下架时，抖音整页只给一句提示。把这种情况和"我们没抓到"分开，

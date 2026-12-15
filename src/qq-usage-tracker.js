@@ -582,17 +582,20 @@ export class UsageTrackedWebSearch {
             'search-rate',
           );
         }
-        reservations.push(this.tracker.startSearchCall({
+        const reservationId = this.tracker.startSearchCall({
           source: options.usageSource,
           ...info,
-        }));
+        });
+        reservations.push({ requestId: info.requestId, reservationId });
         if (typeof originalOnBeforeUpstreamRequest === 'function') {
           originalOnBeforeUpstreamRequest(info);
         }
       },
       onUpstreamRequest: (info = {}) => {
         upstreamRequests += 1;
-        this.tracker.finishSearchCall(reservations.shift(), {
+        const index = reservations.findIndex(item => item.requestId === info.requestId);
+        const reservation = index >= 0 ? reservations.splice(index, 1)[0] : null;
+        this.tracker.finishSearchCall(reservation?.reservationId, {
           ...info,
         });
         if (typeof originalOnUpstreamRequest === 'function') {

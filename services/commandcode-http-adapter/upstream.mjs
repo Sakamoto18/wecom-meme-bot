@@ -2,7 +2,7 @@ import { HttpAdapterError, buildWireRequest, createCollector } from './protocol.
 
 export const UPSTREAM_URL = 'https://api.commandcode.ai/v1/generate';
 export async function requestUpstream({ body, apiKey, sessionId, workingDir, signal,
-  timeoutMs = 25_000, idleMs = 12_000, fetchImpl = globalThis.fetch, onUsage = () => {}, onMetrics = () => {} }) {
+  timeoutMs = 60_000, idleMs = 30_000, fetchImpl = globalThis.fetch, onUsage = () => {}, onMetrics = () => {} }) {
   const started = performance.now(), elapsed = () => Math.round(performance.now() - started);
   const metrics = { headersMs: null, firstEventMs: null, firstTextMs: null, durationMs: null, upstreamStatus: null, eventTypes: [] };
   const controller = new AbortController();

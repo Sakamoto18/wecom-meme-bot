@@ -828,6 +828,11 @@ export async function createQqRuntime() {
     exaApiKeys: process.env.WEB_SEARCH_EXA_API_KEYS?.trim() || process.env.EXA_API_KEYS,
     exaEndpoint: process.env.WEB_SEARCH_EXA_ENDPOINT,
     exaSearchType: process.env.WEB_SEARCH_EXA_TYPE,
+    xhsSearchEnabled: parseBoolean(process.env.XHS_SEARCH_ENABLED, true),
+    xhsSearchUrl: process.env.XHS_SEARCH_URL?.trim()
+      || (process.env.XHS_PROVIDER_URL?.trim()
+        ? new URL('/xhs/search', process.env.XHS_PROVIDER_URL.trim()).href : ''),
+    xhsSearchTimeoutMs: parsePositiveInteger(process.env.XHS_SEARCH_TIMEOUT_MS),
     timeoutMs: parsePositiveInteger(
       process.env.WEB_SEARCH_TIMEOUT_MS ?? process.env.LONGTU_WEB_SEARCH_TIMEOUT_MS,
     ),

@@ -1,6 +1,8 @@
 import { QUESTION_EVIDENCE_POLICY, evidenceScopedSearch, isEvidenceQueryAllowed, isImageRequestError } from './question-evidence.js';
 import { CHARACTER_FOUNDATION } from './character-foundation.js';
 import { createHash } from 'node:crypto';
+import { SEARCH_SOURCE_POLICY, searchSourceOptions } from './search-sources.js';
+import { xhsNoteIdentity } from './xhs-search.js';
 import { guardFinalReply } from './reply-expression.js';
 import { ChatProviderError } from './chat-client.js';
 import { replyLengthPrompt } from './reply-length.js';
@@ -54,8 +56,9 @@ export async function answerKnowledgeQuestion({ chatClient, webSearch, webSearch
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue;
       const text = clean(row.description || row.text || row.content || row.snippet, 6000);
       if (!text) continue;
-      const existing = material.find(s => s.url === url.href);
-      if (existing) { Object.assign(existing, { title: clean(row.title, 180), text }); continue; }
+      const existing = material.find(s => s.url === url.href
+        || (xhsNoteIdentity(url.href) && xhsNoteIdentity(s.url) === xhsNoteIdentity(url.href)));
+      if (existing) { Object.assign(existing, { url: url.href, title: clean(row.title, 180), text }); continue; }
       if (material.length >= 24) continue;
       material.push({ id: material.length + 1, url: url.href, title: clean(row.title, 180), text });
     }
@@ -81,6 +84,7 @@ export async function answerKnowledgeQuestion({ chatClient, webSearch, webSearch
     if (['persona', 'banter'].includes(kind)) { coverage = { sufficient: true }; break; }
     try {
       coverage = await model(context(),
+        `${SEARCH_SOURCE_POLICY} 输出同时给 sources、xhs_read_images、xhs_include_comments 字段。\n` +
         '判断资料是否能回答当前实际问题。输出JSON {"relevantSourceIds":[仍对实际对象或答案有用的来源ID，最多8个],"subjectQuote":"正文或引用/图片可见文字中逐字出现的对象/来源线索，保留限定词；会话身份字段不能填；无具体线索则空","domain":"原话或历史中明确的领域/游戏名，不猜","sufficient":boolean,"entity":"正式对象及歧义","missing":["影响答案的缺口"],"queries":["最多2条下一步检索词"],"needsUserInput":boolean,"clarification":"必须由用户确认的歧义，或空"}。needsUserInput仅在来源已证实多个真实候选却无法选定，或问题缺少只有用户掌握的必要条件时为true；仅搜索为空、不熟悉梗或不知道出处时为false，不能用让用户解释代替续查。无资料时先提取subjectQuote，不能把它改成你猜的正式名称；例如用户说新款小红而未给型号，subjectQuote只能是新款小红，不能填某个旧产品型号。后续查询禁止添加尚未由来源确认的正式名称或职阶，应先原昵称加领域查身份。原词无结果时去掉引号、尝试昵称的简称/缩写/同音写法，提供不同短查询；不能重发searched中的同一查询，也不能转去查你熟悉的老角色。必须先用来源核实用户原称呼与正式对象的对应关系，返回entityEvidence:[{sourceId,quote}]逐字证据；你自己生成的检索词或旧模型回答不能证明这层对应。只有某候选的资料但没有用户称呼与它的对应证据时，sufficient=false，先保留原称呼查身份，不能擅自换成记忆中熟悉的对象。昵称的限定词不可省略，不把不同职阶/版本角色混同。技能/装备/配队任务优先查角色Wiki正文、具体机制、攻略及适用条件，查询保留正式名称与用户需求。不要查昵称是不是独立网络梗。不需要该角色的专属推荐表：通用装备/礼装效果资料加上已证实角色机制已经可以推导建议；缺具体效果时针对装备/礼装查缺口，不反复搜角色梗义。可以根据已证实技能说明搭配理由，推导标为建议，不要求存在逐字回答整句的网页。未查到不等于不存在；先换正式名、别名或针对缺口的查询。已有答案不必继续查，基座可回答或纯玩笑也不必联网。',
         'coverage', 650);
     } catch (error) { preserveImageFailure(error); coverage = { sufficient: false, queries: fallbackQueries }; }
@@ -96,6 +100,7 @@ export async function answerKnowledgeQuestion({ chatClient, webSearch, webSearch
       searched.push(query);
       const attempt = { query, error: '' }; searchAttempts.push(attempt);
       try { return await webSearch.search(query, { query, mode: 'general', semanticCandidates: true,
+        ...searchSourceOptions(coverage, kind === 'meme' ? ['web', 'xiaohongshu'] : ['web']),
         usageSource: 'knowledge-followup-search' }); }
       catch (error) { attempt.error = clean(error.message, 160); throw error; }
     }));

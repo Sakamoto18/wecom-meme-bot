@@ -13,7 +13,7 @@ export function readSettings(file) {
   s.thinkingTimeoutMs ??= 60_000;
   if (!s.token || s.token.length < 32 || !s.evalToken || s.evalToken.length < 32 || s.token === s.evalToken) throw Error('Distinct local credentials are required');
   for (const key of ['ledger', 'credentialFile', 'evalCredentialFile', 'workDir']) if (!path.isAbsolute(s[key] || '')) throw Error(`Absolute ${key} required`);
-  for (const [key, min, max] of [['port', 1024, 65535], ['maxRequests', 0, 10000], ['productionMaxRequestsPerDay', 0, 10000], ['timeoutMs', 1000, 30000], ['thinkingTimeoutMs', 1000, 90000], ['idleMs', 1000, 15000], ['maxInflight', 1, 2]]) {
+  for (const [key, min, max] of [['port', 1024, 65535], ['maxRequests', 0, 10000], ['productionMaxRequestsPerDay', 0, 10000], ['timeoutMs', 1000, 90000], ['thinkingTimeoutMs', 1000, 90000], ['idleMs', 1000, 60000], ['maxInflight', 1, 2]]) {
     if (key === 'productionMaxRequestsPerDay' && s[key] === null) continue;
     if (!Number.isSafeInteger(s[key]) || s[key] < min || s[key] > max) throw Error(`Invalid ${key}`);
   }

@@ -48,7 +48,7 @@ test('具体客户端先计量，再组合路由，CLI 用量不会冒充官方�
   assert.deepEqual(rows.map(r => [r.source, r.model, r.input_tokens]), [['trial', 'commandcode-cli/deepseek-v4.1-flash', 100], ['fact', 'deepseek-flash', 100]]);
 });
 
-test('HTTP 通道完整接管文字、图片、思考和短超时；失败才补答且有冷却', async t => {
+test('HTTP 通道完整接管文字、图片、思考和短超时；普通失败只补答本次', async t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'http-route-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', validated: true }));
   const calls = []; let fail = false;
@@ -68,8 +68,11 @@ test('HTTP 通道完整接管文字、图片、思考和短超时；失败才补
   assert.equal(await client.complete([], 'text', { timeoutMs: 20000 }), 'official');
   assert.deepEqual(calls.map(c => c[0]), ['http', 'official']);
   assert.ok(calls[1][1].timeoutMs <= 20000);
+  assert.equal(client.httpCooldownUntil, 0);
   assert.equal(await client.complete([], 'next'), 'official');
-  assert.deepEqual(calls.map(c => c[0]), ['http', 'official', 'official']);
+  assert.deepEqual(calls.map(c => c[0]), ['http', 'official', 'http', 'official']);
+  fail = false;
+  assert.equal(await client.complete([], 'healthy again'), 'http');
 });
 
 test('大目录不截断资料，短超时和本地繁忙不把下一轮长请求切回官方', async t => {
@@ -81,7 +84,7 @@ test('大目录不截断资料，短超时和本地繁忙不把下一轮长请�
     httpTrial:{isConfigured:true,async complete(_h,input,o){seen.push({input,o});if(failure)throw failure;return 'go';}}});
   const catalogue='已核实完整知识'.repeat(13000);
   assert.equal(await client.complete([],catalogue,{timeoutMs:8000}),'go');
-  assert.equal(seen[0].input,catalogue);assert.ok(seen[0].o.timeoutMs<=6000&&seen[0].o.timeoutMs>3000);
+  assert.equal(seen[0].input,catalogue);assert.equal(seen[0].o.timeoutMs,8000);
   failure=new ChatProviderError('short timeout');
   assert.equal(await client.complete([],'short',{timeoutMs:8000}),'official');assert.equal(client.httpCooldownUntil,0);
   failure=Object.assign(new ChatProviderError('busy'),{status:503,code:'adapter_busy'});
@@ -165,7 +168,8 @@ test('Go 工具调用后限额，官方从已有结果续答，工具不重复�
       const go = url.includes(':8796/'), body = JSON.parse(options.body); seen.push(go ? 'go' : 'official');
       if (seen.length === 1) return Response.json({ model: body.model, usage: { prompt_tokens: 10, completion_tokens: 2 }, choices: [{ message: { content: '',
         tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"term":"蕾忍"}' } }] } }] });
-      if (go) return Response.json({ error: { code: 'upstream_http_429', message: 'quota' } }, { status: 429, headers: { 'Retry-After': '3600' } });
+      if (go) return Response.json({ error: { code: 'upstream_http_429', message: 'quota',
+        limit_kind: 'five-hour', quota_reset_at: Date.now() + 3600_000 } }, { status: 429, headers: { 'Retry-After': '3600' } });
       assert.equal(body.messages.filter(m => m.role === 'user').length, 1);
       assert.equal(body.messages.find(m => m.role === 'tool').content, 'verified-nonce-123');
       assert.ok(body.messages.some(m => m.role === 'system' && m.content.includes('龙玉涛')));
@@ -180,27 +184,30 @@ test('Go 工具调用后限额，官方从已有结果续答，工具不重复�
   assert.deepEqual(rows.map(r => [r.model, r.input_tokens]), [['commandcode-http/deepseek-v4.1-flash', 10], ['commandcode-http/deepseek-v4.1-flash', 0], ['deepseek-flash', 20]]);
 });
 
-test('限额冷却期间走官方，到期只有一个 Go 探测；给补答预留时间', async t => {
+test('未知限额只短暂冷却；恢复期间的并发请求也优先 Go', async t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'http-recover-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const routeFile = path.join(dir, 'route.json'); writeFileSync(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', userApprovedTrial: true }));
-  let fail = true, release, goCalls = 0, officialCalls = 0;
+  let fail = true, goCalls = 0, officialCalls = 0; const releases = [];
   const client = new SwitchableChatClient({ routeFile, logger: { warn() {} },
     official: { isConfigured: true, async complete() { officialCalls++; return 'official'; } },
     httpTrial: { isConfigured: true, async complete(_h, _u, options) {
-      goCalls++; assert.equal(options.timeoutMs, 30000);
+      goCalls++; assert.equal(options.timeoutMs, 60000);
       if (fail) throw Object.assign(new ChatProviderError('quota'), { status: 429 });
-      await new Promise(resolve => { release = resolve; }); return 'go';
+      await new Promise(resolve => { releases.push(resolve); }); return 'go';
     } } });
   assert.equal(await client.complete([], 'first'), 'official');
-  assert.ok(client.httpCooldownUntil - Date.now() > 890000);
+  assert.ok(client.httpCooldownUntil - Date.now() > 59000);
+  assert.ok(client.httpCooldownUntil - Date.now() <= 60000);
   assert.equal(await client.complete([], 'second'), 'official'); assert.equal(goCalls, 1);
   client.httpCooldownUntil = Date.now() - 1; fail = false;
   const probe = client.complete([], 'probe');
-  assert.equal(await client.complete([], 'concurrent'), 'official'); assert.equal(goCalls, 2);
-  release(); assert.equal(await probe, 'go'); assert.equal(client.httpCooldownUntil, 0);
-  assert.equal(officialCalls, 3);
-  assert.equal(httpCooldownMs({ status: 502 }), 60000);
-  assert.equal(httpCooldownMs({ status: 429, retryAfterMs: 7200000 }), 7200000);
+  const concurrent = client.complete([], 'concurrent');
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(goCalls, 3);
+  releases.forEach(release => release());
+  assert.deepEqual(await Promise.all([probe, concurrent]), ['go', 'go']); assert.equal(client.httpCooldownUntil, 0);
+  assert.equal(officialCalls, 2);
+  assert.equal(httpCooldownMs({ status: 502 }), 0);
+  assert.equal(httpCooldownMs({ status: 429, retryAfterMs: 7200000 }), 60000);
 });
 
 test('5 小时、7 天与月度限额都使用平台重置时间，到期下一次优先 Go', async t => {
