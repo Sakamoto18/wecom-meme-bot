@@ -18,7 +18,7 @@ import {
   rankComments,
 } from './video-comments.js';
 
-// Defaults from docs/VIDEO_MEME_LEARNING_PLAN.md §5.
+// Defaults from docs/VIDEO_BROWSER_LEARNING.md.
 export const VIDEO_LEARNING_LIMITS = Object.freeze({
   dailyTasks: 10,
   dailyMaterialSeconds: 30 * 60,
@@ -186,7 +186,7 @@ export class VideoLearningCoordinator {
     this.logger = options.logger ?? console;
     this.now = options.now ?? Date.now;
     this.groupMemory = options.groupMemory ?? null;
-    // Comment learning (docs/VIDEO_COMMENT_LEARNING_PLAN.md): on by default,
+    // Comment learning (docs/VIDEO_BROWSER_LEARNING.md): on by default,
     // never blocks video learning when B 站 refuses or times out.
     this.comments = {
       enabled: options.comments?.enabled !== false,

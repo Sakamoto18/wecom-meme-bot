@@ -503,10 +503,11 @@ export function buildImageSearchPlan(analysis) {
     for (const value of Array.isArray(item.searchQueries) ? item.searchQueries : []) {
       const query = compactText(value).slice(0, 220);
       if (!query || /https?:\/\/|data:image|成员-[a-f0-9]{6,12}|\b\d{7,}\b/iu.test(query)) continue;
-      const key = query.normalize('NFKC').toLowerCase();
+      const scope = buildSourceScope(item.sourceCandidates);
+      const key = JSON.stringify([query.normalize('NFKC').toLowerCase(), scope.includeDomains, scope.crossCheck]);
       if (seen.has(key)) continue;
       seen.add(key);
-      plans.push({ query, ...buildSourceScope(item.sourceCandidates) });
+      plans.push({ query, ...scope });
       if (plans.length === 3) return plans;
     }
   }

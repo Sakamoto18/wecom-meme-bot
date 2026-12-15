@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 // B 站 comment collection and analysis for video learning
-// (docs/VIDEO_COMMENT_LEARNING_PLAN.md). Comments are supporting evidence:
+// (docs/VIDEO_BROWSER_LEARNING.md). Comments are supporting evidence:
 // they show what viewers repeat and how they read the video, never facts.
 
 export const COMMENT_LIMITS = Object.freeze({

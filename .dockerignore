@@ -1,6 +1,10 @@
 .env
 .env.qq
 .git
+.build
+.venv*
+**/__pycache__
+**/*.pyc
 .backups
 .deploy-backups
 .deploy-staging

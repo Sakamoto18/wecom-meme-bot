@@ -1,5 +1,6 @@
 """Exercise the Bridge method against a CDN requiring a source Referer."""
 import ast
+import asyncio
 import base64
 import logging
 from pathlib import Path
@@ -25,7 +26,7 @@ class AvatarTests(unittest.IsolatedAsyncioTestCase):
             def get(self, url, **kwargs):
                 captured.update(kwargs)
                 return Response()
-        def render(message, cover, avatar):
+        def render(message, cover, avatar, preview_bytes=None):
             captured['avatar'] = avatar
             return b'card-png'
         # 真实的 signed_url 依赖 yarl；这里只关心请求头，用替身并记录调用，
@@ -35,7 +36,7 @@ class AvatarTests(unittest.IsolatedAsyncioTestCase):
         def fake_signed_url(value):
             wrapped.append(value)
             return value
-        namespace = {'aiohttp': SimpleNamespace(ClientTimeout=lambda **kwargs: kwargs),
+        namespace = {'asyncio': asyncio, 'aiohttp': SimpleNamespace(ClientTimeout=lambda **kwargs: kwargs),
                      'base64': base64, 'logger': logging.getLogger('test'),
                      'render_video_card': render, 'signed_url': fake_signed_url}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])), '<bridge>', 'exec'), namespace)

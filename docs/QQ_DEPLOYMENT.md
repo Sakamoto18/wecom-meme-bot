@@ -1,5 +1,7 @@
 # QQ 部署：AstrBot + NapCat
 
+卡片渲染依赖与升级步骤见 [简介图排版](video-share-card.md#排版与部署)；移除仓库字体后须先准备系统浏览器、Playwright 和离线 Emoji 资源。所有重启均先执行 [回复空闲保护](../AGENTS.md)。
+
 这条部署链路与企业微信完全独立：
 
 ```text

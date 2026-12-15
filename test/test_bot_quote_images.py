@@ -21,9 +21,12 @@ names = {
     '_remember_outbound_image', '_outbound_images_for_quote',
     '_cache_recent_images', '_recent_image_candidates',
     '_relation_import_key', '_relation_import_active', '_update_relation_import',
-    'on_qq_message',
+    'on_qq_message', '_handle_onebot_message', '_forward_needs_receipt', '_send_onebot_segments',
 }
 methods = [n for n in bridge.body if getattr(n, 'name', '') in names]
+codec_source = ast.parse((Path(__file__).resolve().parents[1] / 'astrbot_plugin_longtu_bridge/adapters/codec.py').read_text())
+codec = next(n for n in codec_source.body if isinstance(n, ast.ClassDef) and n.name == 'OneBotCodec')
+methods.extend(n for n in codec.body if getattr(n, 'name', '') == '_components_from_raw_message')
 for method in methods:
     if method.name == 'on_qq_message': method.decorator_list = []
 

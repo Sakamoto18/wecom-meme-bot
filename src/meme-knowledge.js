@@ -295,7 +295,7 @@ export class MemeKnowledgeStore {
       }
     }
     // Video learning stores lyrics, comment consensus, current events and
-    // reply hooks alongside the meaning (docs/VIDEO_COMMENT_LEARNING_PLAN.md §6.3).
+    // reply hooks alongside the meaning (docs/VIDEO_BROWSER_LEARNING.md).
     const knowledgeColumns = new Set(
       this.database.prepare('PRAGMA table_info(meme_knowledge)').all().map((row) => String(row.name)),
     );

@@ -2,47 +2,21 @@
 import io
 from datetime import datetime
 from functools import lru_cache
-from PIL import Image, ImageDraw, ImageFont, ImageOps
-from .video_card import card_font, ASSETS
+from PIL import Image, ImageOps
+from .card_text import SystemFont, TextDraw, encode_card, wrap_text
+from .video_card import ASSETS
 from .merchant_alert import BJ, daily_item
 
 
 def wrap(draw, value, font, width):
-    lines, line = [], ''
-    for c in str(value):
-        if c == '\n' or (line and draw.textlength(line + c, font=font) > width):
-            lines.append(line)
-            line = '' if c == '\n' else c
-        else:
-            line += c
-    if line:
-        lines.append(line)
-    return lines
+    return wrap_text(value, font, width)
 
 
-@lru_cache(maxsize=8)
-def shop_font(size):
-    # Match the reference page's Microsoft Yahei fallback on the Windows host.
-    try:
-        return ImageFont.truetype('C:/Windows/Fonts/msyh.ttc', size)
-    except OSError:
-        return card_font(size)
+shop_font = SystemFont
 
 
-@lru_cache(maxsize=4)
 def shop_title_font(size):
-    try:
-        return ImageFont.truetype('C:/Windows/Fonts/msyhbd.ttc', size)
-    except OSError:
-        pass
-    regular = card_font(size)
-    if regular.getname()[0] == 'Hiragino Sans GB':
-        # Use the bundled W6 face: synthetic outlines fill dense Chinese glyphs.
-        try:
-            return ImageFont.truetype(regular.path, size, index=2)
-        except OSError:
-            pass
-    return regular
+    return SystemFont(size, 700)
 
 
 @lru_cache(maxsize=16)
@@ -66,7 +40,7 @@ def render_merchant_card(snapshot, selected, icons, now):
         raise ValueError('Cannot render expired merchant stock')
     width, margin = 1080, 44
     ink, muted = '#302b24', '#68502e'
-    dummy = ImageDraw.Draw(Image.new('RGB', (1, 1)))
+    dummy = TextDraw(Image.new('RGB', (1, 1)))
     rows = []
     for index, item in enumerate(items):
         title = wrap(dummy, item['name'], shop_title_font(32), 610)
@@ -86,7 +60,7 @@ def render_merchant_card(snapshot, selected, icons, now):
     background = shop_asset('bg.jpg')
     scaled = background.resize((width, round(background.height * width / background.width)), Image.Resampling.LANCZOS)
     card.paste(scaled, (0, 0))
-    draw = ImageDraw.Draw(card)
+    draw = TextDraw(card)
     # The title is cropped from the user's game screenshot, preserving its
     # actual lettering. Decorative panels are the reference site's own assets.
     paste_asset(card, 'game-shop-title.png', (0, 8, 426, 124), crop=(128, 0, 554, 124))
@@ -146,6 +120,4 @@ def render_merchant_card(snapshot, selected, icons, now):
     generated = datetime.fromtimestamp(now, BJ)
     draw.rounded_rectangle((margin, y, width-margin, y+48), radius=16, fill='#292d2e')
     draw.text((margin+18, y+8), f'采集 {captured:%H:%M:%S} · 制图 {generated:%H:%M:%S} · 倒计时以制图时刻为准', font=shop_font(22), fill='#fffaee')
-    out = io.BytesIO()
-    card.save(out, format='PNG', optimize=True)
-    return out.getvalue()
+    return encode_card(card)

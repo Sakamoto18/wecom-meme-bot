@@ -1,0 +1,12 @@
+FROM soulter/astrbot:latest
+
+# Use the OS browser and its normal fallback fonts; no bundled application fonts.
+RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-noto-core \
+    && rm -rf /var/lib/apt/lists/*
+COPY astrbot_plugin_longtu_bridge/requirements.txt /tmp/card-requirements.txt
+RUN python -m pip install --no-cache-dir -r /tmp/card-requirements.txt
+COPY astrbot_plugin_longtu_bridge/card_text.py /tmp/card-setup/astrbot_plugin_longtu_bridge/card_text.py
+COPY scripts/prepare-card-renderer.py /tmp/card-setup/scripts/prepare-card-renderer.py
+ENV LONGTU_CARD_BROWSER_EXECUTABLE=/usr/bin/chromium \
+    LONGTU_CARD_EMOJI_DIRECTORY=/opt/longtu-cards/twemoji-15
+RUN python /tmp/card-setup/scripts/prepare-card-renderer.py && rm -rf /tmp/card-setup /tmp/card-requirements.txt

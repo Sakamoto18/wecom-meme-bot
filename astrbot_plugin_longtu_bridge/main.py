@@ -9,6 +9,8 @@ import random
 import re
 import time
 from zoneinfo import ZoneInfo
+from .adapters.codec import OneBotCodec
+from .card_text import close_renderer
 from .video_card import render_video_card
 from .usage_report_card import (exa_key_header, exa_key_lines, exa_key_note, render_usage_report,
                                channel_call_summary, model_channel_lines, commandcode_quota_lines)
@@ -1493,59 +1495,9 @@ class LongtuQqBridge(Star):
                 return text if preserve_whitespace else text.strip()
         return ""
 
-    @staticmethod
-    def _rich_segments_from_components(components: list) -> list[dict]:
-        result = []
-        for component in components or []:
-            component_type = str(getattr(component, "type", "") or "").lower()
-            if component_type == "video" or isinstance(component, getattr(Comp, "Video", ())):
-                url = str(getattr(component, "url", "") or getattr(component, "file", "") or "").strip()
-                if url.startswith(("http://", "https://")):
-                    result.append({"type": "video", "data": {"url": url}})
-                continue
-            if component_type not in {"json", "xml"} and not isinstance(
-                component,
-                (Comp.Json, getattr(Comp, "Xml", Comp.Json)),
-            ):
-                continue
-            data = getattr(component, "data", None)
-            if isinstance(data, (dict, str)) and len(str(data)) <= 256 * 1024:
-                item = {"type": component_type or "json", "data": data}
-                if item not in result:
-                    result.append(item)
-        return result
+    _rich_segments_from_components = staticmethod(OneBotCodec._rich_segments_from_components)
 
-    @classmethod
-    def _rich_segments(
-        cls,
-        event: AstrMessageEvent,
-        extra_components: list | None = None,
-    ) -> list[dict]:
-        """保留 OneBot json/xml 卡片原文；卡片正文通常不在 Plain 组件里。"""
-        raw_message = getattr(getattr(event, "message_obj", None), "raw_message", None)
-        segments = raw_message.get("message") if isinstance(raw_message, dict) else None
-        result = []
-        if isinstance(segments, list):
-            for segment in segments:
-                if not isinstance(segment, dict) or str(segment.get("type") or "").lower() not in {"json", "xml"}:
-                    continue
-                data = segment.get("data")
-                if not isinstance(data, dict):
-                    continue
-                # QQ 卡片的真实 jumpurl/qqdocurl 常位于 data/content 的更深层，
-                # 不能只保留少数展示字段，否则会把完整地址降级成标题里的“it…”。
-                if len(str(data)) <= 256 * 1024:
-                    result.append({"type": str(segment.get("type")).lower(), "data": data})
-        # AstrBot 4.x often converts OneBot JSON cards into Comp.Json before
-        # exposing the event. In that path raw_message can be empty. Quoted
-        # messages use the same component path after get_msg backfill.
-        for item in cls._rich_segments_from_components([
-            *(event.get_messages() or []),
-            *(extra_components or []),
-        ]):
-            if item not in result:
-                result.append(item)
-        return result[:8]
+    _rich_segments = classmethod(OneBotCodec._rich_segments.__func__)
 
     @staticmethod
     def _plain_component_text(components: list) -> str:
@@ -1793,63 +1745,7 @@ class LongtuQqBridge(Star):
                     result.append(Comp.Forward(id=ref['id']))
         return result
 
-    @staticmethod
-    def _components_from_raw_message(segments) -> list:
-        """把 OneBot get_msg 返回的原始消息段转换成 AstrBot 组件。"""
-        if not isinstance(segments, list):
-            return []
-        components = []
-        for segment in segments:
-            if not isinstance(segment, dict):
-                continue
-            segment_type = str(segment.get("type") or "").lower()
-            data = segment.get("data") if isinstance(segment.get("data"), dict) else {}
-            if segment_type == "forward":
-                forward_id = str(
-                    data.get("id") or data.get("message_id") or "",
-                ).strip()
-                if forward_id:
-                    components.append(Comp.Forward(id=forward_id))
-            elif segment_type == "reply":
-                reply_id = str(
-                    data.get("id") or data.get("message_id") or "",
-                ).strip()
-                if reply_id:
-                    components.append(Comp.Reply(id=reply_id))
-            elif segment_type == "image":
-                reference = str(
-                    data.get("url") or data.get("file") or data.get("file_id") or "",
-                ).strip()
-                if reference:
-                    image = Comp.Image(file=reference)
-                    # AstrBot 的 Image 组件通常不会暴露 OneBot 的 sub_type。
-                    # 暂存到组件上，后续只过滤我们发出的 QQ 龙图表情
-                    #（sub_type=1），普通分享卡/总结图仍可被视觉模型读取。
-                    for attribute, value in (
-                        ("_longtu_image_sub_type", data.get("sub_type")),
-                        ("_longtu_image_summary", data.get("summary")),
-                    ):
-                        if value is None or value == "":
-                            continue
-                        try:
-                            setattr(image, attribute, value)
-                        except Exception:
-                            # 某些 AstrBot 版本的组件模型禁止动态字段；
-                            # _quoted_message_chain 还会把原始 sub_type
-                            # 写到 Reply 上作为兜底。
-                            pass
-                    components.append(image)
-            elif segment_type == "text":
-                text = str(data.get("text") or "")
-                if text:
-                    components.append(Comp.Plain(text))
-            elif segment_type in {"json", "xml"}:
-                card = data.get("data") or data.get("content") or data
-                try:
-                    components.append(Comp.Json(card if isinstance(card, dict) else str(card)))
-                except Exception:
-                    logger.debug("引用卡片组件转换失败")
-        return components
+    _components_from_raw_message = staticmethod(OneBotCodec._components_from_raw_message)
 
     async def _quoted_message_chain(
         self,
@@ -2907,10 +2803,8 @@ class LongtuQqBridge(Star):
                         avatar_bytes = await response.read()
                 except Exception as error:
                     logger.warning(f"视频原作者头像下载失败：{type(error).__name__} status={getattr(error, 'status', None)}")
-            if preview_bytes is None:
-                png = render_video_card(message, cover_bytes, avatar_bytes)
-            else:
-                png = render_video_card(message, cover_bytes, avatar_bytes, preview_bytes=preview_bytes)
+            png = await asyncio.to_thread(render_video_card, message, cover_bytes, avatar_bytes,
+                                          preview_bytes=preview_bytes)
             logger.info(
                 f"视频分享卡片元数据：author={message.get('author') or ''} "
                 f"avatar={'yes' if avatar_bytes else 'no'} "
@@ -3357,6 +3251,24 @@ class LongtuQqBridge(Star):
             async for result in AdapterBridge.on_qq_message(self, event):
                 yield result
             return
+        async for result in self._handle_onebot_message(event):
+            yield result
+
+    def _forward_needs_receipt(self, response, gallery_mode):
+        return gallery_mode
+
+    async def _send_onebot_segments(self, event, segments):
+        call_action = getattr(getattr(event, 'bot', None), 'call_action', None)
+        if not callable(call_action):
+            raise RuntimeError("QQ Bot API 不支持 call_action")
+        private = event.is_private_chat()
+        return await call_action(
+            'send_private_msg' if private else 'send_group_msg',
+            **({'user_id': int(event.get_sender_id())} if private else {'group_id': int(event.get_group_id())}),
+            message=segments,
+        )
+
+    async def _handle_onebot_message(self, event: AstrMessageEvent):
         # OneBot normally does not echo this account's own outbound messages,
         # but some NapCat versions do. Never feed our own messages back into
         # the media pipeline.
@@ -3806,7 +3718,7 @@ class LongtuQqBridge(Star):
                     with contextlib.suppress(Exception):
                         await self._react_media_result(event, True)
                 return
-            if gallery_mode:
+            if self._forward_needs_receipt(response, gallery_mode):
                 # Partial or unconfirmed delivery is not success. Do not yield
                 # the whole gallery again: that duplicates confirmed images
                 # and RespondStage cannot report a reliable final receipt.
@@ -3839,16 +3751,8 @@ class LongtuQqBridge(Star):
                             logger.info(f"视频分享卡片：{'generated' if card else 'fallback'}")
                             if not card:
                                 return
-                            bot = getattr(event, "bot", None)
-                            call_action = getattr(bot, "call_action", None)
-                            private = event.is_private_chat()
-                            action = "send_private_msg" if private else "send_group_msg"
-                            destination = {"user_id": int(event.get_sender_id())} if private else {"group_id": int(event.get_group_id())}
-                            if not callable(call_action):
-                                raise RuntimeError("QQ Bot API 不支持 call_action")
-                            result = await call_action(
-                                action, **destination,
-                                message=[{"type": "image", "data": {"file": f"base64://{card}"}}],
+                            result = await self._send_onebot_segments(
+                                event, [{"type": "image", "data": {"file": f"base64://{card}"}}],
                             )
                             if isinstance(result, dict) and (result.get("status") == "failed" or result.get("retcode", 0) not in (0, None)):
                                 raise RuntimeError(f"QQ 图片接口返回失败：{result!r}")
@@ -3890,12 +3794,7 @@ class LongtuQqBridge(Star):
                                 segments = [{'type': 'text', 'data': {'text': notice}}]
                                 if source_id:
                                     segments.insert(0, {'type': 'reply', 'data': {'id': source_id}})
-                                await asyncio.wait_for(event.bot.call_action(
-                                    'send_private_msg' if event.is_private_chat() else 'send_group_msg',
-                                    **({'user_id': int(event.get_sender_id())} if event.is_private_chat()
-                                       else {'group_id': int(event.get_group_id())}),
-                                    message=segments,
-                                ), timeout=15)
+                                await asyncio.wait_for(self._send_onebot_segments(event, segments), timeout=15)
                     else:
                         await self._send_video_from_backend(event, video_message)
                     return
@@ -3923,3 +3822,4 @@ class LongtuQqBridge(Star):
             await self.session.close()
         if self.internal_send_runner:
             await self.internal_send_runner.cleanup()
+        await asyncio.to_thread(close_renderer)

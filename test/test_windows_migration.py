@@ -18,6 +18,7 @@ spec.loader.exec_module(restore_sqlite)
 
 
 class RuntimeConfigTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'POSIX filesystem path; Windows defaults are checked separately')
     def test_linux_keeps_container_defaults(self):
         with patch.object(runtime_config.sys, 'platform', 'linux'), patch.dict(os.environ, {}, clear=True):
             self.assertEqual(runtime_config.douyin_profile_path(), Path('/data/profile'))

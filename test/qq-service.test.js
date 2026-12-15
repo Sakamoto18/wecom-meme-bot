@@ -1222,6 +1222,29 @@ test('同群并发接龙只复读一次，不同群分别计数', async () => {
   assert.equal(calls.length, 0);
 });
 
+test('付费主动回复预算暂停时仍复读一次，并记录打断消息以允许下一轮', async () => {
+  const { service, calls } = createService();
+  let paidWork = 0;
+  service.usageTracker = {
+    runWithContext(_context, task) { return task(); }, recordRequest() {},
+    costControl: { enabled: true, async run() { return { ran: false, reason: 'daily-target' }; } },
+  };
+  service.activeReplyDecider = { async shouldReply() { paidWork++; return { reply: true }; } };
+  service.scheduleMemorySummary = () => { paidWork++; };
+  const base = { message_type: 'group', group_id: 'repeat-paused-budget', bot_user_id: 'bot',
+    observe_only: true, text: '这也太巧了' };
+  const send = (user_id, text = base.text) => service.handleMessage({ ...base, user_id, text });
+  assert.equal((await send('u1')).mode, 'observed');
+  assert.equal((await send('u1')).mode, 'observed');
+  assert.equal((await send('u2')).mode, 'repeat-reply');
+  assert.equal((await send('u3')).mode, 'observed');
+  await send('u3', '换个话题');
+  assert.equal((await send('u1')).mode, 'observed');
+  assert.equal((await send('u2')).mode, 'repeat-reply');
+  assert.equal(paidWork, 0);
+  assert.equal(calls.length, 0);
+});
+
 test('非复读的机器人回复仍然中断原轮次', async () => {
   const { service } = createService();
   const base = { group_id: 'repeat-interruption', observe_only: true, text: '？' };
@@ -5394,7 +5417,7 @@ test('月度节流暂停主动插话但保留旁观记忆，不影响被艾特�
   const lanes=[],observed=[];
   service.usageTracker={runWithContext(_context,fn){return fn();},recordRequest(){},
     costControl:{enabled:true,async run(lane){lanes.push(lane);return {ran:false,reason:'daily-target'};}}};
-  service.handleObservedMessage=async()=>assert.fail('主动插话已暂缓');
+  service.handleProactiveMessage=async()=>assert.fail('主动插话已暂缓');
   service.observeMessage=async(payload,message,options)=>{observed.push(options);return {mode:'observed',messages:[]};};
   const result=await service.handleMessage({message_type:'group',group_id:'cost-g',user_id:'member',bot_user_id:'bot',
     message_id:'cost-observe',text:'周末出门吃饭',observe_only:true});

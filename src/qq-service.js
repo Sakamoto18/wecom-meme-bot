@@ -4849,7 +4849,7 @@ export class QqBotService {
       // Keep the original message in group memory, but do not spend an LLM
       // call just to join an obvious repeat. The bridge marks this as an
       // active reply so it is sent without quoting the triggering message.
-      await this.observeMessage(payload, message);
+      await this.observeMessage(payload, message, { allowModelWork: false });
       return {
         mode: 'repeat-reply',
         messages: [{ type: 'text', text: repeat.text }],
@@ -4860,8 +4860,22 @@ export class QqBotService {
     // Once we have joined a repeat run, further copies are observations only,
     // even after the passive decision cooldown expires.
     if (this.repeatDetector?.hasHandledRun?.(payload)) {
-      return this.observeMessage(payload, message);
+      return this.observeMessage(payload, message, { allowModelWork: false });
     }
+    // Repeat detection is local and must see every observation, including
+    // messages which break a run while optional paid work is paused.
+    const task = () => this.handleProactiveMessage(payload, message, conversationContent,
+      { historicalContextImageCandidates, peerBotMessage });
+    if (this.usageTracker?.costControl?.enabled) {
+      const outcome = await this.usageTracker.costControl.run('proactive', task);
+      return outcome.ran ? outcome.value : this.observeMessage(payload, message, { allowModelWork: false });
+    }
+    return task();
+  }
+
+  async handleProactiveMessage(payload, message, conversationContent,
+    { historicalContextImageCandidates, peerBotMessage }) {
+    const conversationId = getConversationId(message);
     if (!this.activeReplyDecider) {
       return this.observeMessage(payload, message);
     }
@@ -6320,11 +6334,6 @@ export class QqBotService {
       }
     }
     if (payload.observeOnly) {
-      if (this.usageTracker?.costControl?.enabled) {
-        const outcome = await this.usageTracker.costControl.run('proactive',
-          () => this.handleObservedMessage(payload, message, conversationContent));
-        return outcome.ran ? outcome.value : this.observeMessage(payload, message, { allowModelWork: false });
-      }
       return this.handleObservedMessage(payload, message, conversationContent);
     }
 

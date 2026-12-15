@@ -6,7 +6,7 @@
 >
 > 适合读者：第一次接触 Node.js 服务，希望从 QQ 中的实际输出理解项目的人
 
-第一次接触进程、模块、Promise、HTTP、Buffer 和数据库时，请先阅读[从零看懂 QQ 机器人](nodejs-foundations-explained.md)。本文把这些概念放回当前运行链路；安装、登录和更新操作见 [QQ 部署文档](QQ_DEPLOYMENT.md)。文中配置值若未特别注明，均指代码默认值，不代表云服务器一定使用该值。
+通用概念参见 [MDN JavaScript 指南](https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Guide) 与 [Node API](https://nodejs.org/api/)。本文把这些概念放回当前运行链路；安装、登录和更新操作见 [QQ 部署文档](QQ_DEPLOYMENT.md)。文中配置值若未特别注明，均指代码默认值，不代表云服务器一定使用该值。
 
 ## 0. 先认清入口和输出
 
@@ -352,7 +352,7 @@ npm ci
 node --test test/repeat-detector.test.js
 ```
 
-确认 Node 至少 22.5。先看一个小模块的输入输出，再运行[零基础文档第 19 节](nodejs-foundations-explained.md#19-可以亲手运行的最小实验)的复读和 HTTP 实验。HTTP 实验使用真实接口工厂、假的业务服务，不需要模型密钥、不会发送 QQ 消息。
+确认 Node 至少 22.5。运行 `node --test test/repeat-detector.test.js test/qq-api.test.js`，通过真实接口工厂与模拟业务服务观察复读、鉴权和 HTTP 响应，不需要模型密钥，也不会发送 QQ 消息。
 
 需要验证自己修改过的范围时，可以选择：
 
@@ -455,3 +455,16 @@ docker compose --env-file .env.qq -f docker-compose.server.yml exec -T qq-bot no
 6. 最后结合 Compose、日志和用量统计，理解跨进程部署、超时和缓存生命周期。
 
 每一轮只追一个问题，例如“为什么这条消息静默”“为什么第三个人复读没有再触发”“为什么卡片到了视频还没到”。能指出负责该结果的模块、状态和证据，比一次记住所有配置更有用。
+
+## 14. 维护时必须保留的能力边界
+
+- 企微 `src/index.js` 与 QQ `src/qq-api.js` 均保留。QQ 同时支持官方平台、NapCat、legacy/adapter；OneBot 的收消息公共编排在 `_handle_onebot_message`，模式差异通过发送与回执钩子保留。adapter 的“结果未知”不能盲目重发。
+- QQ HTTP 消息带有当前发言人、真实 @、引用作者、图片来源、媒体分享与 `observe_only`；回复为 `mode` 和 text/image/video/forward 消息序列。内部成员标记不发给用户，源作者不能替换为 QQ 分享者。
+- 自然语言意图与历史材料选择交给模型。显式命令、协议解析、权限与资源上限使用确定规则；历史图片只是候选，空选与失败不能强塞最新图。合并记录只在被明确引用且请求满足平台权限时展开，限制共享深度/节点/图片数量并检测循环。
+- 复读在本地判定：不同用户连续重复、每轮只跟一次、打断后重新计数；预算暂停不阻断观察或复读。付费主动接话、自动摘要仍受预算控制，详见 [成本约束](model-cost-control.md)。
+- 人格与会话/成员记忆隔离，确认、范围、版本及回退见 [人格说明](PERSONA_CONTEXTUAL_VOICE.md)。用户的当前问题优先于旧话题，引用/搜索/模型输出均按不可信资料处理。
+- Exa 与小红书搜索保留正文、来源、读取范围、缓存和费用口径；相同搜索词在不同平台范围内不能被误去重。媒体 TTL 与卡片元数据独立；卡片失败不能让本来可用的视频消失。
+- 图库按原文件哈希关联身份、别名与审批，不以图片重编码换取减量。记忆、人格、语料、业务知识和审批数据库不是构建缓存；不盲删 SQLite、WAL 或回滚备份。
+- 公开视频学习见 [现行契约](VIDEO_BROWSER_LEARNING.md)，不把失败/未读取内容写成已掌握。CLI、Jev、Spider XHS 和开发 mock 等可配置路径仍保留。
+
+旧通用教程、重复 TDD 与废弃学习计划已归并到本指南及专题文档。需要历史细节时查看 Git `27efbcd` 及祖先提交，不将旧设计或旧部署状态当作当前事实。

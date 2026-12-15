@@ -10,6 +10,7 @@ import { ConversationStore } from '../src/conversation-store.js';
 import { SwitchableChatClient } from '../src/chat-provider-switch.js';
 import { normalizeTurnPlan } from '../src/reply-turn-planner.js';
 import { generateConversationReply } from '../src/reply-engine.js';
+import { unresolvedKnowledgeReply } from '../src/knowledge-response-policy.js';
 
 function createService(options) {
   return { service: new QqBotService({
@@ -25,14 +26,18 @@ test('群艾特经 Go 完成知识搜索后，QQ API 返回正文而不是统计
   const routeFile = path.join(dir, 'route.json');
   await writeFile(routeFile, JSON.stringify({ mode: 'commandcode-http-trial', userApprovedTrial: true }));
   for (const searchFails of [false, true]) {
-    let searches = 0, goCalls = 0;
+    let searches = 0;
+    const goCalls = [];
     const chatClient = new SwitchableChatClient({ routeFile,
       official: { isConfigured: true, model: 'deepseek-flash', async complete() { assert.fail('本例应走 Go'); } },
       httpTrial: { isConfigured: true, async complete(_history, _input, options) {
-        goCalls++;
+        goCalls.push(options.usageSource);
         if (options.usageSource === 'knowledge-coverage') return JSON.stringify({ sufficient: searches > 0, queries: ['测试角色 技能'] });
         if (options.usageSource === 'knowledge-review') return '{"supported":true}';
-        if (options.usageSource === 'knowledge-answer') return JSON.stringify({ answer: '测试角色有充能技能，装备可以优先补足启动。', sourceIds: [1] });
+        if (options.usageSource === 'knowledge-answer') return JSON.stringify({
+          answer: searchFails ? unresolvedKnowledgeReply() : '测试角色有充能技能，装备可以优先补足启动。',
+          sourceIds: searchFails ? [] : [1],
+        });
         assert.fail(`Unexpected source ${options.usageSource}`);
       } } });
     const { service } = createService({ chatClient, webSearchEnabled: true,
@@ -52,8 +57,13 @@ test('群艾特经 Go 完成知识搜索后，QQ API 返回正文而不是统计
       });
       const reply = await response.json();
       assert.equal(response.status, 200); assert.equal(reply.ok, true); assert.equal(reply.mode, 'grounded-knowledge');
-      assert.ok(reply.messages.some(m => m.type === 'text' && m.text.includes(searchFails ? '没有取到可核实的资料' : '充能技能')));
-      assert.equal(searches, 1); assert.equal(goCalls, 4);
+      const answer = reply.messages.filter(m => m.type === 'text').map(m => m.text).join('\n');
+      if (searchFails) {
+        assert.equal(answer, unresolvedKnowledgeReply());
+        assert.doesNotMatch(answer, /充能技能/);
+      } else assert.match(answer, /充能技能/);
+      assert.equal(searches, 1);
+      assert.deepEqual(goCalls, ['knowledge-coverage', 'knowledge-answer', 'knowledge-review']);
       assert.ok(logs.some(text => text.includes('QQ 联网检索')));
     } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
   }

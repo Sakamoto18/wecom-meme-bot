@@ -1,11 +1,11 @@
 """Paginated usage PNGs: cash estimates in CNY, Go account allowance in USD."""
-import io
 import math
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw
-from .video_card import card_font, draw_rich_text, text_width, text_clusters
+from .video_card import card_font, draw_rich_text
+from .card_text import fit_text, encode_card
 
 COLORS = ('#5379E7', '#27A987', '#9872DF', '#F1A343')
 INK = '#202C43'
@@ -45,13 +45,7 @@ def percent(numerator, denominator):
 
 
 def clipped(text, size, width):
-    font = card_font(size)
-    chunks = text_clusters(str(text).replace('\n', ' '))
-    if text_width(''.join(chunks), font) <= width:
-        return ''.join(chunks)
-    while chunks and text_width(''.join(chunks) + '…', font) > width:
-        chunks.pop()
-    return ''.join(chunks) + '…'
+    return fit_text(str(text).replace('\n', ' '), card_font(size), width)
 
 
 def usd(value):
@@ -503,7 +497,5 @@ def render_usage_report(report, names=None):
         for i, note in enumerate(notes):
             text(48, notes_top + i * 31, note, 19, MUTED, 1100)
         text(48, height - 41, '费用 CNY   ·   Go 套餐额度 USD   ·   用量按调用时段统计', 17, MUTED)
-        buffer = io.BytesIO()
-        image.save(buffer, format='PNG', optimize=True)
-        output.append(buffer.getvalue())
+        output.append(encode_card(image))
     return output

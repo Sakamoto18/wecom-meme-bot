@@ -7,7 +7,8 @@ test('QQ Bridge 先禁用默认 LLM，并在回复经过 RespondStage 后停止�
     new URL('../astrbot_plugin_longtu_bridge/main.py', import.meta.url),
     'utf8',
   );
-  const handlerStart = source.indexOf('async def on_qq_message');
+  assert.match(source, /async for result in self\._handle_onebot_message\(event\)/);
+  const handlerStart = source.indexOf('async def _handle_onebot_message');
   const handlerEnd = source.indexOf('\n    async def terminate', handlerStart);
   assert.notEqual(handlerStart, -1);
   assert.notEqual(handlerEnd, -1);
@@ -40,7 +41,7 @@ test('QQ Bridge 先禁用默认 LLM，并在回复经过 RespondStage 后停止�
   assert.match(source, /"\/usage-report"/);
   assert.match(source, /"\/learn-meme"/);
   assert.match(source, /"\/指令"/);
-  assert.match(source, /if raw_text == "\/指令":/);
+  assert.match(source, /if raw_text in \("\/指令", "\/远行商人"\):/);
   assert.match(source, /"\/persona"/);
   for (const command of ['/rel-import', '/rel-import-status', '/rel-import-end', '/rel-index-status']) {
     assert.ok(source.includes(`"${command}"`));
@@ -59,7 +60,7 @@ test('QQ Bridge 先禁用默认 LLM，并在回复经过 RespondStage 后停止�
   assert.match(source, /节流跳过复核/);
   assert.match(source, /estimatedSavedCostCny/);
   assert.match(source, /privateUsage/);
-  assert.match(source, /私聊用量：约/);
+  assert.match(source, /私聊 \/ 后台学习 \/ 未归属群：主模型已计价约/);
   assert.match(source, /MAX_FORWARD_DEPTH\s*=\s*3/);
   assert.match(source, /MAX_QUOTED_REPLY_DEPTH\s*=\s*3/);
   assert.match(source, /_forwarded_content/);
@@ -67,7 +68,9 @@ test('QQ Bridge 先禁用默认 LLM，并在回复经过 RespondStage 后停止�
   assert.match(handler, /"quoted_forward_image_base64s": quoted_forward_image_base64s/);
   assert.match(source, /action="get_msg"/);
   assert.match(source, /_quoted_message_chain/);
-  assert.match(source, /segment_type == "reply"/);
+  const codec = await readFile(new URL('../astrbot_plugin_longtu_bridge/adapters/codec.py', import.meta.url), 'utf8');
+  assert.match(source, /_components_from_raw_message = staticmethod\(OneBotCodec\._components_from_raw_message\)/);
+  assert.match(codec, /segment_type == "reply"/);
   assert.match(source, /depth \+ 1/);
   assert.match(handler, /quoted_text = self\._quoted_text\(quoted_chain\)/);
   assert.doesNotMatch(handler, /_quoted_text\(quoted_chain or components\)/);

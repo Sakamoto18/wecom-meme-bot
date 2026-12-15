@@ -121,7 +121,8 @@ for (const scenario of [
           if (options.usageSource === 'meme-research-assess') return JSON.stringify({ kind: 'meme', needsResearch: true, term: '测试梗' });
           calls.push(options);
           const messages = buildMessages(history, input, options);
-          assert.ok(messages.at(-2).content.endsWith(REPLY_EXPRESSION_PROMPT));
+          assert.equal(messages.at(-2).role, 'system');
+          assert.ok(messages.at(-2).content.includes(REPLY_EXPRESSION_PROMPT));
           return '（笑）你这点出息，*翻白眼*这就把你吓哭了？（内心OS：接住了）';
         } },
       });
@@ -160,7 +161,9 @@ test('纠错重写仍带最终表达约束并清理新生成的动作', async ()
     chatClient: { isConfigured: true, async complete(history, input, options) {
       if (options.usageSource === 'meme-research-assess') return JSON.stringify({ kind: 'meme', needsResearch: true, term: '测试梗' });
       calls.push(options);
-      assert.ok(buildMessages(history, input, options).at(-2).content.endsWith(REPLY_EXPRESSION_PROMPT));
+      const finalRules = buildMessages(history, input, options).at(-2);
+      assert.equal(finalRules.role, 'system');
+      assert.ok(finalRules.content.includes(REPLY_EXPRESSION_PROMPT));
       return calls.length === 1 ? oldAnswer : '（扶额）上传要看上行带宽，下载快不代表上传也快。';
     } },
   });

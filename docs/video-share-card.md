@@ -6,44 +6,44 @@ Xiaohongshu displays source topics there. An absent description/topic list leave
 the footer blank. The renderer measures text before allocating the canvas.
 
 Official wordmarks and their provenance are in
-astrbot_plugin_longtu_bridge/assets/logos/README.md. They are loaded locally;
-card generation does not request a favicon or use a screenshot.
+astrbot_plugin_longtu_bridge/assets/logos/README.md. Logo assets are loaded locally;
+we do not fetch favicons or crop platform screenshots.
 
-## 字符渲染对照（本地原型）
+## 排版与部署
 
-![简介图字符渲染对照：左侧为本机现有实现，右侧为浏览器排版样图](images/card-render-comparison.png)
+视频简介、用量报表、商人卡片共用 `card_text.py`。Pillow 画图片与图形，系统 Edge/Chrome/Chromium 用 `system-ui,sans-serif` 排整段文字、组合字符、换行与截断。每个插件进程复用一个后台线程、一个隐藏浏览器页面；所有网页网络请求被禁止，文本作为 textContent 写入。
 
-人工构造的抖音卡片样例，2026-12-15 在 macOS 上生成。左侧使用现有 Pillow 实现，右侧使用浏览器排版与系统字体回退，未加载仓库字体或下载字体。对比花体昵称、特殊符号和生僻字；这是待评审原型，尚未上线，Windows/Linux 和私用区字符兼容性仍待验证。
+不再携带或读取仓库字体，不对昵称做 NFKC 花体归一化。标准 Emoji 使用 Twemoji 15 SVG；旧版 Google 私用区旗帜/键帽编码按官方 emoji4unicode 表转成对应 Unicode。未分配私用字形没有通用呈现保证；普通异形字仍依赖操作系统实际字形覆盖。
 
-## Production paths
+安装前保留旧插件与依赖清单。原生部署在 AstrBot 的 Python 环境执行：
 
-The live Xiaohongshu provider is the host service on port 9000:
+```sh
+python -m pip install -r astrbot_plugin_longtu_bridge/requirements.txt
+python scripts/prepare-card-renderer.py
+```
 
-- systemd: spider-xhs-provider.service
-- live helper: /opt/Spider_XHS/page_content.py
-- repository source: services/spider-xhs/page_content.py
+Windows 使用 `C:\AstrBot\.venv\Scripts\python.exe` 和已安装 Edge。须在运行 AstrBot 的同一账户准备资源，或用 `LONGTU_CARD_EMOJI_DIRECTORY` 指向共享可读目录；可用 `LONGTU_CARD_BROWSER_EXECUTABLE` 指定浏览器。离线部署先准备两个固定版本 npm 归档，再传 `--archives DIR`；安装脚本核验 SHA512，运行不下载资源。
 
-Deploying only qq-bot or the optional spider-xhs Docker service does not update
-that helper. The original helper discarded note.user, causing all downstream
-author parsing attempts to receive no author fields. It now retains author,
-avatarUrl and tags along with the existing media data.
+Emoji 缓存默认 `~/.cache/longtu-cards/twemoji-15`，约 3.8 MiB，含 parser、压缩 SVG、manifest 和许可证。来源为 [@twemoji/api 15.0.3](https://www.npmjs.com/package/@twemoji/api/v/15.0.3)（MIT）和 [@twemoji/svg 15.0.0](https://www.npmjs.com/package/@twemoji/svg/v/15.0.0)（CC-BY 4.0，Twitter/Twemoji contributors）。禁止把缺失 Emoji 静默删除；资源缺失明确报错，卡片发送仍沿原有文本/视频降级规则。
 
-The Node service runs from /opt/longtu-qq-bot and is rebuilt via its qq-bot Compose
-service. The AstrBot plugin is mounted from that directory's
-astrbot_plugin_longtu_bridge folder. Deploy main.py, video_card.py and assets/logos
-together. Restart AstrBot after all files are present; do not recreate NapCat.
+`docker-compose.qq.yml` 构建 `deploy/qq/Dockerfile.astrbot`，安装系统 Chromium、标准系统字形、Playwright 和离线 Emoji。已有独立 AstrBot 容器（包括 `docker-compose.server.yml` 外部网络）须将它的镜像升级为同一 Dockerfile 构建的 `longtu-astrbot:local` 并保留原卷/网络/账户配置；仅重建 Node 服务不足以升级渲染器。浏览器依赖属于运行环境开销，不能把删除仓库字体的数字当成整体运行内存或镜像的下降。
 
-## Verification
+更新项目与实际 AstrBot 插件目录的全部 `.py`、requirements 和 assets/logos，再按 [空闲保护](../AGENTS.md) 重启 AstrBot；不要重启 NapCat。若回滚，恢复整套旧插件及原字体，不仅回滚 `video_card.py`。用量和商人卡片也依赖共享排版模块。
 
-- npm test
-- python3 -m unittest discover -s test -p 'test_*py'
-- scripts/verify-video-card.py invokes the deployed Bridge method directly with
-  live resolver JSON, fetches actual cover/avatar images, and writes a PNG.
-- Inspect both platforms' PNGs, then check the test group's OneBot image message
-  IDs. A generated log or successful file copy alone does not validate contents.
+## 显示样例与验证
 
-Media cache validity depends on the media TTL, not optional card metadata.
-Repeated shares across groups continue to reuse the resolved video/gallery.
+![字符对照，用户选择右侧浏览器排版](images/card-render-comparison.png)
+
+上图为 2026-12-15 macOS 原型；实际实现沿用右侧的浏览器排版。[Windows 实际渲染样图](images/card-render-windows.png) 使用人工构造昵称。Windows Edge 已检查三平台花体、组合音标、颜文字、生僻字、旗帜和肤色组合 Emoji，以及用量/商人卡片。一次验收连续生成五类图片只创建一个页面；首张冷启动约 17 秒，随后约 0.3～1 秒，取决于机器和内容。
+
+```sh
+npm run check && npm test
+python -m unittest test.test_card_text test.test_video_card test.test_usage_report_card test.test_merchant_alert
+```
+
+在安装 AstrBot 的 Python 环境运行完整 Bridge 测试，`LONGTU_BRIDGE_TEST_PLUGIN_ROOT` 指向隔离候选目录。`scripts/verify-video-card.py PLUGIN_DIR message.json result.png` 使用真实 Bridge 方法取封面并生成本地 PNG，不发送消息。测试默认用模拟数据，不调用付费模型、不发 QQ 验证消息。Linux 镜像仍需在有 Docker 的目标机验证构建及其实际字形覆盖。
+
+媒体缓存有效期依照媒体 TTL，不随可选卡片元数据变化；跨群分享继续复用解析结果。平台 logo 来源及许可见 `assets/logos/README.md`。
 
 ## Bilibili transfer
 

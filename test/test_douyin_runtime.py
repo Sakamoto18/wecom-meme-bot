@@ -24,6 +24,7 @@ guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
 
 
+@unittest.skipIf(os.name == 'nt', 'POSIX Chromium singleton symlinks; Windows locking is covered in test_windows_migration')
 class ProfileTests(unittest.TestCase):
     def test_stale_container_lock_removed_but_login_data_preserved(self):
         with tempfile.TemporaryDirectory() as d:

@@ -308,7 +308,8 @@ test('调度器恢复旧课程任务时也先检查新增，用户点播仍优�
   legacyProgress(f, { queue: [{ ...video(2), taskKey: old.taskKey }, video(3)] });
   const c = f.make();c.dailyVideos = 2;
   c.page = async () => ({ total: 301, videos: [video(100), video(1)] });
-  Object.assign(f.coordinator, { curriculum: c, curriculumRetry: { tick: async () => {} }, catchupDue: () => false });
+  Object.assign(f.coordinator, { curriculum: c, curriculumRetry: { tick: async () => {} }, catchupDue: () => false,
+    tickBackground: VideoLearningCoordinator.prototype.tickBackground });
   await VideoLearningCoordinator.prototype.tick.call(f.coordinator);
   assert.deepEqual(f.watched, [video(999).bvid, video(100).bvid, video(2).bvid]);
   assert.equal(f.store.getTask(old.taskKey).status, 'completed');

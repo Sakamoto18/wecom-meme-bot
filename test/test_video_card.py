@@ -7,9 +7,8 @@ from pathlib import Path
 from PIL import Image, ImageChops
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "astrbot_plugin_longtu_bridge"))
-from video_card import (render_video_card, card_footer, card_font, wrap_text,
-                        text_clusters, text_width, gallery_grid, is_emoji,
-                        emoji_tile, renderable_text)
+from astrbot_plugin_longtu_bridge.video_card import (render_video_card, card_footer, card_font, wrap_text,
+                        text_clusters, text_width, gallery_grid, renderable_text)
 
 
 def png(color, size):
@@ -19,28 +18,13 @@ def png(color, size):
 
 
 class CardTests(unittest.TestCase):
-    def test_small_bullets_are_text_and_emoji_keep_font_cell_padding(self):
-        self.assertFalse(is_emoji("▪️"))
-        self.assertFalse(is_emoji("▫️"))
-        tile = emoji_tile("🔥", 22)
-        bounds = tile.getbbox()
-        self.assertTrue(bounds[0] > 0 or bounds[1] > 0 or bounds[2] < tile.width or bounds[3] < tile.height)
+    def test_styled_letters_combining_marks_and_symbols_keep_original_text(self):
+        original = '𝓜𝓲𝓪 𝕭𝖎𝖑𝖎 ♡ ‧₊˚﹢⁺ A\u030a e\u0301 ᐠ( ᐛ )ᐟ'
+        self.assertEqual(renderable_text(original), original)
 
-    def test_private_use_emoji_uses_the_bundled_color_font(self):
-        # QQ native emoji commonly arrives as FE82C/FE82E-style private-use
-        # characters.  They must not go through the CJK font and become tofu.
-        private_emoji = "\U000fe82c"
-        self.assertTrue(is_emoji(private_emoji))
-        tile = emoji_tile(private_emoji, 22)
-        self.assertIsNotNone(tile)
-        self.assertIsNotNone(tile.getbbox())
-
-    def test_symbol_fallback_does_not_send_text_symbols_to_color_emoji(self):
-        # These characters occur in Douyin/Xiaohongshu titles and nicknames;
-        # treating the hollow heart as a color emoji produces a tofu square.
-        self.assertFalse(is_emoji("♡"))
-        self.assertEqual(renderable_text("﹢"), "+")
-        self.assertEqual(renderable_text("˚"), "°")
+    def test_legacy_emoji_encodings_use_equivalent_unicode_sequences(self):
+        self.assertEqual(renderable_text('\U000fe82c\U000fe82e\U000fe837'), '#️⃣1️⃣0️⃣')
+        self.assertEqual(renderable_text('\U000fe4ed'), '🇨🇳')
 
     def test_grid_preserves_order_and_only_last_cell_has_overflow(self):
         colors = [(20 * i, 40, 60) for i in range(9)]
@@ -156,11 +140,14 @@ class CardTests(unittest.TestCase):
         header = card.crop((0, 0, 580, 76))
         self.assertIsNone(ImageChops.difference(header, Image.new("RGB", header.size, "white")).getbbox())
 
-    def test_official_logos_are_horizontal_wordmarks(self):
-        from video_card import ASSETS, LOGOS
-        for name in LOGOS.values():
+    def test_official_logos_preserve_original_aspect_ratios(self):
+        from astrbot_plugin_longtu_bridge.video_card import ASSETS, LOGOS
+        for platform, name in LOGOS.items():
             with Image.open(ASSETS / "logos" / name) as logo:
-                self.assertGreater(logo.width / logo.height, 1.6)
+                if platform == 'douyin':
+                    self.assertEqual(logo.width, logo.height)
+                else:
+                    self.assertGreater(logo.width / logo.height, 1.6)
 
     def test_wrapping_respects_newlines_and_available_width(self):
         font = card_font(22)

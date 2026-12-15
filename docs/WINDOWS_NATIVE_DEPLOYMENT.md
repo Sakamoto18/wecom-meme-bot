@@ -1,5 +1,7 @@
 # Windows 原生部署与 Linux 并行保留
 
+卡片渲染依赖与升级步骤见 [简介图排版](video-share-card.md#排版与部署)；移除仓库字体后须先准备系统浏览器、Playwright 和离线 Emoji 资源。所有重启均先执行 [回复空闲保护](../AGENTS.md)。
+
 目标：Windows Server 2022 上的 **Windows QQ → NapCat Windows → AstrBot → Node QQ 后端**，媒体 Provider 使用 Windows Python + Edge。这里不使用 WSL、Docker Desktop、Linux 容器或嵌套虚拟化。
 
 Linux 继续使用 `docker-compose.server.yml` / `docker-compose.qq.yml` 和原 `.env.qq`。Windows 启动器只对自己的子进程覆盖本机地址与文件路径；人格、群聊学习、联网、缓存 TTL、用量和推送逻辑共用原有代码。`runtime_config.py` 在 Linux 继续默认 `/usr/bin/chromium`、`/data/profile` 和原有启动参数。

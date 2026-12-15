@@ -20,13 +20,11 @@ QQ 版支持既有人格对话、群聊旁观与主动接话、单轮复读、�
 
 ## 架构与 Node.js 学习文档
 
-如果你完全没有 Node.js 服务经验，按以下顺序阅读。学习文档已按 2026-09-18 的 QQ 实现整理：
+1. [架构与维护指南](docs/node-service-architecture-and-learning-guide.md)：消息链路、功能边界、离线验证与排障。
+2. [QQ Docker 部署](docs/QQ_DEPLOYMENT.md) / [Windows 原生部署](docs/WINDOWS_NATIVE_DEPLOYMENT.md)：安装、更新和回滚。
+3. [模型通道](docs/command-code-http-adapter.md)、[费用控制](docs/model-cost-control.md)、[卡片排版](docs/video-share-card.md)：当前运行约束。
 
-1. [从零看懂 QQ 机器人](docs/nodejs-foundations-explained.md)：从 QQ 输出理解 JS、Promise、HTTP、缓存和数据库，附不登录 QQ 的本地实验。
-2. [QQ 架构与学习指南](docs/node-service-architecture-and-learning-guide.md)：沿普通回复、视频、图文追踪代码，解释排队、500 MiB 限制、超时、发送回执和排障。
-3. [QQ 部署文档](docs/QQ_DEPLOYMENT.md)：配置、登录、容器更新及每日临时视频清理。
-
-完整的架构与功能边界参见 [Bot 整体实现 TDD](docs/bot-implementation-tdd.md)。
+通用 JavaScript/Node 概念参见 [MDN](https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Guide) 与 [Node 官方文档](https://nodejs.org/api/)。
 
 下面第 1～4 节保留企业微信的配置与启动步骤；搭建 QQ 请使用上面的 QQ 部署文档，不要填写企微凭证。
 
@@ -106,7 +104,7 @@ npm start
 
 ### 角色人格训练
 
-QQ 人格训练和普通群聊记忆分开保存。普通聊天、旁观记录、引用内容、图片 OCR 和联网摘要不会自动改写角色。明确发送“记住我的口癖：……”后，机器人只生成待确认草稿；回复“确认保存”才会生效。普通用户默认保存自己的专属口癖，管理员可以使用 `/persona global 规则` 训练全局人格。可用 `/persona preview` 查看待确认内容、`/persona list` 查看已确认配置、`/persona off` 停用当前范围、`/persona undo` 恢复历史版本。详细架构见 [角色人格训练 TDD](docs/persona-memory-tdd.md)。
+QQ 人格训练和普通群聊记忆分开保存。普通聊天、旁观记录、引用内容、图片 OCR 和联网摘要不会自动改写角色。明确发送“记住我的口癖：……”后，机器人只生成待确认草稿；回复“确认保存”才会生效。普通用户默认保存自己的专属口癖，管理员可以使用 `/persona global 规则` 训练全局人格。可用 `/persona preview` 查看待确认内容、`/persona list` 查看已确认配置、`/persona off` 停用当前范围、`/persona undo` 恢复历史版本。详细架构见 [人格配置与语境表达](docs/PERSONA_CONTEXTUAL_VOICE.md)。
 
 QQ 和企微的图库写入/删除只接受管理员的三个明确指令：`/add` 强制加入附图或引用图片，`/tag 关键词` 标记附图/引用图片（图片不在库时会先强制入库再标记），`/del` 引用删除或 `/del LT-XXXXXXXX` 按短 ID 删除。图片已在库时 `/add` 只会设为当前目标，不重复写入；刚刚 `/add` 的图片也可以在 15 分钟内直接 `/del`，误加图可立即回滚。自然语言“添加/强制添加/标记/删除”不再触发写操作；QQ 超级管理员另可使用 `/stop` 硬终止当前群的 Bot 对话，其他未列出的斜杠指令继续被拦截。关键词与图片是多对多关系：同一个关键词可以形成包含多张图的池，同一张图也可以加入多个关键词池；“发原神”等精确口令和普通对话中的“原神”都会从对应池按会话去重轮换。仓库内图片的文字标签来自 macOS Vision；Docker 运行时则使用本地 Tesseract 中文/英文 OCR，新图入库成功后自动识别表情包文字、写入场景标签并立即回查 SQLite。使用“标记列表”可查看数据库真实关键词池及每池图片数；引用图片发送“检查这张图”可查询是否入库及其全部手动标记；发送“检查标记原神”会显示该池的真实数量并轮换返回一张。每次标记成功前程序都会立即回查数据库，模型不能伪造成功提示。视觉复核、OCR、查重和图片定位都在本地完成，动态素材、软删除与关键词绑定保存在 `data/longtu-library/`。QQ 的权限、角色观察和身份钢印配置见 [QQ 部署文档](docs/QQ_DEPLOYMENT.md)。
 

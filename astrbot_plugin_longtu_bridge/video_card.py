@@ -1,196 +1,33 @@
 """Render platform metadata without mixing in the QQ sharer's identity."""
 import io
 import re
-import unicodedata
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 LOGOS = {"bilibili": "bilibili.png", "xiaohongshu": "xiaohongshu.png", "douyin": "douyin.png"}
 
-# QQ and several mobile clients encode their built-in emoji in the Unicode
-# private-use area.  The bundled Noto Color Emoji font contains the relevant
-# glyphs, but a normal CJK font does not; sending these characters through the
-# CJK renderer produces the square placeholders seen in share cards.
-PRIVATE_USE_EMOJI_RANGES = (
-    (0xFE4E5, 0xFE4EE),
-    (0xFE82C, 0xFE82C),
-    (0xFE82E, 0xFE837),
-)
-TEXT_SYMBOLS = {0x2661}
+try:
+    from .card_text import SystemFont, TextDraw, encode_card, fit_text, wrap_text, text_clusters, renderable_text
+except ImportError:  # Standalone image verification script.
+    from card_text import SystemFont, TextDraw, encode_card, fit_text, wrap_text, text_clusters, renderable_text
 
 
-@lru_cache(maxsize=4)
-def card_font(size):
-    for path in (ASSETS / "HiraginoSansGB.ttc",
-                 Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")):
-        try:
-            return ImageFont.truetype(str(path), size)
-        except OSError:
-            continue
-    raise RuntimeError("卡片中文字体缺失")
-
-
-@lru_cache(maxsize=1)
-def emoji_font():
-    return ImageFont.truetype(str(ASSETS / "NotoColorEmoji.ttf"), 109)
-
-
-@lru_cache(maxsize=16)
-def symbol_font(name, size):
-    """Load an open fallback font for symbols absent from the CJK face.
-
-    Pillow returns a perfectly valid bounding box for a missing glyph (the
-    tofu box), so selecting fallbacks by ``getbbox`` is not reliable.  These
-    faces are scoped to the Unicode blocks they cover and are only used for
-    the blocks where share titles commonly contain symbols or nickname
-    ornamentation.
-    """
-    paths = {
-        "sans": ASSETS / "NotoSans-Regular.ttf",
-        "symbols": ASSETS / "NotoSansSymbols2-Regular.ttf",
-        "canadian": ASSETS / "NotoSansCanadianAboriginal-Regular.ttf",
-    }
-    return ImageFont.truetype(str(paths[name]), size)
-
-
-def text_fallback_font(chunk, size, primary):
-    codepoints = [ord(char) for char in chunk if char not in "\ufe0e\ufe0f"]
-    if not codepoints:
-        return primary
-    if any(0x1400 <= cp <= 0x167F for cp in codepoints):
-        return symbol_font("canadian", size)
-    # Mathematical/compatibility punctuation such as ‧₊˚﹢⁺ is not present
-    # in the bundled Chinese face and otherwise becomes a square placeholder.
-    if any(0x0200 <= cp <= 0x02FF or 0x2000 <= cp <= 0x21FF or
-           0xFE00 <= cp <= 0xFEFF for cp in codepoints):
-        return symbol_font("sans", size)
-    # Dingbats, geometric symbols and text-presentation emoji use the
-    # monochrome Symbols 2 face. Color emoji continue through emoji_tile().
-    if any(0x25A0 <= cp <= 0x27BF or 0x2B00 <= cp <= 0x2BFF or
-           0x1F000 <= cp <= 0x1FAFF for cp in codepoints):
-        return symbol_font("symbols", size)
-    return primary
-
-
-def renderable_text(chunk):
-    """Use canonical compatibility forms when a source uses a private glyph.
-
-    Share providers frequently return full-width compatibility punctuation
-    such as U+FE62 (﹢).  It has no stable glyph in the small open fallback
-    fonts, while its NFKC form is the same visible plus sign.
-    """
-    normalized = unicodedata.normalize("NFKC", chunk)
-    # NFKC represents U+02DA as a space plus a combining ring. That
-    # combining sequence is not positioned consistently by Pillow, so keep
-    # the visible ring as a regular degree-sign glyph instead.
-    return normalized.replace(" \u030a", "\u00b0")
-
-
-def text_clusters(text):
-    """Keep emoji modifiers, flags and ZWJ sequences intact when wrapping."""
-    chunks = []
-    for char in str(text):
-        cp = ord(char)
-        regional = 0x1F1E6 <= cp <= 0x1F1FF
-        if chunks and chunks[-1] != "\n" and (
-            cp in (0xFE0F, 0xFE0E, 0x200D, 0x20E3)
-            or 0x1F3FB <= cp <= 0x1F3FF or 0xE0020 <= cp <= 0xE007F
-            or chunks[-1].endswith("\u200d")
-            or (regional and len(chunks[-1]) == 1 and 0x1F1E6 <= ord(chunks[-1]) <= 0x1F1FF)
-        ):
-            chunks[-1] += char
-        else:
-            chunks.append(char)
-    return chunks
-
-
-def is_emoji(chunk):
-    if "\ufe0e" in chunk or chunk.rstrip("\ufe0f") in ("▪", "▫"):
-        return False
-    if any(ord(char) in TEXT_SYMBOLS for char in chunk):
-        return False
-    return any(0x1F000 <= ord(c) <= 0x1FAFF or 0x2600 <= ord(c) <= 0x27BF
-               or ord(c) in (0xFE0F, 0x20E3, 0x231A, 0x231B, 0x23F0, 0x23F3)
-               or any(start <= ord(c) <= end for start, end in PRIVATE_USE_EMOJI_RANGES)
-               for c in chunk)
-
-
-@lru_cache(maxsize=256)
-def emoji_tile(chunk, size):
-    font = emoji_font()
-    bounds = font.getbbox(chunk)
-    tile = Image.new("RGBA", (max(1, bounds[2] - bounds[0]), max(1, bounds[3] - bounds[1])))
-    ImageDraw.Draw(tile).text((-bounds[0], -bounds[1]), chunk, font=font, embedded_color=True)
-    painted = tile.getbbox()
-    if not painted:
-        return None
-    # Scale the complete font cell, not its ink bounds. Cropping ink first
-    # enlarges tiny symbols into full-size blocks and distorts emoji proportions.
-    tile.thumbnail((size, size), Image.Resampling.LANCZOS)
-    return tile
+card_font = SystemFont
 
 
 def text_width(text, font):
-    return sum(font.size * 0.55 if c.rstrip("\ufe0f") in ("▪", "▫") else
-               font.size if is_emoji(c) else
-               text_fallback_font(renderable_text(c), font.size, font).getlength(renderable_text(c).rstrip("\ufe0f"))
-               for c in text_clusters(text))
+    return font.getlength(text)
 
 
 def draw_rich_text(card, xy, text, font, fill, max_width=None):
-    x, y = xy
-    draw = ImageDraw.Draw(card)
-    for chunk in text_clusters(text):
-        size = font.size
-        advance = text_width(chunk, font)
-        if max_width is not None and x + advance > xy[0] + max_width:
-            break
-        if chunk.rstrip("\ufe0f") in ("▪", "▫"):
-            # These geometric bullets are absent in some CJK fonts. Their
-            # small square shape is independent of platform emoji artwork.
-            edge = max(3, round(size * 0.25))
-            left, top = round(x + 2), round(y + size * 0.6)
-            draw.rectangle((left, top, left + edge - 1, top + edge - 1),
-                           fill=fill if chunk.startswith("▪") else None, outline=fill)
-        elif is_emoji(chunk):
-            tile = emoji_tile(chunk, size)
-            if tile:
-                card.paste(tile, (round(x + (size - tile.width) / 2), round(y + (size - tile.height) / 2 + 3)), tile)
-            else:
-                draw.text((x, y), chunk, font=font, fill=fill)
-        else:
-            rendered = renderable_text(chunk)
-            draw.text((x, y), rendered.rstrip("\ufe0f"),
-                      font=text_fallback_font(rendered, size, font), fill=fill)
-        x += advance
+    TextDraw(card).text(xy, text, font=font, fill=fill, max_width=max_width)
 
 
 def draw_author(card, author, font):
-    if text_width(author, font) > 490:
-        chunks = text_clusters(author)
-        while chunks and text_width("".join(chunks) + "…", font) > 490:
-            chunks.pop()
-        author = "".join(chunks) + "…"
-    draw_rich_text(card, (78, 26), author, font, "#333333")
-
-
-def wrap_text(text, font, width):
-    lines = []
-    for paragraph in str(text).split("\n"):
-        current, current_width = "", 0
-        for chunk in text_clusters(paragraph):
-            advance = text_width(chunk, font)
-            if current and current_width + advance > width:
-                lines.append(current.rstrip())
-                current, current_width = "", 0
-            current += chunk
-            current_width += advance
-        lines.append(current.rstrip())
-    return lines
+    draw_rich_text(card, (78, 26), fit_text(author, font, 490), font, "#333333")
 
 
 def card_footer(message):
@@ -245,8 +82,10 @@ def gallery_grid(previews, total, width=712):
                 pass
         if index == 8 and total > 9:
             tile = Image.blend(tile, Image.new("RGB", tile.size, "black"), 0.48)
-            ImageDraw.Draw(tile).text((cell / 2, cell / 2), f"+{total - 9}",
+            TextDraw(tile).text((cell / 2, cell / 2), f"+{total - 9}",
                                      font=card_font(48), fill="white", anchor="mm")
+        if tile.info.get('_card_text'):
+            tile = Image.open(io.BytesIO(encode_card(tile))).convert('RGB')
         grid.paste(tile, ((index % columns) * (cell + gap), (index // columns) * (cell + gap)))
     return grid
 
@@ -283,7 +122,7 @@ def render_video_card(message, cover_bytes=b"", avatar_bytes=b"", preview_bytes=
     # Fixed height previously clipped all footer text under portrait covers.
     height = footer_y + len(footer_lines) * 32 + padding
     card = Image.new("RGB", (width, height), "white")
-    draw = ImageDraw.Draw(card)
+    draw = TextDraw(card)
     author = str(message.get("author") or "").strip()
     if avatar_bytes:
         try:
@@ -327,6 +166,4 @@ def render_video_card(message, cover_bytes=b"", avatar_bytes=b"", preview_bytes=
         # conclusion retains its gray tone, making the two sections distinct.
         line_color = color if summary_started or not is_bilibili else "#000000"
         draw_rich_text(card, (padding, footer_y + i * 32), line, small, line_color)
-    output = io.BytesIO()
-    card.save(output, format="PNG", optimize=True)
-    return output.getvalue()
+    return encode_card(card)

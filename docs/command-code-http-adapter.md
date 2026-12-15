@@ -1,6 +1,6 @@
 # Command Code Go 直连 HTTP 适配
 
-2026-12-15 仓库修复（待部署）：模型调用统一优先 Command Code Go，包括思考、图片、检索选择、学习与正文。普通超时、网络或输出异常只允许当前调用在剩余预算内官方补答，下一条请求仍先走 Go。只有额度或鉴权错误可以共享冷却，确认耗尽的账户窗口按平台时间恢复；恢复期间的并发请求也进入 Go 队列。以下能力说明描述修复后的代码；生产仍在旧版，上传因执行环境限制被阻断。详见 [超时与恢复修复](audits/2026-12-15-go-request-recovery.md)。历史试用记录保留，不将过去失败改写为通过。
+2026-12-15 已部署 Go 优先与恢复修复（`50e26cf`）：模型调用统一优先 Command Code Go，包括思考、图片、检索选择、学习与正文。普通超时、网络或输出异常只允许当前调用在剩余预算内官方补答，下一条请求仍先走 Go。只有额度或鉴权错误可以共享冷却，确认耗尽的账户窗口按平台时间恢复；恢复期间的并发请求也进入 Go 队列。生产路由为 `commandcode-http-trial`。详见 [超时与恢复修复](audits/2026-12-15-go-request-recovery.md)。历史试用记录保留，不将过去失败改写为通过。
 
 ## 实现与调研依据
 
@@ -8,7 +8,7 @@
 
 协议核对了本地官方 `command-code@1.96.0`，以及 [cmdcode2api a93ee0d 的事件定义](https://github.com/peach0x33a/cmdcode2api/blob/a93ee0d03e222511af0ccf1cd4e2f1d358dc0d5b/internal/app/events.go) 与 [请求转换](https://github.com/peach0x33a/cmdcode2api/blob/a93ee0d03e222511af0ccf1cd4e2f1d358dc0d5b/internal/app/cc.go)。没有复制或运行该无独立 LICENSE 的项目代码，没有伪造设备指纹或轮换账户。
 
-正式支持范围及先前调研见 [代理方案调研](command-code-proxy-research.md)。当前直连是用户明确选择的非官方内部协议方案；一次通过不能证明长期稳定性。
+Go 套餐、官方 Provider API、CLI 和内部 HTTP 协议不是同一计费/支持接口。CLI 可选路径见 [CLI 说明](command-code-cli-trial.md)；ACP 与社区代理的历史调研保留在 Git `27efbcd`。当前直连是用户明确选择的非官方内部协议方案；一次通过不能证明长期稳定性。
 
 ## 能力与回退
 

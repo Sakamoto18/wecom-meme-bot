@@ -43,7 +43,10 @@ services:
       - longtu-qq
 
   astrbot:
-    image: soulter/astrbot:latest
+    image: longtu-astrbot:local
+    build:
+      context: .
+      dockerfile: deploy/qq/Dockerfile.astrbot
     container_name: longtu-astrbot
     restart: unless-stopped
     security_opt:
