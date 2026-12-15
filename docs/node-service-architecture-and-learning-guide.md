@@ -477,6 +477,6 @@ docker compose --env-file .env.qq -f docker-compose.server.yml exec -T qq-bot no
 - 人格与会话/成员记忆隔离，确认、范围、版本及回退见 [人格说明](PERSONA_CONTEXTUAL_VOICE.md)。用户的当前问题优先于旧话题，引用/搜索/模型输出均按不可信资料处理。
 - Exa 与小红书搜索保留正文、来源、读取范围、缓存和费用口径；相同搜索词在不同平台范围内不能被误去重。媒体 TTL 与卡片元数据独立；卡片失败不能让本来可用的视频消失。
 - 图库按原文件哈希关联身份、别名与审批，不以图片重编码换取减量。记忆、人格、语料、业务知识和审批数据库不是构建缓存；不盲删 SQLite、WAL 或回滚备份。
-- 公开视频学习见 [现行契约](VIDEO_BROWSER_LEARNING.md)，不把失败/未读取内容写成已掌握。CLI、Jev、Spider XHS 和开发 mock 等可配置路径仍保留。
+- 公开视频学习见 [现行契约](VIDEO_BROWSER_LEARNING.md)，不把失败/未读取内容写成已掌握。CLI、Spider XHS 和开发 mock 等可配置路径仍保留。
 
 旧通用教程、重复 TDD 与废弃学习计划已归并到本指南及专题文档。需要历史细节时查看 Git `27efbcd` 及祖先提交，不将旧设计或旧部署状态当作当前事实。

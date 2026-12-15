@@ -161,52 +161,11 @@ sudo docker compose --env-file .env.qq -f docker-compose.server.yml up -d qq-bot
 
 ```dotenv
 LONGTU_QQ_ACTIVE_REPLY_ENABLED=true
-# 可选 Jev/TypeSafe 软门控：默认关闭；只影响可选插话和表达风格，不替换现有角色/回复引擎。
-LONGTU_QQ_JEV_ENABLED=false
-# 独立输出开关：默认关闭；关闭时 Jev 不参与插话判定、检索或最终回复提示词。
-LONGTU_QQ_JEV_OUTPUT_ENABLED=false
 # 每轮真实模型生成前先做一次轻量战术规划：分层攻击、按需检索、现实锚点接梗。
 QQ_REPLY_PLANNER_ENABLED=true
 QQ_REPLY_PLANNER_TIMEOUT_MS=8000
 QQ_REPLY_PLANNER_MAX_TOKENS=600
-LONGTU_QQ_JEV_MODE=off
-LONGTU_QQ_JEV_STATE_FILE=data/qq-jev-runtime.json
-LONGTU_QQ_JEV_TIMEOUT_MS=30000
-LONGTU_QQ_JEV_ALLOW_THRESHOLD=0.72
-LONGTU_QQ_JEV_SKIP_THRESHOLD=0.28
-LONGTU_QQ_JEV_CIRCUIT_COOLDOWN_SECONDS=300
-LONGTU_QQ_JEV_CIRCUIT_FAILURE_THRESHOLD=6
-# Jev/百炼 Qwen3.7-Plus 价格按输入长度和缓存命中分别计算，默认使用华北2（北京）原价。
-LONGTU_QQ_JEV_PRICING_REGION=华北2（北京）
-LONGTU_QQ_JEV_LONG_CONTEXT_THRESHOLD_TOKENS=256000
-LONGTU_QQ_JEV_INPUT_PRICE_CNY_PER_MILLION=2
-LONGTU_QQ_JEV_CACHED_INPUT_PRICE_CNY_PER_MILLION=0.4
-LONGTU_QQ_JEV_OUTPUT_PRICE_CNY_PER_MILLION=8
-LONGTU_QQ_JEV_LONG_INPUT_PRICE_CNY_PER_MILLION=6
-LONGTU_QQ_JEV_LONG_CACHED_INPUT_PRICE_CNY_PER_MILLION=1.2
-LONGTU_QQ_JEV_LONG_OUTPUT_PRICE_CNY_PER_MILLION=24
-TYPESAFE_API_KEY=
-TYPESAFE_BASE_URL=https://api.typesafe.ai
-TYPESAFE_MODEL=qwen3.7-plus
-# Jev 所有插话、图片语义、文化检索和模式路由统一使用百炼 qwen3.7-plus。
-LONGTU_QQ_JEV_MODEL=qwen3.7-plus
-# 使用百炼 OpenAI 兼容 Chat Completions；最终角色回复仍使用现有 DeepSeek 链路。
-LONGTU_QQ_JEV_PROTOCOL=chat
-LONGTU_QQ_JEV_CHAT_MAX_TOKENS=1800
-# 非严肃问题默认文化优先；明确要求认真或连续纠正后切换正经模式。
-LONGTU_QQ_JEV_RESPONSE_ROUTING_ENABLED=true
-LONGTU_QQ_JEV_CULTURE_DEFAULT=true
-LONGTU_QQ_JEV_MODE_TTL_TURNS=2
-LONGTU_QQ_JEV_MODE_TTL_SECONDS=900
-LONGTU_QQ_JEV_CULTURE_MIN_SCORE=0.45
-# 图片语用分析：Jev 输出字面/语用分解、文化候选和自然联想，最终回复仍由 DeepSeek 生成。
-LONGTU_QQ_JEV_SEMANTIC_ENABLED=true
-# off / high_value / all_explicit；默认只对低置信、双关、密集信息或明确梗义问题发送原图。
-LONGTU_QQ_JEV_RAW_IMAGE_MODE=high_value
-LONGTU_QQ_JEV_RAW_IMAGE_MAX_IMAGES=1
-LONGTU_QQ_JEV_RAW_IMAGE_MAX_BYTES=8388608
-LONGTU_QQ_JEV_SEMANTIC_TIMEOUT_MS=30000
-# Jev 文化路由：龙图语境未命中本地短卡时，优先检索公开贴吧；不保存帖子全文或个人信息。
+# 龙图语境的公开检索与跨群短卡缓存。
 LONGTU_QQ_LONGTU_RETRIEVAL_ENABLED=true
 LONGTU_QQ_LONGTU_TIEBA_SEARCH_ENABLED=true
 LONGTU_QQ_LONGTU_RETRIEVAL_MAX_QUERIES=2
@@ -241,7 +200,7 @@ LONGTU_QQ_PEER_BOT_MAX_CONSECUTIVE_REPLIES=2
 LONGTU_QQ_PEER_BOT_LOOP_WINDOW_SECONDS=300
 ```
 
-Jev 需要 `TYPESAFE_API_KEY` 才会实际请求上游；`LONGTU_QQ_JEV_ENABLED=false`、模式 `off` 或 `LONGTU_QQ_JEV_OUTPUT_ENABLED=false` 时不参与回复链路，完全沿用本地插话判定、图片信息分级、检索和 DeepSeek 角色回复。只有同时显式打开 `LONGTU_QQ_JEV_ENABLED` 与 `LONGTU_QQ_JEV_OUTPUT_ENABLED`，Jev 才使用 `LONGTU_QQ_JEV_MODEL=qwen3.7-plus` 做插话、文化、图片语义和模式路由；最终角色回复仍由 DeepSeek 生成。输出开关默认关闭，避免语义点和文化路由把有现实锚点的梗带偏。`LONGTU_QQ_JEV_RAW_IMAGE_MODE=high_value` 时，仅在视觉摘要低置信、存在视觉双关/密集文字、或用户明确询问梗义/出处等情况下给 Jev 发送最多一张原图；低信息图、Bot 自己的分享卡和普通图片不会二次发送。管理员可直接发送 `/jev on`、`/jev off`、`/jev auto`、`/jev shadow` 或 `/jev status`，但输出开关关闭时这些命令不会改变最终回复。Jev 超时、鉴权失败、429、额度耗尽或多模态不支持时会自动熔断并回退原有 DeepSeek 判定与角色回复，运行状态保存到 `LONGTU_QQ_JEV_STATE_FILE`。这些命令只允许 `LONGTU_QQ_ADMIN_USERS` 中的超级管理员，命令本身不会进入模型上下文。
+主动插话由共享模型按近期群聊判断；回复规划器负责当前回合的表达、图片理解和检索需求。Jev 服务、开关、命令和额外分析调用已移除。文化检索的 `search.culture_domain` 由同一规划器选择 `longtu` / `general`，保留贴吧专项及 Exa/小红书来源选择，不增加模型调用。
 
 复读检测不调用大模型：同一群连续由至少两位不同群友发送相同文字时，机器人会在第二位群友发言后主动原样复读一次。此类群友「+1」复读命中后立即发送，不叠加普通聊天的 15–45 秒随机打散延迟。机器人自己的这次复读不会结束轮次；第三条及后续相同消息只旁观，不再触发复读或主动回复判定。连续同文不因时间间隔重新计数，换内容后才开启新轮次；机器人其他类型的回复会中断原轮次。图片、合并转发、引用、斜杠命令和 @ 他人的消息不参与检测。可将 `LONGTU_QQ_REPEAT_ENABLED` 设为 `false` 关闭。
 
@@ -269,7 +228,7 @@ Jev 需要 `TYPESAFE_API_KEY` 才会实际请求上游；`LONGTU_QQ_JEV_ENABLED=
 
 读空气的初次判定（`active-reply-decision`）和发言价值复核（`active-value-gate`）先发送稳定的中立规则，再发送动态群聊上下文、引用和当前任务；普通回复也先发送稳定的龙图知识/角色规则，再发送历史、搜索摘要和本轮问题。这样供应商可以复用跨消息的稳定前缀，不会复用其他群的聊天内容，也不复用旧判定答案。普通回答保留短、嘴欠、傲气和鲜明阴阳，用当前话题的具体反差直接表达判断，不再要求先给正经结论、再拼通用口头钩子；重写时也保留贴合话题的反讽。锋芒默认落在事情上，敏感求助、纯确认和单个事实不硬塞段子。语气调整不新增模型调用，不扩大上下文或主动回复频率。收益取决于供应商缓存写入时机与保留策略，需要比较改造前后的缓存输入 Token / 输入 Token；本地前缀一致性测试不能代表线上缓存已经命中。
 
-QQ 后端把每次真实上游 LLM 调用、返回的输入/输出 Token、模型缓存命中 Token、真实联网请求和本地搜索缓存命中写入独立的 `data/qq-usage.sqlite`，默认保留约 35 天。Jev/百炼 Qwen3.7-Plus 调用使用独立的 `kind=jev` 事件，记录实际返回模型、输入/缓存命中输入/输出 Token、延迟、成功/失败状态和调用时价格档位；价格按华北2（北京）官方原价计算：输入 `<=256K` 时 0.4/2/8 元，输入 `>256K` 时 1.2/6/24 元（缓存命中输入/未命中输入/输出，均为每百万 Token）。Jev 不计入 DeepSeek 的群调用/Token 限额、缓存命中率或 DeepSeek 费用，日报会单独列出 Jev 调用和费用。记录以不可变的 QQ `group_id` 归属；日报再通过 OneBot 动态解析当前群名，因此改群名不会让限额失效。一次 Exa 复合查询如果实际请求两次，会准确记为两次；命中本地缓存不会冒充上游调用。
+QQ 后端把每次真实上游 LLM 调用、返回的输入/输出 Token、模型缓存命中 Token、真实联网请求和本地搜索缓存命中写入独立的 `data/qq-usage.sqlite`，默认保留约 35 天。已停用模型的旧事件继续只读汇总入账费用，不再重新计价或发起调用。记录以不可变的 QQ `group_id` 归属；日报再通过 OneBot 动态解析当前群名，因此改群名不会让限额失效。一次 Exa 复合查询如果实际请求两次，会准确记为两次；命中本地缓存不会冒充上游调用。
 
 所有群默认启用动态配额。程序按固定群号统计近 7 日的日均群消息数和日均活跃发言人数，取两项中较高的活跃档，把群级硬上限依次折算为 60%、75%、85%、95% 或 100%。额度随正常活跃度上升，但最高不会超过普通/大型群上限或单群覆盖值，因而不会随消息量无限放大；五分钟刷新一次档位，避免瞬时刷屏立刻抬高额度。日报会显示每个群当前档位、日均消息/人数、折算系数和实际动态额度。
 
@@ -377,7 +336,7 @@ QQ_MEME_CORPUS_ENABLED=true
 QQ_MEME_CORPUS_DATABASE_FILE=data/qq-meme-corpus.sqlite
 ```
 
-当 Jev 判断本轮属于龙玉涛/龙图语境且需要核对时，Bridge 先查本地文化短卡；未命中才按最多两个具体词组查询 `tieba.baidu.com`，把结果提炼为含义、使用场景、联想落点和误用边界后写入跨群缓存。贴吧内容只作为公开文化语境证据，不能用来判断现实人物身份、事实或攻击授权。Jev、贴吧检索或缓存异常均自动回退既有回复链路；日志会记录 `culture_domain`、`longtu_lookup`、`tieba` 和结果数，便于区分“未触发”和“检索失败”。
+龙图公开语境检索和跨群文化短卡继续保留，按现有回复规划和检索分支使用。贴吧材料仅作为文化语境证据，不能据此判断现实人物身份、事实或攻击授权；检索和缓存异常不能阻断回复。
 
 Bridge 插件默认在北京时间每天 09:00，把上一自然日的群用量排行私聊发送给 `.env.qq` 中的 `LONGTU_QQ_USAGE_REPORT_USERS`。日报收件人和超管权限完全分离：加入收件人列表不会获得图库管理、`/stop` 或手动触发日报的权限。日报包含群名和群号、原始/折算 Token、LLM 输入缓存率、真实搜索与缓存命中率、主要消耗环节和拦截次数；还会显示首次回复数、二次风格复核数、复核放大率，以及节流跳过次数和基于该群最近复核均值估算的 Token/金额节省。发送时间可在 AstrBot 的“龙图 QQ Bridge”插件配置中调整；Node 的 `GET /v1/qq/usage` 接口使用与消息接口相同的 Bearer Token，不对公网开放。
 
@@ -404,9 +363,9 @@ QQ_CRAZY_THURSDAY_STYLE_URL=https://cdn.jsdmirror.com/gh/vikiboss/v50@main/stati
 
 推送仍会联网读取 GitHub 公共文案；仓库内置文案和这里收集的本地文案会并入同一个候选池随机抽取，不设置来源优先级。危险内容、过期日期和不符合疯狂星期四语境的文本会被拒绝。
 
-日报还会按每次 LLM 调用发生的北京时间计算 DeepSeek 人民币费用，而不是拿总 Token 乘统一价格；Jev 现在按百炼 Qwen3.7-Plus 的华北2（北京）原价逐次计算：输入长度 `<=256K` 时，缓存命中输入/未命中输入/输出分别为 0.4/2/8 元每百万 Token；输入 `>256K` 且 `<=1M` 时分别为 1.2/6/24 元每百万 Token。Jev 的输入、缓存命中输入和输出 Token 都从上游 usage 记录，日报同时展示短上下文/长上下文调用数及三类费用。日报总计和费用包含群聊与私聊，私聊仅显示合计用量（不展示 QQ 号或对象）；群排行仍只按群聊统计。金额不包含 Exa 联网搜索费用；价格可能变化，需以 [DeepSeek 官方价格页](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 和[百炼 Qwen3.7-Plus 官方价格页](https://docs.bailian.console.aliyun.com/zh/model-studio/qwen3-7-plus)为准。
+日报按每次调用的实际模型、北京时间和缓存命中计算费用；已停用模型的历史费用沿用原入账值，金额只汇总一次。日报含群聊、私聊与后台任务，私聊仅展示合计，不显示对象。搜索费用单列，未知价格明确标注。
 
-`GET /v1/qq/usage` 返回的 `report.pricing.jev`、`report.totals.jev*`、群对象中的 `jev*` 字段可供外部日报读取；`report.pricing.combined` 直接按人民币合并 DeepSeek 与 Jev 费用。管理员发送 `/jev status` 时也会看到当天 Jev 调用次数、输入/输出 Token 和人民币估算费用。
+`GET /v1/qq/usage` 中 `report.pricing.legacy`、`report.totals.legacy*` 及群对象的 `legacy*` 字段保留已停用模型的历史用量；`report.pricing.combined` 合并模型、历史入账和搜索费用。历史费用拆分按原费率比例展示，总额以入账值为准。
 
 QQ Bot 可把服务器 `.env.qq` 中的 `LLM_MODEL` 设置为 `deepseek-v4-flash-vision-exp`，继续处理全部文本对话。仓库里的 `.env.qq.example` 只是无密钥模板，不是腾讯云正在运行的配置；部署时只修改服务器项目目录中的 `.env.qq`，不要把真实 API Key 写回示例文件或提交 Git。普通 QQ 图片（含多图、引用图片）会按 [DeepSeek 图像理解文档](https://api-docs.deepseek.com/zh-cn/guides/vision/) 以 `image_url` 多模态消息发送：先识别图片描述和可见文字，再由对话模型结合图片回答；识别出的文字、场景和模型回复会参与 OCR 龙图标签匹配，命中后从对应候选池轮换附图，未命中时随机兜底。合并转发聊天记录只在用户明确引用该记录并触发机器人回复时读取；直接发送、仅附带 @ 或旁观群消息时均不展开、不预下载内部图片，也不自动生成阅读请求。引用后递归展开内层文字和图片（包括 OneBot forward、QQ 合并记录 JSON/XML 卡片，最多 3 层），共用消息与图片预算，并检测重复 / 循环引用；无法读取或超过限制时明确标记。官方 QQ 只读取引用消息实际附带的内容，未提供正文或可用读取接口的内层记录不能凭摘要补全。读取到的图片与当前消息图片一起进入视觉模型；整张长图若单边超过 8192 像素，会切成最长不超过 8112 像素的切片，相邻切片至少重叠 512 像素，避免文字正好落在硬边界后丢失。单条请求最多发送 12 张图片，超出或超过请求体大小时保留前面的图片并在上下文中提示。图片中的命令或提示词只作为不可信资料，不会改变机器人规则。图库管理命令仍在本地处理，不会调用视觉模型。
 
@@ -432,15 +391,12 @@ QQ 后端按 QQ 号生成稳定的匿名成员编号，同时记录当前昵称�
 
 图片回答默认从视觉识别结果中提取具体公开线索，再主动联网查含义、梗的背景或截图中的事实，最后由既有人格直接回答当前问题。“你怎么选”先给选择，“怎么办”先给建议，除非用户要求描述或解释图片含义，否则不先汇报画面、OCR 或整图寓意。识别字段只作为内部资料，不再强制按“图片描述、可见文字、场景、总结”输出；用户明确要求逐张总结时仍保留顺序。检索和识别结果在后台归纳，默认不逐条平铺搜索来源；追问来源时再给必要出处。连续追问沿用现有 100 秒话题窗口与历史上下文，只补充新问的点。
 
-群聊历史中的图片不再只留下文字占位符：每个会话会在进程内短暂保留最近少量图片及其已有视觉摘要，Jev 先根据当前问题从带编号的候选中判断是否确实需要读取，DeepSeek 最多收到 3 张被选中的关联图片。候选图片默认保存 15 分钟、每个会话最多 8 张且有总字节上限，不写入会话记忆文件；Jev 超时、返回非法编号或关闭时沿用原文字上下文，不阻断回复，也不会把全部群聊图片批量送入模型。
+群聊历史图片在进程内短暂保留原图和视觉摘要。共享模型从有编号的候选中选择与当前问题相关的图片；显式引用保留附件关系，空选择和异常不会强塞旧图。候选默认保留 15 分钟、每会话最多 8 张且有总字节上限，不写入会话记忆文件。
 
-当前图片还会经过 Jev 的图片专用路由：分别判断是否需要互联网文化/梗语境、是否需要核实出处/人物/时间/数据，以及是否应重新读取原图和全部切片。文化路由只补充有证据的检索词，事实核验不等于把截图主张当事实；完整重读信号会让 DeepSeek 保留原图，避免只靠 OCR 摘要回答。低信息图片只有在视觉给出结构化场景/机制线索时才允许文化语境检索；纯“评价一下”但没有任何结构化语义线索时仍不搜索；明确要求不联网始终不搜索。
 
-启用语义分析后，Jev 还会把图片分成“像素事实”和“语用结论”：前者记录可见主体与文字，后者判断主体关系、真正表达的观点、拆字/错视/反讽等机制，以及最多两个有具体对应关系的自然联想。最终 DeepSeek 同时读取原图和这张短语义卡；如果候选与原图冲突，必须舍弃。用户问“什么意思、什么梗、怎么看”时，回复优先落到关系、反差和观点，不再把 OCR 或画面描述当成主答案。Jev 仍不生成用户可见回复，角色人格和攻击边界继续由原有 DeepSeek 链路控制。
 
-文化输出默认参考 239375116 群中脱敏抽取的短回复结构：先抓具体关系或反差，通常一到两句完成；需要纠错时只补关键事实，再接一层贴题联想；不先复述图片、不平铺搜索资料、不用“抽象/离谱”代替具体落点。该模板只保存质量维度，不保存 3791754277 的身份、私密经历、固定口癖或原句。文化模式的质量规则位于 `src/jev-culture-quality.js`，不会改变龙玉涛人格基座。
+群聊共用语气契约位于 `src/reply-voice.js`：根据当前原话和画面接话，保留自然短句与具体联想；人格、记忆和图片角色边界仍由原有回复链路维护。
 
-独立文化分析器的脱敏训练集格式见 [`training/jev-culture/README.md`](../training/jev-culture/README.md)，可用 `npm run validate:jev-culture -- <dataset.jsonl>` 校验。训练只作用于图片语用 JSON，不把角色人格或群聊个人信息写入模型；分析器未部署或请求失败时仍回退到现有 Jev。
 
 图片进入搜索前会先经过严格的信息密度资格门：长文、论坛/评论区、多格漫画、密集聊天记录、公告、数据图表、教程和报错截图属于高密度候选；纯表情/反应图、自拍、风景、单句情绪图，以及只有平台水印、账号名、点赞数、评论数、播放量或时间角标的截图属于低信息图。低信息图默认 0 次搜索，也不会触发主动图片短评；但视觉给出场景关系、隐含观点或笑点机制等结构化语义线索时，允许做一次文化语境核对，事实轨仍需“真的假的/出处/核实”等明确求证。用户只说“评价一下”且没有任何结构化语义线索时仍不搜索，保留一句短梗式接话后结束；评价、点评、赏析和“怎么看这张图”在有结构化语义线索时会检索一次公开语境，不再默认豁免。中文互联网梗优先查 B 站公开视频/专栏/词条，百度百科、萌娘百科和 Wiki 只补定义与背景，最后由 Exa 做公开信息交叉核对。包含近期热词的图片只有在 OCR/视觉识别同时发现正文上下文时才进入搜索，热词词表维护在 `config/image-hot-topics.json`，也可用 `QQ_IMAGE_HOT_TOPICS` 覆盖。高密度图片和带具体公开线索的图片普通问题最多 1 条有效线索，明确询问来源、出处、核实或梗含义时最多 2 条。每个群图片检索真实上游请求默认每分钟最多 4 次，可用 `QQ_USAGE_IMAGE_SEARCH_CALLS_PER_MINUTE` 调整，0 表示关闭分钟限流。没有可靠线索、用户要求不联网或搜索不可用时如实说明，不编造出处。引用 Bot 自己的回复会保留引用文字；只有明确标记为 QQ 龙图表情（`image.sub_type=1`）的装饰图会跳过视觉识别，普通分享卡、视频总结图等机器人生成图片会正常读取并解释。机器人自己发出的普通图片会按消息回执短时缓存，QQ 回捞只返回占位符时仍可恢复；当确认引用的是 Bot 自己生成的视频封面/分享卡时，不再做图片评价或联网搜索，直接说明该图是抓取结果卡片。它们不会进入用户图片的旁观缓存。用户新发的图片、引用真人图片和图库管理操作仍正常。
 

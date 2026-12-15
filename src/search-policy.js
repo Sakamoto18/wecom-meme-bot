@@ -65,11 +65,6 @@ export function classifySearchPolicy(options = {}) {
     && LOW_INFORMATION_IMAGE_PATTERN.test(imagePolicy);
   const explicitImageSearch = options.explicitImageSearch === true
     || EXPLICIT_VERIFICATION_PATTERN.test(content);
-  const jevCultureLookupNeeded = Number(options.cultureLookupNeeded) || 0;
-  const jevLongtuLookupNeeded = Number(options.longtuLookupNeeded) || 0;
-  const jevFactLookupNeeded = Number(options.factLookupNeeded) || 0;
-  const jevTimeSensitive = Number(options.timeSensitive) || 0;
-  const unknownConcept = options.unknownConcept === true;
   const semanticImageSearch = options.semanticImageSearch === true;
   const plannerSearch = options.plannerPlan?.search && typeof options.plannerPlan.search === 'object'
     ? options.plannerPlan.search : {};
@@ -98,15 +93,14 @@ export function classifySearchPolicy(options = {}) {
   const highConfidenceCulture = HIGH_CONFIDENCE_CULTURE_PATTERN.test(content);
   const lyricMemeTemplate = options.lyricTemplateMode === true
     || LYRIC_MEME_TEMPLATE_PATTERN.test(content);
-  const jevCultureEligible = !imageSearch && jevCultureLookupNeeded >= 0.4;
   const cultureEligible = semanticImageSearch
     || (!imageSearch
       && (plannerCultureRequested || longtuTopic || memeTopic || highConfidenceCulture
-        || jevCultureEligible || unknownConcept || lyricMemeTemplate));
+        || lyricMemeTemplate));
   // Asking for a meme's source/原帖 is both a cultural lookup and a factual
   // verification request. Keep the two rails independent so one does not
-  // silently suppress the other. JEV's own fact/time signals join the union so
-  // a plain “现在最新版本是多少” does not depend on the lexical regex alone.
+  // silently suppress the other. The semantic planner above owns explicit
+  // model decisions; these fallback rules apply only without a turn plan.
   const textFactEligible = (
     currentFacts
     || plannerFactRequested
@@ -116,12 +110,6 @@ export function classifySearchPolicy(options = {}) {
     || memeEventLink
     || technicalRuleRequested
     || verificationRequested
-    || jevFactLookupNeeded >= 0.45
-    || jevTimeSensitive >= 0.5
-    // A bare policy call may only have the unknown-concept flag; in the full
-    // reply route a strong culture score owns this lookup and must stay on the
-    // wiki/culture rail rather than launching a second generic fact search.
-    || (unknownConcept && jevCultureLookupNeeded < 0.4 && jevLongtuLookupNeeded < 0.4)
   );
   const factEligible = !imageSearch && textFactEligible;
 
@@ -197,7 +185,7 @@ export function classifySearchPolicy(options = {}) {
     };
   }
 
-  const confidence = longtuTopic || memeTopic || jevLongtuLookupNeeded >= 0.7 || unknownConcept || lyricMemeTemplate
+  const confidence = longtuTopic || memeTopic || lyricMemeTemplate
     ? 'high'
     : (highConfidenceCulture ? 'high' : (factEligible ? 'medium' : 'none'));
   return {

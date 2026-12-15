@@ -61,57 +61,6 @@ test('两层中立判定复用真实请求前缀，保留全部上下文且不�
   assert.match(requests[1].messages[1].content, /speak 或 skip/);
 });
 
-test('Jev skip 会静默可选插话，但不拦截明确点名', async () => {
-  const gate = {
-    getStatus: () => ({ effectiveMode: 'on', mode: 'on' }),
-    evaluate: async () => ({ decision: 'skip', probability: 0.1 }),
-  };
-  const decider = new ActiveReplyDecider({
-    chatClient: { isConfigured: true, async complete() { return 'may'; } },
-    jevGate: gate, jevOutputEnabled: true, enabled: true, candidateProbability: 1, random: () => 0,
-  });
-  const skipped = await decider.shouldReply({ payload: groupPayload(), history: [] });
-  assert.equal(skipped.reply, false);
-  assert.equal(skipped.reason, 'jev-skip');
-  const mentioned = await decider.shouldReply({
-    payload: groupPayload({ text: '@龙玉涛 看一下', mentions: [{ userId: 'bot', name: '龙玉涛' }] }),
-    history: [],
-  });
-  assert.equal(mentioned.reply, true);
-});
-
-test('Jev 故障回退旧主动回复判定并透传风格', async () => {
-  const gate = {
-    getStatus: () => ({ effectiveMode: 'on', mode: 'on' }),
-    evaluate: async () => ({ decision: 'fallback', reason: 'jev-error' }),
-  };
-  const decider = new ActiveReplyDecider({
-    chatClient: { isConfigured: true, async complete() { return 'must'; } },
-    jevGate: gate, jevOutputEnabled: true, enabled: true, now: () => 10_000,
-  });
-  const result = await decider.shouldReply({ payload: groupPayload(), history: [] });
-  assert.equal(result.reply, true);
-  assert.equal(result.reason, 'ai-must');
-});
-
-test('Jev 输出路由默认不挂载，故障或 skip 都不能影响本地插话判定', async () => {
-  let gateCalls = 0;
-  const decider = new ActiveReplyDecider({
-    chatClient: { isConfigured: true, async complete() { return 'must'; } },
-    jevGate: {
-      getStatus() { gateCalls += 1; return { effectiveMode: 'on', mode: 'on' }; },
-      async evaluate() { gateCalls += 1; return { decision: 'skip' }; },
-    },
-    enabled: true,
-    candidateProbability: 1,
-    random: () => 0,
-  });
-  const result = await decider.shouldReply({ payload: groupPayload(), history: [] });
-  assert.equal(result.reply, true);
-  assert.equal(result.reason, 'ai-must');
-  assert.equal(gateCalls, 0);
-});
-
 test('主动回复判定使用中立规则和近期群聊，AI 返回 must 时放行', async () => {
   const calls = [];
   const decider = new ActiveReplyDecider({
@@ -988,3 +937,19 @@ test('同一群的并发判定会串行执行', async () => {
 });
 
 const HOUR_FOR_TEST = 60 * 60 * 1000;
+
+test('梗密集的普通聊天由共享模型决定接话或保持安静', async () => {
+  for (const decision of ['must', 'no']) {
+    const calls = [];
+    const decider = new ActiveReplyDecider({ enabled: true, candidateProbability: 1,
+      random: () => 0, chatClient: { isConfigured: true, async complete(history, input, options) {
+        calls.push({ history, input, options }); return decision;
+      } } });
+    const result = await decider.shouldReply({ payload: groupPayload({
+      text: '我的代码和我的精神状态都靠玄学续命，今天又是赛博做法的一天',
+    }), history: [] });
+    assert.equal(result.reply, decision === 'must');
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].options.sharedContext, /赛博做法/);
+  }
+});

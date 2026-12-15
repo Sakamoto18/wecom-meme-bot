@@ -63,6 +63,24 @@ def quota_sample():
 
 
 class RenderTests(unittest.TestCase):
+    def test_historical_charges_remain_in_total_bars_and_private_rows(self):
+        legacy = dict(legacyCalls=2, legacyEstimatedCostCny=1.25,
+                      legacyUncachedInputCostCny=.8, legacyCachedInputCostCny=.05,
+                      legacyOutputCostCny=.4)
+        report = dict(startAt=1792857600000, endAt=1792944000000,
+                      pricing={'legacy': legacy}, privateUsage=legacy)
+        self.assertEqual(total(legacy), 1.25)
+        self.assertAlmostEqual(sum(parts(legacy)), 1.25)
+        self.assertEqual(len(report_rows(report, {})), 1)
+        import astrbot_plugin_longtu_bridge.usage_report_card as card
+        with patch.object(card, 'draw_rich_text', wraps=card.draw_rich_text) as draw:
+            pages = render_usage_report(report)
+        labels = [str(call.args[2]) for call in draw.call_args_list]
+        self.assertIn('历史模型', labels)
+        self.assertIn('¥1.25', labels)
+        self.assertEqual(len(pages), 1)
+        Image.open(io.BytesIO(pages[0])).verify()
+
     def test_progress_bars_match_dashboard_rounding_without_hiding_unknown_values(self):
         quota = quota_sample()
         for window, used in zip([quota['windows'][0], quota['windows'][2], quota['windows'][3]],
@@ -247,6 +265,16 @@ Bridge = ns['Bridge']
 
 
 class TextReportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_text_fallback_preserves_historical_charge(self):
+        b = Bridge()
+        b._group_catalog = AsyncMock(return_value={})
+        b._group_names = AsyncMock(return_value={})
+        b._money = money
+        b._number = lambda n: str(n or 0)
+        report = dict(pricing={'legacy': dict(legacyEstimatedCostCny=1.25, legacyCalls=2)})
+        text = await b._format_usage_report({'report': report}, datetime(2026, 12, 15))
+        self.assertIn('历史模型已计价约 ¥1.25', text)
+
     async def test_text_fallback_includes_current_quota_snapshot_and_shared_window_explanation(self):
         b = Bridge()
         b._group_catalog = AsyncMock(return_value={})

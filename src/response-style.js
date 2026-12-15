@@ -4,7 +4,7 @@ import {
   buildRelativeDateCorrectionPrompt,
   relativeDateContradiction,
 } from './relative-time.js';
-import { VOICE_CONTRACT_PROMPT } from './jev-culture-quality.js';
+import { VOICE_CONTRACT_PROMPT } from './reply-voice.js';
 import {
   buildNaturalnessRewriteHint,
   detectAssistantReportStyle,
@@ -606,14 +606,9 @@ export function buildAttackPrompt(userContent, options = {}) {
   const recentReplies = recentAssistantReplies(options.history);
   const plannedAttack = options.plannedAttack && typeof options.plannedAttack === 'object'
     ? options.plannedAttack : null;
-  const jevAttack = options.jevAttackStrategy && typeof options.jevAttackStrategy === 'object'
-    ? options.jevAttackStrategy : null;
   const semanticAttack = Boolean(
     plannedAttack
-      && ['reply', 'target', 'mixed'].includes(String(plannedAttack.decision ?? ''))
-      || (jevAttack
-      && ['reply', 'target', 'mixed'].includes(String(jevAttack.decision ?? ''))
-      && Number(jevAttack.targetConfidence) >= 0.65),
+      && ['reply', 'target', 'mixed'].includes(String(plannedAttack.decision ?? '')),
   );
   const rhythmInstruction = options.activeReply
     ? '这是主动插话，只写 1 句、15～70 个汉字，像群友突然补一刀；不要复述上下文，不要写分析或总结。'
@@ -642,8 +637,7 @@ export function buildAttackPrompt(userContent, options = {}) {
     ];
 
   const strategy = plannedAttack && ['reply', 'target', 'mixed'].includes(String(plannedAttack.decision ?? ''))
-    ? plannedAttack : jevAttack;
-  const strategyIsPlanned = strategy === plannedAttack;
+    ? plannedAttack : null;
   const directAttack = isDirectBotAttack(normalized);
   const strategyTargetsPerson = Boolean(
     strategy
@@ -659,7 +653,7 @@ export function buildAttackPrompt(userContent, options = {}) {
     highPressure && strategyTargetsPerson ? 0.82 : 0,
   );
   const strategyLines = semanticAttack ? [
-    `${strategyIsPlanned ? '回合战术卡' : 'Jev 语境策略'}：decision=${strategy.decision}，target=${strategy.target || 'uncertain'}，angle=${strategy.angle || 'none'}，timing=${strategy.timing || 'standalone'}，intensity=${effectiveIntensity.toFixed(2)}。`,
+    `回合战术卡：decision=${strategy.decision}，target=${strategy.target || 'uncertain'}，angle=${strategy.angle || 'none'}，timing=${strategy.timing || 'standalone'}，intensity=${effectiveIntensity.toFixed(2)}。`,
     strategy.reason ? `策略依据（只供你理解，不要在回复中提及）：${strategy.reason}` : '',
     '这只是攻击方向，不是固定台词。根据当前原话和最近语境自己找最贴切的切口，攻击具体逻辑、行为、态度、矛盾或荒诞处；龙图亲属梗（杀妈文化）是默认武器，换着花样用，不复读同一句。',
     '默认使用贴吧祖安老哥的抽象表达能力：从对方这句原话里抓一个具体词、动作、态度或自相矛盾处，再决定要不要借位成画面。只有能指出对应关系时才用比喻；对不上就直骂具体行为，不要随手套一个无关场景。',
@@ -781,8 +775,6 @@ export function buildNormalReplyStablePrompt(options = {}) {
   }
   const plannedAttack = options.plannedAttack && typeof options.plannedAttack === 'object'
     ? options.plannedAttack : null;
-  const jevAttack = options.jevAttackStrategy && typeof options.jevAttackStrategy === 'object'
-    ? options.jevAttackStrategy : null;
   if (plannedAttack && ['reply', 'target', 'mixed'].includes(String(plannedAttack.decision ?? ''))) {
     lines.push(
       `【回合战术卡攻击策略】目标=${plannedAttack.target || 'uncertain'}，角度=${plannedAttack.angle || 'none'}，时机=${plannedAttack.timing || 'standalone'}，强度=${Number(plannedAttack.intensity || 0).toFixed(2)}。`,
@@ -790,13 +782,6 @@ export function buildNormalReplyStablePrompt(options = {}) {
     );
   } else if (plannedAttack && ['none', 'content'].includes(String(plannedAttack.decision ?? ''))) {
     lines.push('【回合战术卡攻击策略】本轮不启动针对个人的人身攻击；保留嘴欠、阴阳和锐评，但只落在事情、逻辑、行为或内容上。');
-  } else if (jevAttack && ['reply', 'target', 'mixed'].includes(String(jevAttack.decision ?? ''))) {
-    lines.push(
-      `【Jev 临场攻击策略】只把它当作语境建议：目标=${jevAttack.target || 'uncertain'}，角度=${jevAttack.angle || 'none'}，时机=${jevAttack.timing || 'standalone'}，强度=${Number(jevAttack.intensity || 0).toFixed(2)}。`,
-      '根据当前具体话头自然选择攻击落点，攻击逻辑、行为、态度、矛盾或荒诞处都可以；脏话和亲属梗要密，换着花样骂，不复读同一句。若还要回答问题，按时机先答后回击或先回击后回答；对象不清楚时宁可只谈事情，不要误伤当前发言者、引用作者或图片内人物。',
-    );
-  } else if (jevAttack && String(jevAttack.decision ?? '') === 'none') {
-    lines.push('【Jev 攻击判断】本轮没有确认对人的攻击授权；保留角色的嘴欠和锐评，但只针对事情本身，不要启动临场人身攻击。');
   }
   if (options.detailedAnswerRequested) {
     lines.push(
@@ -1000,7 +985,7 @@ export function hasSearchExplanationLeak(answer) {
 
 function isGenericImageCultureReply(answer, options = {}) {
   const semanticPoint = String(options.imageSemanticPoint ?? '').trim();
-  // Without a concrete JEV landing point there is no ground truth to judge
+  // Without a concrete semantic landing point there is no ground truth to judge
   // against; falling back to a hard-coded vocabulary would train the model to
   // chase words instead of the image's actual relation.
   if (!options.imageCultureMode || options.recordSummary || !semanticPoint) return false;
@@ -1008,7 +993,7 @@ function isGenericImageCultureReply(answer, options = {}) {
   if (!normalized || !IMAGE_CULTURE_GENERIC_LABEL_PATTERN.test(normalized)) return false;
   // A short reaction containing only mood labels is the regression we guard
   // against. Keep it only when it touches at least one concrete term from the
-  // JEV semantic point (for example the named pair or the specific contrast).
+  // model semantic point (for example the named pair or the specific contrast).
   const pointTerms = (semanticPoint.match(/[\p{L}\p{N}]{2,}/gu) ?? [])
     .map((term) => term.toLowerCase())
     .filter((term) => !IMAGE_CULTURE_GENERIC_LABEL_PATTERN.test(term));

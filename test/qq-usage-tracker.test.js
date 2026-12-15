@@ -1,3 +1,4 @@
+import { seedHistoricalUsage } from './helpers/historical-usage.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -194,101 +195,53 @@ test('日报总计包含私聊用量，但群排行只展示群聊聚合', async
   }
 });
 
-test('Jev 按百炼 Qwen3.7-Plus 的输入、缓存和输出价格独立计费', async () => {
+test('已停用模型的历史费用仍进入日报和预算，不影响主模型群配额', () => {
   const fixture = createTracker();
   try {
-    fixture.tracker.runWithContext({
-      groupId: 'jev-group',
-      userId: 'jev-user',
-      messageType: 'group',
-      largeGroup: true,
-    }, () => fixture.tracker.recordJevUsage({
-      source: 'jev-style',
-      model: 'jev-1.14.0',
-      usage: {
-        input_tokens: 1_000_000,
-        prompt_cache_hit_tokens: 200_000,
-        output_tokens: 50_000,
-      },
-      latencyMs: 321,
-      succeeded: true,
-      status: 200,
-    }));
+    seedHistoricalUsage(fixture.tracker, { groupId: 'history-group', inputTokens: 1_000_000,
+      cachedInputTokens: 200_000, outputTokens: 50_000, costCny: 6.24, latencyMs: 321 });
     const report = fixture.tracker.getReport();
-    const group = report.groups.find((item) => item.groupId === 'jev-group');
+    const group = report.groups.find(item => item.groupId === 'history-group');
     assert.equal(report.totals.llmCalls, 0);
-    assert.equal(report.totals.inputTokens, 0);
-    assert.equal(report.totals.cachedInputTokens, 0);
-    assert.equal(report.totals.jevCalls, 1);
-    assert.equal(report.totals.jevInputTokens, 1_000_000);
-    assert.equal(report.totals.jevCachedInputTokens, 200_000);
-    assert.equal(report.totals.jevUncachedInputTokens, 800_000);
-    assert.equal(report.totals.jevOutputTokens, 50_000);
-    // 长上下文：0.2M×1.2 + 0.8M×6 + 0.05M×24 = ¥6.24。
-    assert.equal(report.pricing.jev.jevEstimatedCostCny, 6.24);
-    assert.equal(report.pricing.jev.jevCachedInputCostCny, 0.24);
-    assert.equal(report.pricing.jev.jevUncachedInputCostCny, 4.8);
-    assert.equal(report.pricing.jev.jevOutputCostCny, 1.2);
-    assert.equal(report.pricing.jev.jevLongContextCalls, 1);
-    assert.equal(group.jevMaxLatencyMs, 321);
+    assert.equal(report.totals.quotaTokens, 0);
+    assert.equal(report.totals.legacyCalls, 1);
+    assert.equal(report.totals.legacyInputTokens, 1_000_000);
+    assert.equal(report.pricing.legacy.legacyEstimatedCostCny, 6.24);
+    assert.equal(report.pricing.legacy.legacyCachedInputCostCny, 0.24);
+    assert.equal(report.pricing.legacy.legacyUncachedInputCostCny, 4.8);
+    assert.equal(report.pricing.legacy.legacyOutputCostCny, 1.2);
+    assert.equal(group.legacyMaxLatencyMs, 321);
     assert.equal(group.combinedEstimatedCostCny, 6.24);
-    assert.equal(fixture.tracker.getJevUsage().jevCalls, 1);
-  } finally {
-    fixture.close();
-  }
+    assert.equal(fixture.tracker.getCostControlUsage().todayCny, 6.24);
+    assert.equal(fixture.tracker.recordJevUsage, undefined);
+    assert.equal(fixture.tracker.ensureOpen().prepare("SELECT COUNT(*) AS n FROM qq_usage_events WHERE kind='jev'").get().n, 1);
+  } finally { fixture.close(); }
 });
 
-test('Jev 使用 DeepSeek 模型时按 DeepSeek 价格独立计费', async () => {
-  const fixture = createTracker({
-    jevPricing: { model: 'deepseek-flash' },
-  });
-  try {
-    fixture.tracker.runWithContext({ groupId: 'jev-deepseek' }, () => (
-      fixture.tracker.recordJevUsage({
-        source: 'jev-atmosphere',
-        model: 'deepseek-flash',
-        usage: {
-          input_tokens: 1_000_000,
-          prompt_cache_hit_tokens: 200_000,
-          output_tokens: 50_000,
-        },
-        succeeded: true,
-        status: 200,
-      })
-    ));
-    const report = fixture.tracker.getReport();
-    assert.equal(report.pricing.jev.provider, 'deepseek');
-    assert.equal(report.pricing.jev.model, 'deepseek-flash');
-    assert.equal(report.pricing.jev.jevCachedInputCostCny, 0.004);
-    assert.equal(report.pricing.jev.jevUncachedInputCostCny, 0.8);
-    assert.equal(report.pricing.jev.jevOutputCostCny, 0.2);
-    assert.equal(report.pricing.jev.jevEstimatedCostCny, 1.004);
-  } finally {
-    fixture.close();
-  }
-});
-
-test('Jev 缺少 usage 或失败时保留失败事件并标记未计价', async () => {
+test('历史费用沿用已入账金额，当前费率变化不重算旧账', () => {
   const fixture = createTracker();
   try {
-    fixture.tracker.runWithContext({ groupId: 'jev-failure' }, () => (
-      fixture.tracker.recordJevUsage({
-        source: 'jev-atmosphere',
-        model: 'jev-1.13.0',
-        succeeded: false,
-        status: 429,
-        error: 'quota exceeded',
-      })
-    ));
+    seedHistoricalUsage(fixture.tracker, { model: 'deepseek-flash', inputTokens: 1_000_000,
+      cachedInputTokens: 200_000, outputTokens: 50_000, costCny: 7.7 });
     const report = fixture.tracker.getReport();
-    assert.equal(report.totals.jevCalls, 1);
-    assert.equal(report.totals.jevFailedCalls, 1);
-    assert.equal(report.totals.jevUnpricedCalls, 1);
-    assert.equal(report.totals.jevInputTokens, 0);
+    const old = report.pricing.legacy;
+    assert.equal(old.legacyEstimatedCostCny, 7.7);
+    assert.ok(Math.abs(old.legacyCachedInputCostCny + old.legacyUncachedInputCostCny + old.legacyOutputCostCny - 7.7) < 1e-8);
+    assert.equal(report.pricing.combined.estimatedCostCny, 7.7);
+    assert.equal(report.costBreakdown.totalCostCny, 7.7);
+  } finally { fixture.close(); }
+});
+
+test('历史失败和缺失用量仍可查询并明确标记未计价', () => {
+  const fixture = createTracker();
+  try {
+    seedHistoricalUsage(fixture.tracker, { inputTokens: 0, outputTokens: 0, costCny: 0, succeeded: false });
+    const report = fixture.tracker.getReport();
+    assert.equal(report.totals.legacyCalls, 1);
+    assert.equal(report.totals.legacyFailedCalls, 1);
+    assert.equal(report.totals.legacyUnpricedCalls, 1);
     assert.equal(report.totals.llmCalls, 0);
-  } finally {
-    fixture.close();
-  }
+  } finally { fixture.close(); }
 });
 
 test('所有群按近期开口人数和消息活跃度动态获得配额', async () => {
@@ -1019,7 +972,7 @@ test('Exa 搜索把实际使用的 key 序号和失败状态写进用量记录',
   }
 });
 
-test('全部用途费用与总额对平，后台、群聊、Jev、搜索、未知价格与验收不遗漏', async () => {
+test('全部用途费用与总额对平，后台、群聊、历史调用、搜索、未知价格与验收不遗漏', async () => {
   const f = createTracker();
   try {
     const client = f.tracker.wrapChatClient({ model: 'deepseek-flash', isConfigured: true,
@@ -1028,7 +981,7 @@ test('全部用途费用与总额对平，后台、群聊、Jev、搜索、未�
       await client.complete([], 'x', { usageSource });
     }
     await f.tracker.runWithContext({ groupId: 'g' }, () => client.complete([], 'x', { usageSource: 'conversation-reply' }));
-    f.tracker.recordJevUsage({ source: 'jev-style', model: 'jev-1.14.0', usage: { input_tokens: 1000, output_tokens: 100 }, succeeded: true });
+    seedHistoricalUsage(f.tracker);
     for (const info of [{ source: 'meme-research-search', provider: 'exa' }, { source: 'unknown-search' }]) {
       const id = f.tracker.startSearchCall({ ...info, usageSource: info.source, searchType: 'auto', requestedResults: 4 });
       f.tracker.finishSearchCall(id, { succeeded: true, resultCount: 1 });

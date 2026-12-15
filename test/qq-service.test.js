@@ -25,7 +25,6 @@ import {
   buildQqCompatibleMessage,
   classifyAbstractAssociationFeedback,
   normalizeQqPayload,
-  shouldSendJevRawImage,
   splitReplyText,
 } from '../src/qq-service.js';
 import { ActiveReplyDecider } from '../src/active-reply.js';
@@ -118,10 +117,6 @@ function createService(options = {}) {
     imageOcrRecognizer: options.imageOcrRecognizer,
     activeReplyDecider: options.activeReplyDecider,
     replyTurnPlanner: options.replyTurnPlanner,
-    jevGate: options.jevGate,
-    jevOutputEnabled: options.jevOutputEnabled,
-    jevResponseRoutingEnabled: options.jevResponseRoutingEnabled,
-    jevSemanticEnabled: options.jevSemanticEnabled,
     repeatDetector: options.repeatDetector,
     repeatEnabled: options.repeatEnabled,
     repeatWindowMs: options.repeatWindowMs,
@@ -246,78 +241,6 @@ test('只把实际写进回复的抽象候选挂起，并用下一条真人反�
   }], '这姿势越看越往 114514 那边长。');
   service.consumeAbstractAssociationFeedback('group:1', '这图哪来的');
   assert.equal(feedback.length, 1);
-});
-
-test('Jev 输出路由默认关闭，普通回复不会调用门控模型', async () => {
-  let gateCalls = 0;
-  const { service } = createService({
-    jevGate: {
-      getStatus() {
-        gateCalls += 1;
-        return { effectiveMode: 'on', mode: 'on' };
-      },
-      async evaluateStyle() {
-        gateCalls += 1;
-        return {
-          decision: 'allow',
-          style: { mode: 'culture', semanticPoint: '不得进入回复的 Jev 语义' },
-        };
-      },
-    },
-  });
-  const result = await service.handleMessage({
-    message_id: 'jev-output-default-off',
-    message_type: 'private',
-    user_id: 'jev-user',
-    text: '今天群里有什么乐子',
-  });
-  assert.equal(result.mode, 'model');
-  assert.equal(gateCalls, 0);
-});
-
-test('Jev 原图只对高价值图片语义问题启用，低信息图不增加二次视觉调用', () => {
-  const block = { type: 'image_url', image_url: { url: 'data:image/png;base64,' + 'A'.repeat(400) } };
-  assert.equal(shouldSendJevRawImage({
-    imageBlocks: [block],
-    question: '哈哈评价一下',
-    imageInformationPolicy: { level: 'low_information' },
-    imageAnalysis: { items: [{ confidence: 'high', visualWordplay: '' }] },
-  }), false);
-  assert.equal(shouldSendJevRawImage({
-    imageBlocks: [block],
-    question: '这图到底什么梗',
-    imageInformationPolicy: { level: 'high_density' },
-    imageAnalysis: { items: [{ confidence: 'high', visualWordplay: '' }] },
-  }), true);
-  assert.equal(shouldSendJevRawImage({
-    imageBlocks: [block],
-    question: '这图什么意思',
-    imageInformationPolicy: { level: 'low_information' },
-    imageAnalysis: null,
-  }), true);
-});
-
-test('低信息图只有明确求证或 logo 核验时才为 Jev 补原图', () => {
-  const block = { type: 'image_url', image_url: { url: 'data:image/png;base64,' + 'A'.repeat(400) } };
-  const lowInformation = { level: 'low_information' };
-  assert.equal(shouldSendJevRawImage({
-    imageBlocks: [block],
-    question: '这是谁家的logo',
-    imageInformationPolicy: lowInformation,
-    imageAnalysis: { items: [{ confidence: 'high', visualWordplay: '' }] },
-  }), true);
-  assert.equal(shouldSendJevRawImage({
-    imageBlocks: [block],
-    question: '真的假的',
-    imageInformationPolicy: lowInformation,
-    imageAnalysis: { items: [{ confidence: 'high', visualWordplay: '' }] },
-  }), true);
-  assert.equal(shouldSendJevRawImage({
-    imageBlocks: [block],
-    question: '评价一下',
-    imageInformationPolicy: lowInformation,
-    imageAnalysis: { items: [{ confidence: 'high', visualWordplay: '' }] },
-  }), false);
 });
 
 test('普通长答拆成连续完整消息，保留每句条件并不超过四条', () => {
@@ -1407,7 +1330,7 @@ test('本地 OCR 结果作为待校对资料进入视觉模型提示词', async 
   assert.equal(analysis.items[0].visualWordplay, '预算→预言');
 });
 
-test('历史图片只保留短期候选，并按 Jev 选择结果送入视觉请求', async () => {
+test('历史图片只保留短期候选，并按 模型选择结果送入视觉请求', async () => {
   let now = 1_000_000;
   const { service } = createService({
     now: () => now,
@@ -1568,11 +1491,10 @@ test('无图消息不会把上一位群友的图片带进最终回复材料', as
   }));
   await service.replyConversation(message, '烧鸡', '群管', {
     directBotMention: true,
-    jevStyle: { contextImageNeeded: 1, contextImageIndexes: [1] },
   });
 
   assert.ok(calls.length >= 1);
-  assert.doesNotMatch(calls.at(-1).modelInput, /Jev 选中的历史上下文图片|上一位群友发的黄色糊图/u);
+  assert.doesNotMatch(calls.at(-1).modelInput, /模型选中的历史上下文图片|上一位群友发的黄色糊图/u);
 });
 
 test('画作赏析使用主体关系取证，不复用通用图片缓存', async () => {

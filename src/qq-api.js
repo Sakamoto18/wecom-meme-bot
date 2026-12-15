@@ -44,8 +44,6 @@ import { TiebaStyleStore } from './tieba-style-store.js';
 import { TiebaStyleLearner } from './tieba-style-learning.js';
 import { createLearningReportRenderer, renderWebLearningResponse } from './learning-report-image.js';
 import { VideoLearningCoordinator } from './video-learning.js';
-import { JevAtmosphereGate, JevRuntimeState } from './jev-atmosphere-gate.js';
-import { JevResponseModeMemory } from './jev-response-mode.js';
 import { ReplyTurnPlanner } from './reply-turn-planner.js';
 
 // DeepSeek Vision's inline request limit is 48 MiB. Keep the bridge/API
@@ -95,23 +93,6 @@ function parseIdentifierSet(value) {
     .split(',')
     .map((entry) => entry.trim())
     .filter(Boolean));
-}
-
-function resolveJevConfig() {
-  const mainModel = process.env.LLM_MODEL?.trim() || 'deepseek-chat';
-  const model = process.env.LONGTU_QQ_JEV_MODEL?.trim() || mainModel;
-  const usesDeepSeek = /^deepseek(?:-|$)/i.test(model);
-  return {
-    model,
-    apiKey: process.env.LONGTU_QQ_JEV_API_KEY?.trim()
-      || (usesDeepSeek
-        ? process.env.LLM_API_KEY?.trim()
-        : process.env.TYPESAFE_API_KEY?.trim()),
-    baseUrl: process.env.LONGTU_QQ_JEV_BASE_URL?.trim()
-      || (usesDeepSeek
-        ? process.env.LLM_BASE_URL?.trim()
-        : process.env.TYPESAFE_BASE_URL?.trim()),
-  };
 }
 
 // 按群限定可解析的平台，格式 `群号:平台|平台,群号:平台`。列进来的群只放行
@@ -695,7 +676,6 @@ export async function createQqRuntime() {
   });
   await personaStore.load();
 
-  const jevConfig = resolveJevConfig();
 
   const usageTracker = new QqUsageTracker({
     costControl: { monthlyTargetCny: parsePositiveNumber(process.env.QQ_MONTHLY_COST_TARGET_CNY) ?? 0 },
@@ -780,35 +760,6 @@ export async function createQqRuntime() {
     exaKeyBonusUsd: String(process.env.WEB_SEARCH_EXA_KEY_BONUS_USD ?? '')
       .split(',').map((value) => value.trim()).map((value) => (value ? Number(value) : NaN)),
     exaKeyBonusSince: process.env.WEB_SEARCH_EXA_KEY_BONUS_SINCE?.trim() ?? '',
-    jevPricing: {
-      model: jevConfig.model,
-      region: process.env.LONGTU_QQ_JEV_PRICING_REGION?.trim() || '华北2（北京）',
-      thresholdTokens: parsePositiveInteger(
-        process.env.LONGTU_QQ_JEV_LONG_CONTEXT_THRESHOLD_TOKENS,
-      ),
-      short: {
-        input: parsePositiveNumber(
-          process.env.LONGTU_QQ_JEV_INPUT_PRICE_CNY_PER_MILLION,
-        ),
-        cachedInput: parsePositiveNumber(
-          process.env.LONGTU_QQ_JEV_CACHED_INPUT_PRICE_CNY_PER_MILLION,
-        ),
-        output: parsePositiveNumber(
-          process.env.LONGTU_QQ_JEV_OUTPUT_PRICE_CNY_PER_MILLION,
-        ),
-      },
-      long: {
-        input: parsePositiveNumber(
-          process.env.LONGTU_QQ_JEV_LONG_INPUT_PRICE_CNY_PER_MILLION,
-        ),
-        cachedInput: parsePositiveNumber(
-          process.env.LONGTU_QQ_JEV_LONG_CACHED_INPUT_PRICE_CNY_PER_MILLION,
-        ),
-        output: parsePositiveNumber(
-          process.env.LONGTU_QQ_JEV_LONG_OUTPUT_PRICE_CNY_PER_MILLION,
-        ),
-      },
-    },
   });
   const mediaUsageTracker = new MediaUsageTracker({
     databaseFilePath: path.resolve(
@@ -935,7 +886,7 @@ export async function createQqRuntime() {
 
   const chatClient = createSwitchableChatClient({ env: process.env, tracker: usageTracker, systemPrompt });
   // A cheap, text-only tactical planner runs before each real generation
-  // turn. It restores attack/search/meme routing without re-enabling Jev.
+  // turn. It restores attack/search/meme routing through the shared model client.
   const replyTurnPlanner = parseBoolean(
     process.env.QQ_REPLY_PLANNER_ENABLED,
     true,
@@ -986,79 +937,9 @@ export async function createQqRuntime() {
     ) ?? 6,
     logger: console,
   });
-  const jevEnabled = parseBoolean(process.env.LONGTU_QQ_JEV_ENABLED, false);
-  // Jev used to inject semantic points and culture routing into the final
-  // reply.  It must be completely absent from the production graph when
-  // either switch is off: merely passing `jevOutputEnabled=false` used to
-  // leave the gate and its usage callback alive, which made an old runtime
-  // mode look like a live dependency and made shutdowns hard to audit.
-  const jevOutputEnabled = parseBoolean(
-    process.env.LONGTU_QQ_JEV_OUTPUT_ENABLED,
-    false,
-  );
-  const jevActive = jevEnabled && jevOutputEnabled;
-  const roleplayImmersion = parseBoolean(
-    process.env.LLM_ROLEPLAY_IMMERSION_ENABLED,
-    true,
-  );
-  let jevRuntime = null;
-  let jevGate = null;
-  let jevResponseModeMemory = null;
-  if (jevActive) {
-    jevRuntime = new JevRuntimeState({
-      filePath: path.resolve(
-        projectRoot,
-        process.env.LONGTU_QQ_JEV_STATE_FILE?.trim() || 'data/qq-jev-runtime.json',
-      ),
-      defaultMode: process.env.LONGTU_QQ_JEV_MODE?.trim() || 'auto',
-      cooldownMs: (parsePositiveNumber(process.env.LONGTU_QQ_JEV_CIRCUIT_COOLDOWN_SECONDS) ?? 3600) * 1000,
-      failureThreshold: parsePositiveInteger(
-        process.env.LONGTU_QQ_JEV_CIRCUIT_FAILURE_THRESHOLD,
-      ) ?? 6,
-      logger: console,
-    });
-    await jevRuntime.load();
-    jevGate = new JevAtmosphereGate({
-      apiKey: jevConfig.apiKey,
-      baseUrl: jevConfig.baseUrl,
-      model: jevConfig.model,
-      protocol: process.env.LONGTU_QQ_JEV_PROTOCOL?.trim() || 'chat',
-      chatMaxTokens: parsePositiveInteger(process.env.LONGTU_QQ_JEV_CHAT_MAX_TOKENS) ?? 1_800,
-      timeoutMs: parsePositiveInteger(
-        process.env.LONGTU_QQ_JEV_SEMANTIC_TIMEOUT_MS
-          ?? process.env.LONGTU_QQ_JEV_TIMEOUT_MS,
-      ) ?? 30_000,
-      allowThreshold: parseProbability(process.env.LONGTU_QQ_JEV_ALLOW_THRESHOLD, 0.72),
-      skipThreshold: parseProbability(process.env.LONGTU_QQ_JEV_SKIP_THRESHOLD, 0.28),
-      runtime: jevRuntime,
-      logger: console,
-      onUsage: (event) => usageTracker.recordJevUsage(event),
-    });
-    jevResponseModeMemory = new JevResponseModeMemory({
-      ttlTurns: parsePositiveInteger(process.env.LONGTU_QQ_JEV_MODE_TTL_TURNS) ?? 2,
-      ttlMs: (parsePositiveNumber(process.env.LONGTU_QQ_JEV_MODE_TTL_SECONDS) ?? 900) * 1000,
-      logger: console,
-    });
-  }
-  console.log(
-    `QQ Jev 决策模型：${jevConfig.model}（输出路由：${jevActive ? '开启' : '关闭'}）`,
-  );
+  const roleplayImmersion = parseBoolean(process.env.LLM_ROLEPLAY_IMMERSION_ENABLED, true);
   const activeReplyDecider = new ActiveReplyDecider({
     chatClient,
-    jevGate,
-    jevOutputEnabled,
-    jevResponseModeMemory,
-    jevSemanticEnabled: parseBoolean(
-      process.env.LONGTU_QQ_JEV_SEMANTIC_ENABLED,
-      true,
-    ),
-    jevRawImageMode: process.env.LONGTU_QQ_JEV_RAW_IMAGE_MODE?.trim() || 'high_value',
-    jevRawImageMaxImages: parsePositiveInteger(
-      process.env.LONGTU_QQ_JEV_RAW_IMAGE_MAX_IMAGES,
-    ) ?? 1,
-    jevRawImageMaxBytes: parsePositiveInteger(
-      process.env.LONGTU_QQ_JEV_RAW_IMAGE_MAX_BYTES,
-    ) ?? (8 * 1024 * 1024),
     enabled: parseBoolean(process.env.LONGTU_QQ_ACTIVE_REPLY_ENABLED, true),
     candidateProbability: parseProbability(
       process.env.LONGTU_QQ_ACTIVE_REPLY_PROBABILITY,
@@ -1270,22 +1151,7 @@ export async function createQqRuntime() {
     passiveImageVisualEnabled: process.env.QQ_PASSIVE_IMAGE_VISUAL_ENABLED?.trim() !== 'false',
     passiveImageCooldownMs: parseNonnegativeInteger(process.env.QQ_PASSIVE_IMAGE_COOLDOWN_SECONDS, 60) * 1000,
     activeReplyDecider,
-    jevGate,
-    jevOutputEnabled,
     roleplayImmersion,
-    jevResponseModeMemory,
-    jevResponseRoutingEnabled: parseBoolean(
-      process.env.LONGTU_QQ_JEV_RESPONSE_ROUTING_ENABLED,
-      true,
-    ),
-    jevCultureDefault: parseBoolean(
-      process.env.LONGTU_QQ_JEV_CULTURE_DEFAULT,
-      true,
-    ),
-    jevCultureMinScore: parseProbability(
-      process.env.LONGTU_QQ_JEV_CULTURE_MIN_SCORE,
-      0.45,
-    ),
     repeatDetector,
     peerBotContinuationDecider,
     peerBotUsers: parseIdentifierSet(process.env.LONGTU_QQ_PEER_BOT_USERS),
@@ -1487,7 +1353,6 @@ export async function createQqRuntime() {
     usageReportUsers,
     webSearchEnabled,
     activeReplyEnabled: activeReplyDecider.enabled && chatClient.isConfigured,
-    jevGate,
     repeatEnabled: repeatDetector.enabled,
     peerBotContextGateEnabled: peerBotContinuationDecider.enabled
       && chatClient.isConfigured,

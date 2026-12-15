@@ -73,6 +73,22 @@ test('解析合法战术卡并保留具体检索词', () => {
   assert.match(buildTurnPlanPrompt(plan), /不强制首句结构/);
 });
 
+test('文化领域保留模型选择，缺失或非法值不冒充模型决定', () => {
+  for (const cultureDomain of ['longtu', 'general']) {
+    const plan = normalizeTurnPlan({ search: { culture_domain: cultureDomain,
+      culture_needed: true, culture_queries: ['亡灵骑士'] } });
+    assert.equal(plan.search.cultureDomain, cultureDomain);
+    assert.equal(plan.search.cultureNeeded, true);
+    assert.equal(normalizeTurnPlan(plan).search.cultureDomain, cultureDomain);
+  }
+  for (const culture_domain of [undefined, 'unsupported']) {
+    assert.equal(normalizeTurnPlan({ search: { culture_domain } }).search.cultureDomain, '');
+  }
+  const blocked = normalizeTurnPlan({ search: { allowed: false, culture_domain: 'longtu' } });
+  assert.equal(blocked.search.allowed, false);
+  assert.equal(blocked.search.cultureNeeded, false);
+});
+
 test('只把规划器明确标记的当前商店查询转成结构化动作', () => {
   const current = normalizeTurnPlan({
     merchant_current_request: true,

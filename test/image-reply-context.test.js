@@ -300,7 +300,6 @@ test('低信息图在真的假的问题下进入事实核验，而不是纯玩�
     modelInput: '图片可见文字：三个月后人类将进入2027年',
     hasImageContext: true,
     imageInformationLevel: 'low_information',
-    jevStyle: { imageCultureNeeded: 0.9, seriousRequest: 0 },
     imageSearchQueries: ['三个月后 2027 事实核查'],
     now: Date.parse('2026-10-21T12:00:00+08:00'),
     webSearch: { async search() {

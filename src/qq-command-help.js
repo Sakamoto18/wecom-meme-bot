@@ -33,7 +33,6 @@ const ADMIN_SLASH_COMMANDS = [
   ['/persona replace <global|group|user> ...', '完整替换指定范围的人格，确认后生效；旧版可回退。global/group 仅超管可用。'],
   ['/persona global ...', '保存全局人格补充。仅超管可管理全局范围。'],
   ['/persona group ...', '保存当前群的人格补充。仅超管可管理群范围。'],
-  ['/jev on|off|auto|shadow|status', '切换或查看 Jev 门控模式。'],
   ['/crazy-thursday [test]', '私聊随机测试一条疯狂星期四文案。'],
   ['/crazy-thursday-add 文案', '私聊把一条文案加入本地文案池。'],
   ['/crazy-thursday-list', '私聊查看本地文案池。'],

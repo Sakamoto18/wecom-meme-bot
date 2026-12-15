@@ -173,9 +173,6 @@ function recentTranscript(history, limit) {
 export class ActiveReplyDecider {
   constructor(options) {
     this.chatClient = options.chatClient;
-    this.jevOutputEnabled = options.jevOutputEnabled === true;
-    this.jevGate = this.jevOutputEnabled ? (options.jevGate ?? null) : null;
-    this.jevResponseModeMemory = options.jevResponseModeMemory ?? null;
     this.enabled = options.enabled ?? false;
     this.candidateProbability = Math.min(
       1,
@@ -797,32 +794,6 @@ export class ActiveReplyDecider {
     const optionalValueInput = '现在复核机器人是否应主动发言。';
     const socialCandidate = Boolean(input.socialContext);
 
-    // Jev is a soft gate layered in front of the existing local/model rules.
-    // Explicit @/quote paths remain local hard signals so a Jev outage can
-    // never swallow a direct request. Shadow mode records the result but
-    // deliberately leaves the legacy decision untouched.
-    let jevStyle = null;
-    const jevStatus = this.jevGate?.getStatus?.();
-    const jevHardSignal = signals.quotedBot || signals.namedBot;
-    if (this.jevGate && !jevHardSignal && jevStatus && jevStatus.effectiveMode !== 'off') {
-      const jev = await this.jevGate.evaluate({
-        transcript,
-        currentMessage: input.currentContent ?? payload.text,
-        engagement: Boolean(engagement),
-        humanDiscussion,
-        passiveImageText: payload.passiveImageText,
-        imageAnalysis: input.imageAnalysis,
-        contextImageCandidates: input.contextImageCandidates,
-        responseModeState: this.jevResponseModeMemory?.get(input.conversationId) ?? null,
-        signals,
-      });
-      const shadow = jevStatus?.mode === 'shadow';
-      if (!shadow && jev.decision === 'skip') {
-        return { reply: false, reason: 'jev-skip', jevProbability: jev.probability };
-      }
-      if (!shadow && jev.decision === 'allow') jevStyle = jev.style ?? null;
-    }
-
     let decision;
     try {
       const answer = await this.chatClient.complete([], decisionInput, {
@@ -854,14 +825,12 @@ export class ActiveReplyDecider {
             now,
             { force: true },
             ),
-            ...(jevStyle ? { jevStyle } : {}),
           };
         }
         if (isOwner && signals.explicitQuestion) {
           this.logger.warn(`QQ 群话题判定失败，原发起者追问按节奏阀门处理：${error.message}`);
           return {
             ...this.acceptEngagementReply(payload, engagement, signals, now),
-            ...(jevStyle ? { jevStyle } : {}),
           };
         }
         this.logger.warn(`QQ 群话题判定失败，当前消息保持静默：${error.message}`);
@@ -885,7 +854,6 @@ export class ActiveReplyDecider {
           now,
           { force: true },
           ),
-          ...(jevStyle ? { jevStyle } : {}),
         };
       }
       if (decision === 'followup') {
@@ -895,7 +863,7 @@ export class ActiveReplyDecider {
         if (engagement.replyCount + (engagement.followupCount ?? 0) >= this.engagementMaxReplies) {
           return { reply: false, reason: 'engagement-followup-limit' };
         }
-        return { reply: true, reason: 'engagement-followup-must', ...(jevStyle ? { jevStyle } : {}) };
+        return { reply: true, reason: 'engagement-followup-must' };
       }
       if (decision === 'may' || decision === 'help') {
         // `help` already means an unresolved need with a concrete contribution.
@@ -911,7 +879,6 @@ export class ActiveReplyDecider {
             helpful: decision === 'help',
             verifiedDiscussion: humanDiscussion && this.semanticValueGateEnabled,
           }),
-          ...(jevStyle ? { jevStyle } : {}),
         };
       }
       return {
@@ -921,10 +888,10 @@ export class ActiveReplyDecider {
     }
 
     if (signals.quotedBot || signals.namedBot) {
-      return { reply: true, reason: decision === 'must' ? 'ai-must' : 'signal-must', ...(jevStyle ? { jevStyle } : {}) };
+      return { reply: true, reason: decision === 'must' ? 'ai-must' : 'signal-must' };
     }
     if (decision === 'must') {
-      return { reply: true, reason: 'ai-must', ...(jevStyle ? { jevStyle } : {}) };
+      return { reply: true, reason: 'ai-must' };
     }
     if (decision === 'no') {
       return { reply: false, reason: 'ai-no' };
@@ -971,7 +938,6 @@ export class ActiveReplyDecider {
       reply: true,
       reason: helpful ? 'ai-help' : verifiedDiscussionCandidate ? 'ai-discussion'
         : socialCandidate ? 'ai-social' : 'ai-may',
-      ...(jevStyle ? { jevStyle } : {}),
     };
   }
 }

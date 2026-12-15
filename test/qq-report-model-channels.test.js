@@ -1,3 +1,4 @@
+import { seedHistoricalUsage } from './helpers/historical-usage.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -32,8 +33,7 @@ test('历史模型 ID 拆分官方、Go、CLI；失败回退逐次计数，群�
     f.record('deepseek-flash', '', 'tieba-style-extract');
     f.record('commandcode-cli/deepseek-v4.1-flash', '', 'evaluation/test');
     f.record('unknown-model', 'g');
-    f.tracker.recordJevUsage({ source: 'jev-style', model: 'qwen3.7-plus',
-      usage: { input_tokens: 1000, output_tokens: 100 }, succeeded: true });
+    seedHistoricalUsage(f.tracker);
     const report = f.tracker.getReport({ allGroups: true });
     const official = channel(report, 'official-api'), go = channel(report, 'commandcode-go');
     assert.deepEqual([official.calls, go.calls, go.succeededCalls, go.failedCalls, go.usageMissingCalls], [2, 3, 2, 1, 1]);
@@ -46,8 +46,8 @@ test('历史模型 ID 拆分官方、Go、CLI；失败回退逐次计数，群�
     assert.equal(channel(report, 'other-api').billingStatus, 'partial');
     assert.equal(official.estimatedCostCny, report.pricing.estimatedCostCny);
     assert.ok(Math.abs(sum(report.modelChannels, 'estimatedCostCny') - report.pricing.combined.estimatedCostCny) < 1e-8);
-    assert.equal(sum(report.modelChannels, 'calls'), report.totals.llmCalls + report.pricing.jev.jevCalls);
-    assert.equal(sum(report.modelChannels, 'totalTokens'), report.totals.totalTokens + report.pricing.jev.jevTotalTokens);
+    assert.equal(sum(report.modelChannels, 'calls'), report.totals.llmCalls + report.pricing.legacy.legacyCalls);
+    assert.equal(sum(report.modelChannels, 'totalTokens'), report.totals.totalTokens + report.pricing.legacy.legacyTotalTokens);
     for (const c of report.modelChannels) {
       assert.equal(sum([...report.groups, report.privateUsage].flatMap(r => r.modelChannels).filter(x => x.id === c.id), 'calls'), c.calls);
       assert.equal(sum(report.sources.flatMap(r => r.modelChannels).filter(x => x.id === c.id), 'totalTokens'), c.totalTokens);

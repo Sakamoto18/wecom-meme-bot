@@ -534,14 +534,14 @@ test('视觉双关候选在重写提示里保留可舍弃的出口', () => {
   assert.match(prompt, /舍弃/);
 });
 
-test('图片文化回复只有情绪标签且未命中 JEV 落点时判为泛化', () => {
+test('图片文化回复只有情绪标签且未命中 模型落点时判为泛化', () => {
   const options = {
     imageCultureMode: true,
     imageSemanticPoint: '两队肤色被并置成刻板印象反差',
   };
   assert.equal(reviewNormalReply('太抽象了，地狱笑话。', options).issues.includes('image-culture-generic'), true);
   assert.equal(reviewNormalReply('把两队肤色并置成刻板印象，确实够损。', options).issues.includes('image-culture-generic'), false);
-  // 没有 JEV 具体落点时不再用硬编码词表判定，避免逼模型往词表靠。
+  // 没有 模型具体落点时不再用硬编码词表判定，避免逼模型往词表靠。
   assert.equal(reviewNormalReply('太抽象了。', { imageCultureMode: true }).issues.includes('image-culture-generic'), false);
 });
 
@@ -722,15 +722,15 @@ test('攻击提示要求直接攻击，不强求逻辑关联或固定语料', ()
   assert.match(activePrompt, /15～70 个汉字/);
 });
 
-test('Jev 攻击策略按语境选择角度，不强制双亲侮辱或随机画面', () => {
+test('模型规划攻击策略按语境选择角度，不强制双亲侮辱或随机画面', () => {
   const prompt = buildAttackPrompt('你这回答答非所问，傻逼，怎么抓 P2？', {
-    jevAttackStrategy: {
+    plannedAttack: {
       decision: 'mixed', target: 'bot', targetConfidence: 0.95,
       intensity: 0.8, angle: 'logic', timing: 'after_answer',
       reason: '先回答问题，再抓答非所问回击',
     },
   });
-  assert.match(prompt, /Jev 语境策略/);
+  assert.match(prompt, /回合战术卡/);
   assert.match(prompt, /攻击具体逻辑、行为、态度、矛盾或荒诞处/);
   assert.doesNotMatch(prompt, /至少落成一次明确的人身攻击或双亲侮辱/);
   assert.doesNotMatch(prompt, /随机画面种子/);
@@ -826,7 +826,7 @@ test('攻击提示不再抽随机画面，要求从当前原话找落点', () =>
 
 test('对方质疑攻击性时提示要求二次加压，不停留在旁观点评', () => {
   const prompt = buildAttackPrompt('你的攻击性也是弱的不行，没有攻击力的龙图就仿佛我把你妈鲨了你却无能为力一样的软弱', {
-    jevAttackStrategy: {
+    plannedAttack: {
       decision: 'reply', target: 'bot', targetConfidence: 0.95,
       intensity: 0.62, angle: 'family_meme', timing: 'standalone',
     },

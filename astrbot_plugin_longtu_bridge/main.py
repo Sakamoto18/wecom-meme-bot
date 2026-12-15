@@ -71,7 +71,7 @@ CRAZY_THURSDAY_SLOTS = (
 ALLOWED_BRIDGE_SLASH_COMMANDS = {
     "/add", "/tag", "/del", "/rel", "/rel-list", "/rel-del",
     "/rel-import", "/rel-import-status", "/rel-import-end", "/rel-index-status",
-    "/stop", "/usage-report", "/persona", "/jev", "/crazy-thursday", "/crazy-thursday-add",
+    "/stop", "/usage-report", "/persona", "/crazy-thursday", "/crazy-thursday-add",
     "/crazy-thursday-list", "/crazy-thursday-del", "/learn-retry", "/learn-retry-status", "/learn-meme", "/learn-status", "/learn-report", "/learn-list", "/learn-review", "/learn-confirm", "/learn-cancel", "/指令", "/远行商人",
 }
 PURE_BOT_MENTION_TEXT = "（用户仅 @ 了你，没有附加文字）"
@@ -946,7 +946,7 @@ class LongtuQqBridge(Star):
         groups = report.get("groups") or []
         sources = report.get("sources") or []
         pricing = report.get("pricing") or {}
-        jev_pricing = pricing.get("jev") or {}
+        legacy_pricing = pricing.get("legacy") or {}
         catalog = await self._group_catalog()
         group_ids = [str(group.get("groupId") or "") for group in groups]
         missing_name_ids = [group_id for group_id in group_ids if group_id not in catalog]
@@ -967,7 +967,7 @@ class LongtuQqBridge(Star):
             search_cache_hits / search_total * 100 if search_total else 0
         )
         deepseek_cost = float(pricing.get("estimatedCostCny") or 0)
-        jev_total_cost = float(jev_pricing.get("jevEstimatedCostCny") or 0)
+        legacy_total_cost = float(legacy_pricing.get("legacyEstimatedCostCny") or 0)
         search_pricing = pricing.get("search") or {}
         llm_calls = int(totals.get("llmCalls") or 0)
         primary_reply_calls = int(totals.get("primaryReplyCalls") or 0)
@@ -979,8 +979,8 @@ class LongtuQqBridge(Star):
         lines = [
             f"【龙玉涛 Bot 日报｜{report_date:%Y-%m-%d}{header_suffix}】",
             (
-                f"主模型已计价约 {self._money(deepseek_cost)}｜Jev 已计价约 "
-                f"{self._money(jev_total_cost)}｜消息 "
+                f"主模型已计价约 {self._money(deepseek_cost)}｜历史模型已计价约 "
+                f"{self._money(legacy_total_cost)}｜消息 "
                 f"{self._number(totals.get('requests'))}｜主模型调用 "
                 f"{self._number(llm_calls)} 次（主回复 "
                 f"{self._number(primary_reply_calls)}、复核 "
@@ -1003,32 +1003,32 @@ class LongtuQqBridge(Star):
             f"搜索未计价 {int(search_pricing.get('searchUnpricedCalls') or 0)} 次｜"
             f"扣费待确认 {int(search_pricing.get('searchUnknownCalls') or 0)} 次"
         )
-        jev_calls = int(jev_pricing.get("jevCalls") or 0)
-        jev_input_tokens = int(jev_pricing.get("jevInputTokens") or 0)
-        jev_output_tokens = int(jev_pricing.get("jevOutputTokens") or 0)
-        jev_total_tokens = int(jev_pricing.get("jevTotalTokens") or 0)
-        jev_cost_usd = float(jev_pricing.get("jevEstimatedCostUsd") or 0)
-        jev_cost_cny = float(jev_pricing.get("jevEstimatedCostCny") or 0)
-        if jev_calls or jev_input_tokens or jev_cost_usd:
-            if jev_cost_cny:
-                jev_cost = f"约 {self._money(jev_cost_cny)}"
-                if jev_cost_usd:
-                    jev_cost += f"（${jev_cost_usd:.6f}）"
-            elif jev_cost_usd:
-                jev_cost = f"${jev_cost_usd:.6f}"
+        legacy_calls = int(legacy_pricing.get("legacyCalls") or 0)
+        legacy_input_tokens = int(legacy_pricing.get("legacyInputTokens") or 0)
+        legacy_output_tokens = int(legacy_pricing.get("legacyOutputTokens") or 0)
+        legacy_total_tokens = int(legacy_pricing.get("legacyTotalTokens") or 0)
+        legacy_cost_usd = float(legacy_pricing.get("legacyEstimatedCostUsd") or 0)
+        legacy_cost_cny = float(legacy_pricing.get("legacyEstimatedCostCny") or 0)
+        if legacy_calls or legacy_input_tokens or legacy_cost_usd:
+            if legacy_cost_cny:
+                legacy_cost = f"约 {self._money(legacy_cost_cny)}"
+                if legacy_cost_usd:
+                    legacy_cost += f"（${legacy_cost_usd:.6f}）"
+            elif legacy_cost_usd:
+                legacy_cost = f"${legacy_cost_usd:.6f}"
             else:
-                jev_cost = "未计价"
+                legacy_cost = "未计价"
             lines.append(
-                f"Jev：{self._number(jev_calls)} 次（成功 "
-                f"{self._number(jev_pricing.get('jevSucceededCalls'))}、失败 "
-                f"{self._number(jev_pricing.get('jevFailedCalls'))}）｜输入 "
-                f"{self._number(jev_input_tokens)}、输出 "
-                f"{self._number(jev_output_tokens)}、总计 "
-                f"{self._number(jev_total_tokens)} token｜费用 {jev_cost}"
+                f"历史模型：{self._number(legacy_calls)} 次（成功 "
+                f"{self._number(legacy_pricing.get('legacySucceededCalls'))}、失败 "
+                f"{self._number(legacy_pricing.get('legacyFailedCalls'))}）｜输入 "
+                f"{self._number(legacy_input_tokens)}、输出 "
+                f"{self._number(legacy_output_tokens)}、总计 "
+                f"{self._number(legacy_total_tokens)} token｜费用 {legacy_cost}"
             )
-            if int(jev_pricing.get("jevUnpricedCalls") or 0) > 0:
+            if int(legacy_pricing.get("legacyUnpricedCalls") or 0) > 0:
                 lines.append(
-                    f"Jev 费用提醒：{self._number(jev_pricing.get('jevUnpricedCalls'))} 次调用"
+                    f"历史模型 费用提醒：{self._number(legacy_pricing.get('legacyUnpricedCalls'))} 次调用"
                     "缺少可计价输入 Token，已记录但未计费。"
                 )
         private_cost = float(private_usage.get("estimatedCostCny") or 0)
@@ -1043,13 +1043,13 @@ class LongtuQqBridge(Star):
         private_channels = channel_call_summary(private_usage)
         if private_channels:
             lines.append(f"私聊 / 后台学习 / 未归属群渠道：{private_channels}")
-        private_jev_calls = int(private_usage.get("jevCalls") or 0)
-        if private_jev_calls:
-            private_jev_cost = float(private_usage.get("jevEstimatedCostCny") or 0)
+        private_legacy_calls = int(private_usage.get("legacyCalls") or 0)
+        if private_legacy_calls:
+            private_legacy_cost = float(private_usage.get("legacyEstimatedCostCny") or 0)
             lines.append(
-                f"私聊 Jev：{self._number(private_jev_calls)} 次｜输入 "
-                f"{self._number(private_usage.get('jevInputTokens'))} token｜费用 "
-                f"{self._money(private_jev_cost)}",
+                f"私聊 历史模型：{self._number(private_legacy_calls)} 次｜输入 "
+                f"{self._number(private_usage.get('legacyInputTokens'))} token｜费用 "
+                f"{self._money(private_legacy_cost)}",
             )
         skipped_reviews = int(totals.get("skippedSecondaryReviews") or 0)
         if skipped_reviews:
@@ -1117,7 +1117,7 @@ class LongtuQqBridge(Star):
                 display = f"{label}（{group_id}）" if label else group_id
                 tokens = int(group.get("totalTokens") or 0)
                 group_cost = float(group.get("estimatedCostCny") or 0)
-                group_jev_cost = float(group.get("jevEstimatedCostCny") or 0)
+                group_legacy_cost = float(group.get("legacyEstimatedCostCny") or 0)
                 search_calls = int(group.get("searchCalls") or 0)
                 group_input_tokens = int(group.get("inputTokens") or 0)
                 group_cached_input_tokens = int(group.get("cachedInputTokens") or 0)
@@ -1125,32 +1125,32 @@ class LongtuQqBridge(Star):
                     group_cached_input_tokens / group_input_tokens * 100
                     if group_input_tokens else 0
                 )
-                jev_label = (
-                    f"｜Jev {self._number(group.get('jevCalls'))}次"
-                    if int(group.get("jevCalls") or 0) else ""
+                legacy_label = (
+                    f"｜历史模型 {self._number(group.get('legacyCalls'))}次"
+                    if int(group.get("legacyCalls") or 0) else ""
                 )
                 lines.append(
                     f"{index}. {display}｜主模型已计价 {self._money(group_cost)}｜"
-                    f"Jev 已计价 {self._money(group_jev_cost)}｜消息 "
+                    f"历史模型已计价 {self._money(group_legacy_cost)}｜消息 "
                     f"{self._number(group.get('requests'))}｜"
                     f"主模型调用 {self._number(group.get('llmCalls'))}｜"
                     f"主模型 Token {self._number(tokens)}｜缓存 {group_llm_cache_rate:.1f}%｜"
-                    f"搜索 {self._number(search_calls)}{jev_label}",
+                    f"搜索 {self._number(search_calls)}{legacy_label}",
                 )
                 group_channels = channel_call_summary(group)
                 if group_channels:
                     lines.append(f"  渠道：{group_channels}")
             top_deepseek_cost = float(groups[0].get("estimatedCostCny") or 0)
-            top_jev_cost = float(groups[0].get("jevEstimatedCostCny") or 0)
+            top_legacy_cost = float(groups[0].get("legacyEstimatedCostCny") or 0)
             top_deepseek_share = (
                 top_deepseek_cost / deepseek_cost * 100
                 if deepseek_cost else 0
             )
-            top_jev_share = top_jev_cost / jev_total_cost * 100 if jev_total_cost else 0
-            if max(top_deepseek_share, top_jev_share) >= 50:
+            top_legacy_share = top_legacy_cost / legacy_total_cost * 100 if legacy_total_cost else 0
+            if max(top_deepseek_share, top_legacy_share) >= 50:
                 lines.append(
                     f"提醒：第一名群占主模型已计价费用 {top_deepseek_share:.1f}%、"
-                    f"Jev 费用 {top_jev_share:.1f}%，用量较集中。",
+                    f"历史模型 费用 {top_legacy_share:.1f}%，用量较集中。",
                 )
         else:
             lines.append("本期没有群聊上游调用。")

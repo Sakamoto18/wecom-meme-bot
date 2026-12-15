@@ -29,14 +29,14 @@ def money(value):
 
 
 def parts(row):
-    return [number(row.get('uncachedInputCostCny')) + number(row.get('jevUncachedInputCostCny')),
-            number(row.get('cachedInputCostCny')) + number(row.get('jevCachedInputCostCny')),
-            number(row.get('outputCostCny')) + number(row.get('jevOutputCostCny')),
+    return [number(row.get('uncachedInputCostCny')) + number(row.get('legacyUncachedInputCostCny')),
+            number(row.get('cachedInputCostCny')) + number(row.get('legacyCachedInputCostCny')),
+            number(row.get('outputCostCny')) + number(row.get('legacyOutputCostCny')),
             number(row.get('searchEstimatedCostCny'))]
 
 
 def total(row):
-    return (number(row.get('estimatedCostCny')) + number(row.get('jevEstimatedCostCny'))
+    return (number(row.get('estimatedCostCny')) + number(row.get('legacyEstimatedCostCny'))
             + number(row.get('searchEstimatedCostCny')))
 
 
@@ -276,7 +276,7 @@ def report_rows(report, names):
         row['label'] = names.get(str(row['groupId'])) or ('官方 QQ 群' if official else str(row['groupId']))
         row['displayId'] = 'QQ 官方 Bot' if official else str(row['groupId'])
     private = dict(report.get('privateUsage') or {})
-    if any(number(private.get(k)) for k in ('requests', 'llmCalls', 'searchCalls', 'jevCalls')) or total(private):
+    if any(number(private.get(k)) for k in ('requests', 'llmCalls', 'searchCalls', 'legacyCalls')) or total(private):
         result.append({**private, 'label': '私聊 / 后台学习 / 未归属群', 'groupId': '独立统计'})
     return result
 
@@ -292,17 +292,17 @@ def render_usage_report(report, names=None):
     pages = [group_rows[i:i + PAGE_SIZE] for i in range(0, len(group_rows), PAGE_SIZE)] or [[]]
     pages[-1].extend(private_rows)
     pricing = report.get('pricing') or {}
-    jev = pricing.get('jev') or {}
+    legacy = pricing.get('legacy') or {}
     search = pricing.get('search') or {}
     totals = report.get('totals') or {}
-    grand_total = number(pricing.get('estimatedCostCny')) + number(jev.get('jevEstimatedCostCny')) + number(search.get('searchEstimatedCostCny'))
+    grand_total = number(pricing.get('estimatedCostCny')) + number(legacy.get('legacyEstimatedCostCny')) + number(search.get('searchEstimatedCostCny'))
     axis_max = max([sum(parts(row)) for row in rows] + [0.01])
     start = datetime.fromtimestamp(number(report.get('startAt')) / 1000, TZ)
     end = datetime.fromtimestamp(number(report.get('endAt')) / 1000, TZ)
     period = f'{start:%Y.%m.%d %H:%M} — {end:%m.%d %H:%M}  北京时间'
     missing = int(number(search.get('searchUnpricedCalls')))
     unknown = int(number(search.get('searchUnknownCalls')))
-    unpriced_models = int(number(pricing.get('unpricedCalls')) + number(jev.get('jevUnpricedCalls')))
+    unpriced_models = int(number(pricing.get('unpricedCalls')) + number(legacy.get('legacyUnpricedCalls')))
     incomplete = missing or unknown or unpriced_models
     search_label = 'Exa 搜索 · 已计价' if missing or unknown else 'Exa 搜索'
     search_value = money(search.get('searchEstimatedCostCny'))
@@ -357,12 +357,12 @@ def render_usage_report(report, names=None):
         text(64, 104, period, 21, '#B0BED2')
         text(64, 155, '已计价费用（估算 · CNY）', 23, '#B0BED2')
         text(64, 189, money(grand_total), 51, '#FFFFFF')
-        text(650, 166, f"消息 {int(number(totals.get('requests'))):,}   模型调用 {int(number(totals.get('llmCalls')) + number(jev.get('jevCalls'))):,}", 24, '#FFFFFF', 460)
+        text(650, 166, f"消息 {int(number(totals.get('requests'))):,}   模型调用 {int(number(totals.get('llmCalls')) + number(legacy.get('legacyCalls'))):,}", 24, '#FFFFFF', 460)
         text(650, 211, f"搜索 API {int(number(totals.get('searchCalls'))):,}   缓存命中 {int(number(totals.get('searchCacheHits'))):,}", 23, '#B0BED2', 460)
         metrics = [('主模型', money(pricing.get('estimatedCostCny')), COLORS[0]),
-                   ('Jev', money(jev.get('jevEstimatedCostCny')), COLORS[2]),
+                   ('历史模型', money(legacy.get('legacyEstimatedCostCny')), COLORS[2]),
                    (search_label, search_value, COLORS[3]),
-                   ('模型输入缓存命中', percent(number(totals.get('cachedInputTokens')) + number(jev.get('jevCachedInputTokens')), number(totals.get('inputTokens')) + number(jev.get('jevInputTokens'))), COLORS[1])]
+                   ('模型输入缓存命中', percent(number(totals.get('cachedInputTokens')) + number(legacy.get('legacyCachedInputTokens')), number(totals.get('inputTokens')) + number(legacy.get('legacyInputTokens'))), COLORS[1])]
         if channel_rows:
             channels = {c['id']: c for c in report['modelChannels']}
             official = channels.get('official-api') or {}
@@ -406,8 +406,8 @@ def render_usage_report(report, names=None):
                     draw.rectangle((x, y + 39, x + length, y + 60), fill=color)
                     x += length
             text(988, y + 28, money(total(row)), 23, width=150)
-            inputs = number(row.get('inputTokens')) + number(row.get('jevInputTokens'))
-            cached = number(row.get('cachedInputTokens')) + number(row.get('jevCachedInputTokens'))
+            inputs = number(row.get('inputTokens')) + number(row.get('legacyInputTokens'))
+            cached = number(row.get('cachedInputTokens')) + number(row.get('legacyCachedInputTokens'))
             calls = int(number(row.get('searchCalls')))
             hits = int(number(row.get('searchCacheHits')))
             details = f'输入缓存 {percent(cached, inputs)}   ·   搜索 {calls} 次 / 缓存 {hits} 次'

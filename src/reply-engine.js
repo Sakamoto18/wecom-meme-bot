@@ -13,8 +13,6 @@ import { selectReplyStyle, replyStylePrompt, reviewReplyStyle } from './tieba-st
 import { ASSOCIATION_SCOPE, learnTextAssociation, taughtAssociationPrompt, selectLearnedAssociation, associationTransferPrompt } from './association-learning.js';
 import { REPLY_EXPRESSION_PROMPT, stripReplyActing, hasReplyProcessNarration, removeReplyProcessNarration, hasBrokenReplyParentheses, guardFinalReply } from './reply-expression.js';
 import {
-  buildSourceScope,
-  normalizeSourceCandidates,
   searchWithSourceScope,
   sourceScopeFromText,
 } from './search-scope.js';
@@ -59,7 +57,6 @@ import {
   FORWARD_SUMMARY_PROMPT,
   isImageEvaluationIntent,
 } from './image-reply-context.js';
-import { buildJevSemanticPrompt, buildJevStylePrompt } from './jev-atmosphere-gate.js';
 import { MENTION_INTENT_PROMPT, parseMentionIntent, shouldCheckMentionIntent } from './mention-intent.js';
 import { buildCultureRecallContext } from './cultural-retrieval.js';
 import {
@@ -523,83 +520,6 @@ function evidenceMentionsRecentDate(context, recentDateHint) {
   ].some((variant) => source.includes(variant));
 }
 
-function normalizedJevCulture(style = {}) {
-  const requestedDomain = ['longtu', 'general', 'platform', 'none'].includes(style.cultureDomain)
-    ? style.cultureDomain : 'none';
-  const longtu = requestedDomain === 'longtu' || Number(style.longtuLookupNeeded) >= 0.7;
-  const retrievalNeeded = Math.max(
-    Number(style.retrievalNeeded) || 0,
-    Number(style.cultureLookupNeeded) || 0,
-    Number(style.longtuLookupNeeded) || 0,
-    Number(style.imageCultureNeeded) || 0,
-    Number(style.imageFactCheckNeeded) || 0,
-  );
-  // A general chat model may return a high lookup probability while leaving
-  // the enum at `none`. Preserve the model's uncertainty, but route a strong
-  // request to the general culture search (or the Longtu/Tieba path) instead
-  // of silently discarding the signal.
-  const domain = requestedDomain !== 'none'
-    ? requestedDomain
-    : (longtu ? 'longtu' : retrievalNeeded >= 0.55 ? 'general' : 'none');
-  const terms = [...new Set([
-    ...(Array.isArray(style.longtuTerms) ? style.longtuTerms : []),
-    ...(Array.isArray(style.queryTerms) ? style.queryTerms : []),
-  ].map((value) => String(value ?? '').trim()).filter(Boolean))].slice(0, 8);
-  return {
-    domain,
-    platform: ['bilibili', 'xiaohongshu', 'douyin', 'weibo', 'tieba'].includes(String(style.platform ?? ''))
-      ? String(style.platform)
-      : 'unknown',
-    longtu,
-    retrievalNeeded,
-    factLookupNeeded: Number(style.factLookupNeeded) || 0,
-    timeSensitive: Number(style.timeSensitive) || 0,
-    unknownConcept: style.unknownConcept === true,
-    terms: [...new Set([
-      ...terms,
-      ...(Array.isArray(style.imageQueryTerms) ? style.imageQueryTerms : []),
-    ])].slice(0, 8),
-    imageCultureNeeded: Number(style.imageCultureNeeded) || 0,
-    imageFactCheckNeeded: Number(style.imageFactCheckNeeded) || 0,
-    imageCompleteReadingNeeded: Number(style.imageCompleteReadingNeeded) || 0,
-  };
-}
-
-function normalizedJevAttackStrategy(style = {}) {
-  const value = style?.attackStrategy && typeof style.attackStrategy === 'object'
-    ? style.attackStrategy : style;
-  const decision = ['none', 'reply', 'target', 'mixed'].includes(String(value?.decision ?? ''))
-    ? String(value.decision) : 'none';
-  const target = [
-    'bot', 'current_speaker', 'mentioned_member', 'quoted_author', 'content', 'uncertain',
-  ].includes(String(value?.target ?? '')) ? String(value.target) : 'uncertain';
-  const angle = [
-    'logic', 'behavior', 'attitude', 'contradiction', 'absurdity', 'family_meme', 'none',
-  ].includes(String(value?.angle ?? '')) ? String(value.angle) : 'none';
-  const timing = ['before_answer', 'after_answer', 'standalone', 'none'].includes(String(value?.timing ?? ''))
-    ? String(value.timing) : 'none';
-  return {
-    decision,
-    target,
-    angle,
-    timing,
-    intensity: Math.max(0, Math.min(1, Number(value?.intensity) || 0)),
-    answerRequired: Math.max(0, Math.min(1, Number(value?.answerRequired) || 0)),
-    targetConfidence: Math.max(0, Math.min(1, Number(value?.targetConfidence) || 0)),
-    reason: String(value?.reason ?? '').trim().slice(0, 220),
-  };
-}
-
-function jevSemanticAttackEnabled(strategy, options = {}) {
-  if (!strategy || !['reply', 'target', 'mixed'].includes(strategy.decision)) return false;
-  if (strategy.target === 'content' || strategy.target === 'uncertain') return false;
-  if (strategy.targetConfidence < 0.65 || strategy.intensity < 0.35) return false;
-  if (strategy.target === 'bot' && options.interactionContext?.hasThirdPartyTarget) return false;
-  if (strategy.target === 'quoted_author' && !options.interactionContext?.quotedAuthorLabel) return false;
-  if (strategy.target === 'mentioned_member' && !(options.interactionContext?.targetLabels?.length > 0)) return false;
-  return true;
-}
-
 function combineCultureSearchResults(results = []) {
   const usable = results.filter(Boolean);
   const rows = [...new Map(usable.flatMap((result) => result.results ?? [])
@@ -897,7 +817,6 @@ async function generateConversationReplyDraft(options) {
     directBotMention = false,
     activeReply = false,
     activeReplyPriority = '',
-    jevStyle: inputJevStyle = null,
     replySequence = false,
     secondaryReviewDecider,
     imageBlocks = [],
@@ -934,7 +853,6 @@ async function generateConversationReplyDraft(options) {
     turnPlan = null,
   } = options;
 
-  const jevStyle = turnPlan ? null : inputJevStyle;
   const webSearch = evidenceScopedSearch(rawWebSearch, questionEvidence);
 
   const continueKnowledgeAfterFailure = async resolved => {
@@ -1091,11 +1009,6 @@ async function generateConversationReplyDraft(options) {
     hasImageContext,
     hasQuotedContent,
   });
-  // Keep the culture signal available before the dedicated attack branch. Jev
-  // is no longer allowed to write the answer, but its explicit unknown-term
-  // signal can still tell the attack turn that it needs a cheap wiki lookup.
-  const jevCulture = normalizedJevCulture(jevStyle ?? {});
-  const jevAttackStrategy = normalizedJevAttackStrategy(jevStyle ?? {});
   const plannedAttackCard = turnPlan?.attack && typeof turnPlan.attack === 'object'
     ? {
       decision: ['none', 'content', 'reply', 'target', 'mixed'].includes(String(turnPlan.attack.decision))
@@ -1152,16 +1065,9 @@ async function generateConversationReplyDraft(options) {
     && (isDirectBotAttack(content)
       || isExplicitThirdPartyAttackRequest(content, interactionContext)
       || isAttackFrameChallenge(content, history));
-  // Jev can suppress a weak lexical candidate when it recognizes quoted or
-  // descriptive language, but never suppresses an explicit direct attack.
-  const jevRejectsWeakAttack = jevStyle
-    && jevAttackStrategy.decision === 'none'
-    && jevAttackStrategy.targetConfidence >= 0.7
-    && !explicitStrongAttack;
   const attackStyle = !recordSummary && !learnedMemeTurn && !associationLearning && (
     explicitStrongAttack
-    || (lexicalAttackStyle && !jevRejectsWeakAttack)
-    || jevSemanticAttackEnabled(jevAttackStrategy, { interactionContext })
+    || lexicalAttackStyle
     || plannedPersonalAttack
   );
   const personaContextForAttack = attackPersonaContext(personaContext);
@@ -1454,12 +1360,8 @@ async function generateConversationReplyDraft(options) {
   ).map((query) => String(query ?? '').replace(/\s+/gu, ' ').trim().slice(0, 180))
     .filter(Boolean)
     .slice(0, 2);
-  const jevAttackCultureQueries = jevCulture.unknownConcept
-    ? jevCulture.terms
-    : [];
   const attackKnowledgeQueries = [...new Set([
     ...plannedAttackCultureQueries,
-    ...jevAttackCultureQueries,
   ].map((query) => String(query ?? '').replace(/\s+/gu, ' ').trim().slice(0, 180)))]
     .filter((query) => isConcretePlannerQuery(query))
     .slice(0, 2);
@@ -1572,7 +1474,6 @@ async function generateConversationReplyDraft(options) {
           history,
           interactionContext,
           activeReply,
-          jevAttackStrategy,
           plannedAttack,
         }),
       ].filter(Boolean).join('\n\n'),
@@ -1590,8 +1491,6 @@ async function generateConversationReplyDraft(options) {
       interactionContext,
       userContent: content,
       plannedAttack,
-      jevAttackStrategy: jevSemanticAttackEnabled(jevAttackStrategy, { interactionContext })
-        ? jevAttackStrategy : null,
     };
     const firstReview = reviewAttackReply(firstDraft, attackReviewOptions);
     let answer = firstDraft;
@@ -1622,7 +1521,6 @@ async function generateConversationReplyDraft(options) {
               history,
               interactionContext,
               activeReply,
-              jevAttackStrategy,
               plannedAttack,
             },
           ),
@@ -1672,9 +1570,10 @@ async function generateConversationReplyDraft(options) {
     };
   }
 
+  const plannedCultureDomain = turnPlan?.search?.cultureDomain;
   const useLongtuKnowledge = !attackStyle && (
-    shouldSearchLongtuKnowledge(content)
-    || (longtuRetrievalEnabled && jevCulture.longtu && jevCulture.retrievalNeeded >= 0.55)
+    plannedCultureDomain === 'longtu'
+    || (!plannedCultureDomain && shouldSearchLongtuKnowledge(content))
   );
   const useCurrentInformation = !attackStyle && shouldSearchCurrentInformation(content);
   const imageSearch = Array.isArray(imageSearchQueries);
@@ -1708,13 +1607,7 @@ async function generateConversationReplyDraft(options) {
     hasImageContext,
     imageInformationLevel: imageInformationPolicy?.level,
     explicitImageSearch,
-    cultureDomain: jevCulture.domain,
-    cultureLookupNeeded: jevCulture.retrievalNeeded,
     lyricTemplateMode,
-    longtuLookupNeeded: jevCulture.longtu ? jevCulture.retrievalNeeded : 0,
-    factLookupNeeded: jevCulture.factLookupNeeded,
-    timeSensitive: jevCulture.timeSensitive,
-    unknownConcept: jevCulture.unknownConcept,
     semanticImageSearch,
     plannerPlan: turnPlan,
   });
@@ -1742,7 +1635,7 @@ async function generateConversationReplyDraft(options) {
     && plannedFactQueries.length > 0;
   const plannedCultureSearchRequested = turnPlan?.search?.cultureNeeded === true
     && plannedCultureQueries.length > 0;
-  const cultureGroundingSignal = plannedCultureSearchRequested || jevCulture.unknownConcept === true;
+  const cultureGroundingSignal = plannedCultureSearchRequested;
   // The semantic retrieval request is sufficient; image labels cannot veto it.
   const plannedFactEligible = plannedFactSearchRequested;
   // Culture grounding is evidence work, not a competing persona mode. An
@@ -1762,16 +1655,14 @@ async function generateConversationReplyDraft(options) {
     : (useCurrentInformation
       || retrievalPolicy.recentEventRequested
       || retrievalPolicy.plannerFreshness === 'current'
-      || Number(jevCulture.timeSensitive) >= 0.5
       || recentSearchHint
       ? 'current' : 'general');
   const cultureSearchMode = useLongtuKnowledge ? 'longtu' : 'meme';
-  const unknownConcept = jevCulture.unknownConcept === true;
   // Ordinary banter should not carry a search tool at all. Giving every turn a
   // web_search function (and a prompt describing the tool) is what made casual
   // replies sound like a verification assistant even when no lookup was needed.
   const memeKnowledgeToolsAvailable = Boolean(
-    webSearchToolsAvailable && memeKnowledge && (unknownConcept || lyricTemplateMode),
+    webSearchToolsAvailable && memeKnowledge && lyricTemplateMode,
   );
   // Retrieval remains available after planning: the final model may discover
   // a missing premise in the full images/history. Existing tool-call caps apply.
@@ -1780,41 +1671,26 @@ async function generateConversationReplyDraft(options) {
     ...(memeKnowledge ? [MEME_KNOWLEDGE_TOOL] : []),
   ] : undefined;
   const cultureTerms = (
-    [...(semanticImageSearch ? queries : []), ...jevCulture.terms, ...plannedCultureQueries].join(' ')
+    [...(semanticImageSearch ? queries : []), ...plannedCultureQueries].join(' ')
     || String(currentQuestion || content || '').trim()
   ).slice(0, 120);
-  const cultureLookupQuery = (unknownConcept && !semanticImageSearch && !lyricTemplateMode
-    ? `wiki ${cultureTerms}` : cultureTerms).slice(0, 120);
+  const cultureLookupQuery = cultureTerms;
   const cultureQuery = plannedCultureQueries.length > 0
     ? plannedCultureQueries.join(' ').slice(0, 240)
-    : (unknownConcept || semanticImageSearch
-    ? cultureLookupQuery
-    : [
-      jevCulture.terms.join(' '),
-      String(currentQuestion || content || '').trim(),
-    ].filter(Boolean).join(' ').slice(0, 240));
-  const unknownConceptScope = {
+    : (semanticImageSearch ? cultureLookupQuery : String(currentQuestion || content || '').trim().slice(0, 240));
+  const cultureSourceScope = {
     candidates: [],
     // 中文梗优先从 B 站公开梗视频/专栏找语境，百科与 Wiki 只作补充。
     includeDomains: ['bilibili.com', 'b23.tv', 'baike.baidu.com', 'zh.moegirl.org.cn', 'zh.wikipedia.org', 'en.wikipedia.org'],
     crossCheck: false,
   };
-  const jevPlatformScope = buildSourceScope(normalizeSourceCandidates(
-    jevCulture.platform && !['unknown', 'general'].includes(jevCulture.platform)
-      ? [{
-        platform: jevCulture.platform,
-        confidence: 'medium',
-        evidence: 'Jev 根据当前语境识别出的平台候选，仅用于公开检索交叉验证',
-      }]
-      : [],
-  ));
   let cultureCard = null;
   let cultureCacheHit = false;
   let memeKnowledgeEntry = learnedPhraseEntry;
   let memeKnowledgeCacheHit = Boolean(learnedPhraseEntry);
   let abstractAssociationEntries = [...abstractSignalEntries];
   let abstractAssociationMemoryHit = false;
-  if (!memeKnowledgeEntry && !memeKnowledge?.recallCatalogue && (unknownConcept || lyricTemplateMode) && memeKnowledge && cultureTerms) {
+  if (!memeKnowledgeEntry && !memeKnowledge?.recallCatalogue && lyricTemplateMode && memeKnowledge && cultureTerms) {
     try {
       memeKnowledgeEntry = memeKnowledge.lookup(cultureTerms);
       memeKnowledgeCacheHit = Boolean(memeKnowledgeEntry);
@@ -1860,7 +1736,7 @@ async function generateConversationReplyDraft(options) {
     && !plannedCultureSearchRequested) {
     try {
       cultureCard = cultureCache.lookup(cultureLookupQuery, {
-        domain: useLongtuKnowledge ? 'longtu' : (jevCulture.domain !== 'none' ? jevCulture.domain : undefined),
+        domain: useLongtuKnowledge ? 'longtu' : undefined,
       });
       cultureCacheHit = Boolean(cultureCard);
     } catch {
@@ -2010,7 +1886,7 @@ async function generateConversationReplyDraft(options) {
     const webSelected = !turnPlan?.search?.cultureSources || turnPlan.search.cultureSources.includes('web');
     const tieba = useLongtuKnowledge && longtuRetrievalEnabled && longtuTiebaSearchEnabled;
     if (tieba) {
-      const terms = (jevCulture.terms.length > 0 ? jevCulture.terms : [cultureQuery])
+      const terms = (plannedCultureQueries.length ? plannedCultureQueries : [cultureQuery])
         .slice(0, Math.max(1, Number(longtuRetrievalMaxQueries) || 2));
       const tasks = (webSelected ? terms : []).map((term) => webSearch.search(term, {
         mode: 'longtu',
@@ -2063,9 +1939,9 @@ async function generateConversationReplyDraft(options) {
       return combined;
     }
     const textScope = sourceScopeFromText(cultureQuery);
-    const scope = (unknownConcept || semanticImageSearch || lyricTemplateMode)
-      ? unknownConceptScope
-      : (textScope.includeDomains.length > 0 ? textScope : jevPlatformScope);
+    const scope = (semanticImageSearch || lyricTemplateMode)
+      ? cultureSourceScope
+      : textScope;
     const searchOptions = {
       mode: cultureSearchMode,
       usageSource: `web-search-culture-${cultureSearchMode}`,
@@ -2139,7 +2015,7 @@ async function generateConversationReplyDraft(options) {
     && (cultureSearchResult.resultCount > 0 || cultureSearchResult.context)) {
     const freshCultureCard = buildCultureCard(cultureLookupQuery || cultureQuery, cultureSearchResult, {
       confidence: retrievalPolicy.confidence,
-      domain: useLongtuKnowledge ? 'longtu' : (jevCulture.domain === 'none' ? 'general' : jevCulture.domain),
+      domain: useLongtuKnowledge ? 'longtu' : 'general',
       lookupSource: useLongtuKnowledge && longtuRetrievalEnabled && longtuTiebaSearchEnabled ? 'tieba' : 'web',
       exactQuery: exactCultureQuery || cultureLookupQuery || cultureQuery,
       requireExactMatch: plannedCultureSearchRequested || lyricTemplateMode,
@@ -2153,7 +2029,7 @@ async function generateConversationReplyDraft(options) {
       }
     }
   }
-  if (typeof videoLearningGate !== 'function' && (unknownConcept || lyricTemplateMode) && !memeKnowledgeEntry
+  if (typeof videoLearningGate !== 'function' && lyricTemplateMode && !memeKnowledgeEntry
     && (cultureSearchResult.resultCount > 0 || cultureSearchResult.context)
     && memeKnowledge) {
     memeKnowledgeEntry = buildMemeKnowledgeEntry(cultureTerms, cultureSearchResult, {
@@ -2171,12 +2047,12 @@ async function generateConversationReplyDraft(options) {
   const cultureCardUsed = Boolean(cultureCard);
   const cultureEvidenceQuality = cultureCard?.evidenceQuality
     || (cultureCardUsed ? 'cached' : cultureEvidence.evidenceQuality);
-  const videoLearningTerm = (plannedCultureQueries[0] || jevCulture.terms[0] || '').trim();
+  const videoLearningTerm = (plannedCultureQueries[0] || '').trim();
   const forcedVideoLearning = videoLearningRequest?.directLink === true;
   const exaResults = [...(factSearchResult?.results ?? []), ...(cultureSearchResult?.results ?? [])];
   const eligibleLearning = typeof videoLearningGate === 'function'
     && (forcedVideoLearning || (!recordSummary && !activeReply && !passiveImageComment && !pureAttack))
-    && (forcedVideoLearning || plannedCultureSearchRequested || unknownConcept || lyricTemplateMode);
+    && (forcedVideoLearning || plannedCultureSearchRequested || lyricTemplateMode);
   const researchAssessment = eligibleLearning && !forcedVideoLearning && videoLearningTerm
     ? await assessMemeResearch({ chatClient, question: currentQuestion || content, history,
       term: videoLearningTerm, questionEvidence, sources: exaResults, entry: memeKnowledgeEntry, knowledgeContext }) : null;
@@ -2252,7 +2128,6 @@ async function generateConversationReplyDraft(options) {
   }
   const cultureGroundingRequired = Boolean(
     plannedCultureSearchRequested
-      || unknownConcept
       || lyricTemplateMode
       || (cultureSearchAttempted && Boolean(cultureQuery)),
   );
@@ -2309,7 +2184,6 @@ async function generateConversationReplyDraft(options) {
         isHighConfidenceCulturePolicy(retrievalPolicy) && cultureCardUsed
         || plannedCultureSearchRequested
         || lyricTemplateMode && cultureSearchAttempted
-        || unknownConcept
       ),
   );
   // Ordinary group chat only gets a hard fact/identity/security review. Length,
@@ -2335,7 +2209,6 @@ async function generateConversationReplyDraft(options) {
             ? 240
             : (searchEvidenceAvailable
               || retrievalPolicy.factEligible
-              || Number(jevCulture.timeSensitive) >= 0.5
               ? 1_800
               : 700)))));
   const webSearchStatus = buildWebSearchStatus({
@@ -2389,7 +2262,6 @@ async function generateConversationReplyDraft(options) {
     || cultureSearchAttempted
     || cultureCardUsed
     || memeKnowledgeEntry
-    || unknownConcept
     || imageMemeAnchorPriority
   );
   const memeCorpusNames = [
@@ -2437,8 +2309,6 @@ async function generateConversationReplyDraft(options) {
     cultureGroundingRequired,
     cultureEvidenceAvailable: Boolean(cultureCardUsed || cultureSearchResult.context || memeKnowledgeEntry),
     searchEvidenceAvailable,
-    cultureDomain: jevCulture.domain,
-    longtuLookupNeeded: jevCulture.longtu ? jevCulture.retrievalNeeded : 0,
     longtuSearchAttempted: Boolean(cultureSearchAttempted && useLongtuKnowledge && longtuRetrievalEnabled && longtuTiebaSearchEnabled),
     longtuSearchResultCount: useLongtuKnowledge ? cultureSearchResult.resultCount : 0,
     styleSignals,
@@ -2447,7 +2317,6 @@ async function generateConversationReplyDraft(options) {
     attackDuringAnswer: attackStyle && !pureAttack,
     imageDescriptionRequested,
     imageCultureMode,
-    jevAttackStrategy,
     plannedAttack,
     speechAct: turnPlan?.speechAct || '',
     retrievalRequested: factSearchAttempted || cultureSearchAttempted,
@@ -2463,7 +2332,6 @@ async function generateConversationReplyDraft(options) {
       interactionContext?.isCorrectionOfPreviousReply
         || interactionContext?.correctionCandidate,
     ),
-    imageSemanticPoint: String(jevStyle?.semanticPoint ?? ''),
     imageMemeClaim,
     imageSemanticFrame,
     imageMemeAnchorPriority,
@@ -2552,8 +2420,6 @@ async function generateConversationReplyDraft(options) {
     culturePrompt,
     memeKnowledgeContext,
     buildNormalReplyContextPrompt(normalPromptOptions),
-    hasImageContext ? '' : buildJevSemanticPrompt(jevStyle),
-    hasImageContext ? '' : buildJevStylePrompt(jevStyle),
     buildProtectedSelfIdentityPrompt(requiredIdentityRole),
     webSearchStatus,
     searchEvidencePrompt,
@@ -3057,8 +2923,6 @@ async function generateConversationReplyDraft(options) {
     groupStyleCharacters: groupStyleContext.length,
     naturalnessIssues: (review?.issues ?? []).filter((issue) => String(issue).startsWith('assistant-') || String(issue).startsWith('report-')),
     rewriteUsed: Boolean(qualityRewriteUsed || normalPersonaRewritten),
-    cultureDomain: jevCulture.domain,
-    longtuLookupNeeded: jevCulture.longtu ? jevCulture.retrievalNeeded : 0,
     longtuSearchAttempted: Boolean(cultureSearchAttempted && useLongtuKnowledge && longtuRetrievalEnabled && longtuTiebaSearchEnabled),
     longtuSearchResultCount: useLongtuKnowledge ? cultureSearchResult.resultCount : 0,
     searchGateReason: retrievalPolicy.reason,

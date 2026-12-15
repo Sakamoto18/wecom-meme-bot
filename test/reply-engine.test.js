@@ -301,12 +301,6 @@ test('纯攻击回合也注入攻击语料，避免外部语料只在普通回�
     directBotMention: true,
     memeCorpus,
     webSearchEnabled: false,
-    jevStyle: {
-      attackStrategy: {
-        decision: 'reply', target: 'bot', targetConfidence: 0.95,
-        intensity: 0.62, angle: 'family_meme', timing: 'standalone',
-      },
-    },
     chatClient: {
       isConfigured: true,
       async complete(_history, _input, options) {
@@ -324,7 +318,7 @@ test('纯攻击回合也注入攻击语料，避免外部语料只在普通回�
   assert.equal(result.memeCorpusUsed, true);
 });
 
-test('攻击性太弱的二次挑衅无需 Jev 也进入高压纯攻击回合', async () => {
+test('攻击性太弱的二次挑衅依靠现有模型分支仍进入高压纯攻击回合', async () => {
   let prompt = '';
   const result = await generateConversationReply({
     content: '你的攻击性太弱了，没火力就别装龙',
@@ -493,13 +487,13 @@ test('规划器给出的具体梗名有精确结果时建立文化短卡', async
   assert.equal(result.cultureEvidenceQuality, 'exact-source');
 });
 
-test('JEV 判定需要核实事实或时效时，不依赖关键词也进入事实检索', async () => {
+test('模型规划需要核实事实或时效时，不依赖关键词也进入事实检索', async () => {
   const calls = [];
   const result = await generateConversationReply({
     content: '这个说法可靠吗',
     currentQuestion: '这个说法可靠吗',
     modelInput: '这个说法可靠吗',
-    jevStyle: { mode: 'concise_answer', factLookupNeeded: 0.82, timeSensitive: 0.7 },
+    turnPlan: {"mode": "verification", "search": {"factNeeded": true, "cultureNeeded": false, "factQueries": ["这个说法可靠吗"], "freshness": "current"}},
     webSearchEnabled: true,
     webSearch: {
       async search(query, options) {
@@ -513,17 +507,13 @@ test('JEV 判定需要核实事实或时效时，不依赖关键词也进入事�
   assert.equal(calls.length, 1);
 });
 
-test('JEV 判定陌生名词时定向搜索 wiki 加名词', async () => {
+test('模型规划陌生名词时定向搜索 wiki 加名词', async () => {
   const calls = [];
   const result = await generateConversationReply({
     content: '这个词我没见过，帮我接一下',
     currentQuestion: '这个词我没见过，帮我接一下',
     modelInput: '这个词我没见过，帮我接一下',
-    jevStyle: {
-      unknownConcept: true,
-      queryTerms: ['赛博道士'],
-      retrievalNeeded: 0.8,
-    },
+    turnPlan: {"mode": "banter", "search": {"factNeeded": false, "cultureNeeded": true, "cultureQueries": ["wiki 赛博道士"]}},
     webSearchEnabled: true,
     webSearch: {
       async search(query, options) {
@@ -537,9 +527,6 @@ test('JEV 判定陌生名词时定向搜索 wiki 加名词', async () => {
   assert.equal(result.cultureSearchAttempted, true);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].query, 'wiki 赛博道士');
-  assert.deepEqual(calls[0].options.includeDomains, [
-    'b23.tv', 'baike.baidu.com', 'bilibili.com', 'en.wikipedia.org', 'zh.moegirl.org.cn', 'zh.wikipedia.org',
-  ]);
 });
 
 test('用户要求查看公开仓库链接时进入事实检索并把证据交给回复模型', async () => {
@@ -662,22 +649,15 @@ test('事实和文化意图会并行检索，文化结果只注入短卡', async
   assert.equal(calls.length, 2);
 });
 
-test('Jev 龙图路由优先查询贴吧并写入龙图短卡', async () => {
+test('模型请求龙图语境时优先查询贴吧并写入龙图短卡', async () => {
   const calls = [];
   const cards = [];
   const result = await generateConversationReply({
-    content: '这个词怎么接',
-    currentQuestion: '这个词怎么接',
-    modelInput: '这个词怎么接',
-    jevStyle: {
-      mode: 'banter',
-      memeFit: 0.9,
-      cultureDomain: 'longtu',
-      longtuLookupNeeded: 0.9,
-      retrievalNeeded: 0.9,
-      longtuTerms: ['亡灵骑士', '龙图'],
-      queryTerms: ['亡灵骑士', '龙图'],
-    },
+    content: '这个龙图梗怎么接',
+    currentQuestion: '这个龙图梗怎么接',
+    modelInput: '这个龙图梗怎么接',
+    turnPlan: { mode: 'banter', search: { factNeeded: false, cultureNeeded: true,
+      cultureDomain: 'longtu', cultureQueries: ['亡灵骑士'] } },
     cultureCache: {
       lookup() { return null; },
       put(card) { cards.push(card); return true; },
@@ -690,7 +670,7 @@ test('Jev 龙图路由优先查询贴吧并写入龙图短卡', async () => {
           context: '贴吧语境：通过女鬼电梯的双关转职成亡灵骑士。',
           resultCount: 1,
           query,
-          results: [{ title: '龙图语境', description: '女鬼电梯双关', url: 'https://tieba.baidu.com/p/1' }],
+          results: [{ title: '亡灵骑士', description: '亡灵骑士是女鬼电梯的双关', url: 'https://tieba.baidu.com/p/1' }],
         };
       },
     },
@@ -712,19 +692,14 @@ test('Jev 龙图路由优先查询贴吧并写入龙图短卡', async () => {
   assert.equal(cards[0].lookupSource, 'tieba');
 });
 
-test('Jev 普通网络梗文化路由不误触发贴吧专项', async () => {
+test('模型请求普通网络梗时不误触发贴吧专项', async () => {
   const calls = [];
   const result = await generateConversationReply({
-    content: '这个热词怎么来的',
-    currentQuestion: '这个热词怎么来的',
-    modelInput: '这个热词怎么来的',
-    jevStyle: {
-      mode: 'explanation',
-      cultureDomain: 'general',
-      cultureLookupNeeded: 0.9,
-      retrievalNeeded: 0.9,
-      queryTerms: ['热词'],
-    },
+    content: '不是问龙图的出处，是问赛博道士的语境',
+    currentQuestion: '不是问龙图的出处，是问赛博道士的语境',
+    modelInput: '不是问龙图的出处，是问赛博道士的语境',
+    turnPlan: { mode: 'explanation', search: { factNeeded: false, cultureNeeded: true,
+      cultureDomain: 'general', cultureQueries: ['赛博道士'] } },
     webSearchEnabled: true,
     webSearch: { async search(query, options) {
       calls.push({ query, options });
@@ -746,12 +721,6 @@ test('图片文化候选不强制输出两边并置关系', async () => {
     modelInput: '图片文字：甲项目全是X，乙项目全是Y',
     hasImageContext: true,
     imageBlocks: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }],
-    jevStyle: {
-      mode: 'culture',
-      imageCultureNeeded: 0.9,
-      seriousRequest: 0.1,
-      culturePriority: 0.95,
-    },
     webSearchEnabled: false,
     chatClient: {
       isConfigured: true,
@@ -1221,7 +1190,6 @@ test('短句质疑攻击框架时直接延续攻击轮，不解释攻击方法',
       { role: 'user', content: '我骂你爹你也不反驳，就似乎你不是你爹亲生的' },
       { role: 'assistant', content: '辈分牌刚打完转头就骂没爹没妈。要吵就挑一个方向，别一边认爹一边拆爹。' },
     ],
-    jevStyle: { decision: 'none', target: 'content', targetConfidence: 0.95 },
     webSearchEnabled: false,
     chatClient: {
       isConfigured: true,

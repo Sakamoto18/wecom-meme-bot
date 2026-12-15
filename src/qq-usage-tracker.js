@@ -30,21 +30,6 @@ const LOCALLY_REPAIRABLE_REVIEW_ISSUES = new Set([
 const PRICE_UNIT_TOKENS = 1_000_000;
 const DEEPSEEK_PRICING_SOURCE = 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/';
 const DEEPSEEK_PRICING_CHECKED_AT = '2026-09-10';
-const JEV_PRICING_SOURCE = 'https://docs.bailian.console.aliyun.com/zh/model-studio/qwen3-7-plus';
-const JEV_PRICING_CHECKED_AT = '2026-10-21';
-const JEV_DEEPSEEK_PRICING_SOURCE = DEEPSEEK_PRICING_SOURCE;
-const JEV_DEEPSEEK_PRICING_CHECKED_AT = DEEPSEEK_PRICING_CHECKED_AT;
-const JEV_PRICING_REGION = '华北2（北京）';
-const JEV_PRICING_MODEL = 'qwen3.7-plus';
-const JEV_LONG_CONTEXT_THRESHOLD_TOKENS = 256_000;
-const DEFAULT_JEV_PRICING_CNY = Object.freeze({
-  short: Object.freeze({ input: 2, cachedInput: 0.4, output: 8 }),
-  long: Object.freeze({ input: 6, cachedInput: 1.2, output: 24 }),
-});
-const DEFAULT_JEV_DEEPSEEK_PRICING_CNY = Object.freeze({
-  short: Object.freeze({ input: 1, cachedInput: 0.02, output: 4 }),
-  long: Object.freeze({ input: 1, cachedInput: 0.02, output: 4 }),
-});
 // Flash 价格按 DeepSeek-V4.1-Flash。旧模型名 deepseek-v4-flash、
 // deepseek-v4-flash-vision-exp 已下线，请求由 V4.1-Flash 承接并按 Flash 价计费，
 // 因此三个 flash 键共用同一份价格。
@@ -101,48 +86,6 @@ function percentage(value, fallback = 0) {
 function positivePrice(value, fallback) {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
-}
-
-function normalizeJevPricing(options = {}) {
-  const model = String(options.model ?? JEV_PRICING_MODEL).trim() || JEV_PRICING_MODEL;
-  const isDeepSeek = /^deepseek(?:-|$)/i.test(model);
-  const defaults = isDeepSeek
-    ? DEFAULT_JEV_DEEPSEEK_PRICING_CNY
-    : DEFAULT_JEV_PRICING_CNY;
-  const short = options.short ?? {};
-  const long = options.long ?? {};
-  return {
-    provider: String(options.provider ?? (isDeepSeek ? 'deepseek' : 'aliyun-bailian')).trim()
-      || (isDeepSeek ? 'deepseek' : 'aliyun-bailian'),
-    priceSourceUrl: String(options.priceSourceUrl
-      ?? (isDeepSeek ? JEV_DEEPSEEK_PRICING_SOURCE : JEV_PRICING_SOURCE)).trim()
-      || (isDeepSeek ? JEV_DEEPSEEK_PRICING_SOURCE : JEV_PRICING_SOURCE),
-    checkedAt: String(options.checkedAt
-      ?? (isDeepSeek ? JEV_DEEPSEEK_PRICING_CHECKED_AT : JEV_PRICING_CHECKED_AT)).trim()
-      || (isDeepSeek ? JEV_DEEPSEEK_PRICING_CHECKED_AT : JEV_PRICING_CHECKED_AT),
-    region: String(options.region ?? JEV_PRICING_REGION).trim() || JEV_PRICING_REGION,
-    model,
-    thresholdTokens: positiveInteger(
-      options.thresholdTokens,
-      JEV_LONG_CONTEXT_THRESHOLD_TOKENS,
-    ) || JEV_LONG_CONTEXT_THRESHOLD_TOKENS,
-    short: {
-      input: positivePrice(short.input, defaults.short.input),
-      cachedInput: positivePrice(
-        short.cachedInput,
-        defaults.short.cachedInput,
-      ),
-      output: positivePrice(short.output, defaults.short.output),
-    },
-    long: {
-      input: positivePrice(long.input, defaults.long.input),
-      cachedInput: positivePrice(
-        long.cachedInput,
-        defaults.long.cachedInput,
-      ),
-      output: positivePrice(long.output, defaults.long.output),
-    },
-  };
 }
 
 function ascendingIntegerList(value, fallback, expectedLength) {
@@ -291,15 +234,15 @@ function modelChannel(model) {
   return ['other-api', '其他 / 未识别渠道'];
 }
 
-function calculateModelChannels(llmRows, jevRows, jevPricing) {
+function calculateModelChannels(llmRows, legacyRows) {
   const total = new Map(), byGroup = new Map(), bySource = new Map();
   const llmCosts = calculateDeepSeekCosts(llmRows.map((row, i) => ({ ...row, groupId: String(i) }))).byGroup;
-  const jevCosts = calculateJevCosts(jevRows.map((row, i) => ({ ...row, groupId: String(i) })), jevPricing).byGroup;
+  const legacyCosts = calculateLegacyCosts(legacyRows.map((row, i) => ({ ...row, groupId: String(i) }))).byGroup;
   const rows = [
     ...llmRows.map((row, i) => ({ ...row, cost: llmCosts.get(String(i)) })),
-    ...jevRows.map((row, i) => ({ ...row, cost: {
-      estimatedCostCny: jevCosts.get(String(i)).jevEstimatedCostCny,
-      unpricedCalls: jevCosts.get(String(i)).jevUnpricedCalls,
+    ...legacyRows.map((row, i) => ({ ...row, cost: {
+      estimatedCostCny: legacyCosts.get(String(i)).legacyEstimatedCostCny,
+      unpricedCalls: legacyCosts.get(String(i)).legacyUnpricedCalls,
     } })),
   ];
   for (const row of rows) {
@@ -344,150 +287,129 @@ function calculateModelChannels(llmRows, jevRows, jevPricing) {
     bySource: new Map([...bySource].map(([id, items]) => [id, serialize(items)])) };
 }
 
-function emptyJevCostSummary() {
+function emptyLegacyCostSummary() {
   return {
-    jevCalls: 0,
-    jevSucceededCalls: 0,
-    jevFailedCalls: 0,
-    jevInputTokens: 0,
-    jevCachedInputTokens: 0,
-    jevUncachedInputTokens: 0,
-    jevOutputTokens: 0,
-    jevTotalTokens: 0,
-    jevCachedInputCostCny: 0,
-    jevUncachedInputCostCny: 0,
-    jevOutputCostCny: 0,
-    jevEstimatedCostUsd: 0,
-    jevEstimatedCostCny: 0,
-    jevPricedCalls: 0,
-    jevUnpricedCalls: 0,
-    jevUnpricedTokens: 0,
-    jevLatencyMs: 0,
-    jevMaxLatencyMs: 0,
-    jevShortContextCalls: 0,
-    jevLongContextCalls: 0,
-    jevModels: new Set(),
+    legacyCalls: 0,
+    legacySucceededCalls: 0,
+    legacyFailedCalls: 0,
+    legacyInputTokens: 0,
+    legacyCachedInputTokens: 0,
+    legacyUncachedInputTokens: 0,
+    legacyOutputTokens: 0,
+    legacyTotalTokens: 0,
+    legacyCachedInputCostCny: 0,
+    legacyUncachedInputCostCny: 0,
+    legacyOutputCostCny: 0,
+    legacyEstimatedCostCny: 0,
+    legacyPricedCalls: 0,
+    legacyUnpricedCalls: 0,
+    legacyUnpricedTokens: 0,
+    legacyLatencyMs: 0,
+    legacyMaxLatencyMs: 0,
+    legacyShortContextCalls: 0,
+    legacyLongContextCalls: 0,
+    legacyModels: new Set(),
   };
 }
 
-function serializeJevCostSummary(summary) {
+function serializeLegacyCostSummary(summary) {
   const money = (value) => Math.round(Number(value || 0) * 1_000_000_000) / 1_000_000_000;
   return {
-    jevCalls: summary.jevCalls,
-    jevSucceededCalls: summary.jevSucceededCalls,
-    jevFailedCalls: summary.jevFailedCalls,
-    jevInputTokens: summary.jevInputTokens,
-    jevCachedInputTokens: summary.jevCachedInputTokens,
-    jevUncachedInputTokens: summary.jevUncachedInputTokens,
-    jevOutputTokens: summary.jevOutputTokens,
-    jevTotalTokens: summary.jevTotalTokens,
-    jevCachedInputCostCny: money(summary.jevCachedInputCostCny),
-    jevUncachedInputCostCny: money(summary.jevUncachedInputCostCny),
-    jevOutputCostCny: money(summary.jevOutputCostCny),
-    jevEstimatedCostUsd: money(summary.jevEstimatedCostUsd),
-    jevEstimatedCostCny: money(summary.jevEstimatedCostCny),
-    jevPricedCalls: summary.jevPricedCalls,
-    jevUnpricedCalls: summary.jevUnpricedCalls,
-    jevUnpricedTokens: summary.jevUnpricedTokens,
-    jevLatencyMs: summary.jevLatencyMs,
-    jevMaxLatencyMs: summary.jevMaxLatencyMs,
-    jevShortContextCalls: summary.jevShortContextCalls,
-    jevLongContextCalls: summary.jevLongContextCalls,
-    jevModels: [...summary.jevModels].sort(),
+    legacyCalls: summary.legacyCalls,
+    legacySucceededCalls: summary.legacySucceededCalls,
+    legacyFailedCalls: summary.legacyFailedCalls,
+    legacyInputTokens: summary.legacyInputTokens,
+    legacyCachedInputTokens: summary.legacyCachedInputTokens,
+    legacyUncachedInputTokens: summary.legacyUncachedInputTokens,
+    legacyOutputTokens: summary.legacyOutputTokens,
+    legacyTotalTokens: summary.legacyTotalTokens,
+    legacyCachedInputCostCny: money(summary.legacyCachedInputCostCny),
+    legacyUncachedInputCostCny: money(summary.legacyUncachedInputCostCny),
+    legacyOutputCostCny: money(summary.legacyOutputCostCny),
+    legacyEstimatedCostCny: money(summary.legacyEstimatedCostCny),
+    legacyPricedCalls: summary.legacyPricedCalls,
+    legacyUnpricedCalls: summary.legacyUnpricedCalls,
+    legacyUnpricedTokens: summary.legacyUnpricedTokens,
+    legacyLatencyMs: summary.legacyLatencyMs,
+    legacyMaxLatencyMs: summary.legacyMaxLatencyMs,
+    legacyShortContextCalls: summary.legacyShortContextCalls,
+    legacyLongContextCalls: summary.legacyLongContextCalls,
+    legacyModels: [...summary.legacyModels].sort(),
   };
 }
 
-function jevUsageCachedInputTokens(usage = {}) {
-  return usageNumber(
-    usage.cached_input_tokens
-      ?? usage.cachedInputTokens
-      ?? usage.prompt_cache_hit_tokens
-      ?? usage.prompt_tokens_details?.cached_tokens
-      ?? usage.input_tokens_details?.cached_tokens
-      ?? usage.cached_tokens,
-  );
-}
-
-function calculateJevRowCost(row, pricing) {
+// Historical rows have a stored charge. Preserve it without credentials,
+// a live provider, repricing or a writer for the retired routing service.
+function calculateLegacyRowCost(row) {
   const inputTokens = usageNumber(row.inputTokens);
-  const cachedInputTokens = Math.min(
-    inputTokens,
-    usageNumber(row.cachedInputTokens),
-  );
+  const cachedInputTokens = Math.min(inputTokens, usageNumber(row.cachedInputTokens));
   const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens);
   const outputTokens = usageNumber(row.outputTokens);
   const totalTokens = usageNumber(row.totalTokens) || inputTokens + outputTokens;
-  const longContext = inputTokens > pricing.thresholdTokens;
-  const prices = longContext ? pricing.long : pricing.short;
-  const cachedInputCostCny = cachedInputTokens / PRICE_UNIT_TOKENS * prices.cachedInput;
-  const uncachedInputCostCny = uncachedInputTokens / PRICE_UNIT_TOKENS * prices.input;
-  const outputCostCny = outputTokens / PRICE_UNIT_TOKENS * prices.output;
-  return {
-    inputTokens,
-    cachedInputTokens,
-    uncachedInputTokens,
-    outputTokens,
-    totalTokens,
-    cachedInputCostCny,
-    uncachedInputCostCny,
-    outputCostCny,
-    estimatedCostCny: cachedInputCostCny + uncachedInputCostCny + outputCostCny,
-    longContext,
-    priced: inputTokens + outputTokens > 0,
-  };
+  const longContext = inputTokens > 256_000;
+  const estimatedCostCny = positivePrice(row.estimatedCostCny, 0);
+  // Retain the historical chart split using the original tariff proportions;
+  // the persisted total is authoritative, including any price override.
+  const rates = /^deepseek(?:-|$)/i.test(String(row.model || ''))
+    ? [0.02, 1, 4] : longContext ? [1.2, 6, 24] : [0.4, 2, 8];
+  const weights = [cachedInputTokens * rates[0], uncachedInputTokens * rates[1], outputTokens * rates[2]];
+  const denominator = weights.reduce((a, b) => a + b, 0);
+  const costs = weights.map(weight => denominator ? estimatedCostCny * weight / denominator : 0);
+  return { inputTokens, cachedInputTokens, uncachedInputTokens, outputTokens, totalTokens,
+    cachedInputCostCny: costs[0], uncachedInputCostCny: costs[1], outputCostCny: costs[2],
+    estimatedCostCny, longContext, priced: estimatedCostCny > 0 };
 }
 
-function calculateJevCosts(rows, pricing = normalizeJevPricing()) {
-  const total = emptyJevCostSummary();
+function calculateLegacyCosts(rows) {
+  const total = emptyLegacyCostSummary();
   const byGroup = new Map();
   const bySource = new Map();
   for (const row of rows) {
     const targets = [total];
     const groupId = String(row.groupId ?? '').trim();
     const source = String(row.source ?? '').trim();
-    const group = byGroup.get(groupId) ?? emptyJevCostSummary();
+    const group = byGroup.get(groupId) ?? emptyLegacyCostSummary();
     byGroup.set(groupId, group);
     targets.push(group);
     if (source) {
-      const sourceSummary = bySource.get(source) ?? emptyJevCostSummary();
+      const sourceSummary = bySource.get(source) ?? emptyLegacyCostSummary();
       bySource.set(source, sourceSummary);
       targets.push(sourceSummary);
     }
-    const rowCost = calculateJevRowCost(row, pricing);
+    const rowCost = calculateLegacyRowCost(row);
     const succeeded = Number(row.succeeded) === 1;
     const latencyMs = usageNumber(row.latencyMs);
     for (const target of targets) {
-      target.jevCalls += 1;
-      target.jevSucceededCalls += succeeded ? 1 : 0;
-      target.jevFailedCalls += succeeded ? 0 : 1;
-      target.jevInputTokens += rowCost.inputTokens;
-      target.jevCachedInputTokens += rowCost.cachedInputTokens;
-      target.jevUncachedInputTokens += rowCost.uncachedInputTokens;
-      target.jevOutputTokens += rowCost.outputTokens;
-      target.jevTotalTokens += rowCost.totalTokens;
-      target.jevCachedInputCostCny += rowCost.cachedInputCostCny;
-      target.jevUncachedInputCostCny += rowCost.uncachedInputCostCny;
-      target.jevOutputCostCny += rowCost.outputCostCny;
-      target.jevEstimatedCostUsd += 0;
-      target.jevEstimatedCostCny += rowCost.estimatedCostCny;
-      target.jevLatencyMs += latencyMs;
-      target.jevMaxLatencyMs = Math.max(target.jevMaxLatencyMs, latencyMs);
+      target.legacyCalls += 1;
+      target.legacySucceededCalls += succeeded ? 1 : 0;
+      target.legacyFailedCalls += succeeded ? 0 : 1;
+      target.legacyInputTokens += rowCost.inputTokens;
+      target.legacyCachedInputTokens += rowCost.cachedInputTokens;
+      target.legacyUncachedInputTokens += rowCost.uncachedInputTokens;
+      target.legacyOutputTokens += rowCost.outputTokens;
+      target.legacyTotalTokens += rowCost.totalTokens;
+      target.legacyCachedInputCostCny += rowCost.cachedInputCostCny;
+      target.legacyUncachedInputCostCny += rowCost.uncachedInputCostCny;
+      target.legacyOutputCostCny += rowCost.outputCostCny;
+      target.legacyEstimatedCostCny += rowCost.estimatedCostCny;
+      target.legacyLatencyMs += latencyMs;
+      target.legacyMaxLatencyMs = Math.max(target.legacyMaxLatencyMs, latencyMs);
       if (rowCost.priced) {
-        target.jevPricedCalls += 1;
+        target.legacyPricedCalls += 1;
       } else {
-        target.jevUnpricedCalls += 1;
-        target.jevUnpricedTokens += rowCost.totalTokens;
+        target.legacyUnpricedCalls += 1;
+        target.legacyUnpricedTokens += rowCost.totalTokens;
       }
-      if (rowCost.longContext) target.jevLongContextCalls += 1;
-      else target.jevShortContextCalls += 1;
+      if (rowCost.longContext) target.legacyLongContextCalls += 1;
+      else target.legacyShortContextCalls += 1;
       const model = String(row.model ?? '').trim();
-      if (model) target.jevModels.add(model);
+      if (model) target.legacyModels.add(model);
     }
   }
   return {
-    total: serializeJevCostSummary(total),
-    byGroup: new Map([...byGroup].map(([id, summary]) => [id, serializeJevCostSummary(summary)])),
-    bySource: new Map([...bySource].map(([id, summary]) => [id, serializeJevCostSummary(summary)])),
+    total: serializeLegacyCostSummary(total),
+    byGroup: new Map([...byGroup].map(([id, summary]) => [id, serializeLegacyCostSummary(summary)])),
+    bySource: new Map([...bySource].map(([id, summary]) => [id, serializeLegacyCostSummary(summary)])),
   };
 }
 
@@ -700,7 +622,6 @@ export class QqUsageTracker {
     this.groupSearchLimits = options.groupSearchLimits instanceof Map
       ? new Map(options.groupSearchLimits)
       : new Map();
-    this.jevPricing = normalizeJevPricing(options.jevPricing);
     this.searchUsdToCny = positivePrice(options.searchUsdToCny, 7.2) || 7.2;
     // Exa key names, free monthly credit and one-time bonus, in key-pool order.
     // The bonus is the balance at the start of exaKeyBonusSince (YYYY-MM).
@@ -874,9 +795,9 @@ export class QqUsageTracker {
           : row.costClass || costClassFor(row.source, { groupId: row.originalGroup }) }));
     const llm = calculateDeepSeekCosts(rows.filter(r => r.kind === 'llm'));
     const search = calculateSearchCosts(rows.filter(r => r.kind === 'search'));
-    const jev = calculateJevCosts(rows.filter(r => r.kind === 'jev'), this.jevPricing);
+    const legacy = calculateLegacyCosts(rows.filter(r => r.kind === 'jev'));
     const byClass = {};
-    for (const [result, field] of [[llm,'estimatedCostCny'],[search,'searchEstimatedCostCny'],[jev,'jevEstimatedCostCny']]) {
+    for (const [result, field] of [[llm,'estimatedCostCny'],[search,'searchEstimatedCostCny'],[legacy,'legacyEstimatedCostCny']]) {
       for (const [lane, value] of result.byGroup) byClass[lane] = (byClass[lane] || 0) + value[field];
     }
     const monthCny = Object.values(byClass).reduce((a,b) => a+b, 0);
@@ -1348,66 +1269,6 @@ export class QqUsageTracker {
     );
   }
 
-  recordJevUsage({
-    source,
-    model,
-    usage,
-    succeeded = true,
-    latencyMs = 0,
-    error = '',
-    status = 0,
-  } = {}) {
-    const context = this.currentContext();
-    const normalizedUsage = usage?.usage ?? usage ?? {};
-    const inputTokens = usageNumber(
-      normalizedUsage.input_tokens ?? normalizedUsage.prompt_tokens,
-    );
-    const outputTokens = usageNumber(
-      normalizedUsage.output_tokens ?? normalizedUsage.completion_tokens,
-    );
-    const totalTokens = usageNumber(normalizedUsage.total_tokens)
-      || inputTokens + outputTokens;
-    const cachedInputTokens = Math.min(inputTokens, jevUsageCachedInputTokens(normalizedUsage));
-    const rowCost = calculateJevRowCost({
-      inputTokens,
-      cachedInputTokens,
-      outputTokens,
-      totalTokens,
-    }, this.jevPricing);
-    const normalizedError = String(error ?? '').trim().slice(0, 300);
-    const result = this.ensureOpen().prepare(`
-      INSERT INTO qq_usage_events(
-        created_at, group_id, user_id, message_type, kind, source, model,
-        provider, allowed, succeeded, input_tokens, output_tokens, total_tokens,
-        cached_input_tokens, estimated_cost_usd, estimated_cost_cny, input_price_usd_per_million,
-        usd_to_cny, latency_ms, error_status, large_group, limit_reason
-      ) VALUES (?, ?, ?, ?, 'jev', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      this.now(),
-      context.groupId,
-      context.userId,
-      context.messageType,
-      String(source || context.source || 'jev-atmosphere'),
-      String(model || '').trim(),
-      this.jevPricing.provider,
-      succeeded ? 1 : 0,
-      inputTokens,
-      outputTokens,
-      totalTokens,
-      cachedInputTokens,
-      0,
-      rowCost.estimatedCostCny,
-      0,
-      0,
-      usageNumber(latencyMs),
-      Number.isInteger(Number(status)) ? Number(status) : 0,
-      context.largeGroup ? 1 : 0,
-      normalizedError,
-    );
-    this.tagCostClass(result.lastInsertRowid, source);
-    this.prune();
-  }
-
   startSearchCall({ source, provider = '', searchType = '', requestedResults = 0, keyNumber = 0 } = {}) {
     const context = this.currentContext();
     const now = this.now();
@@ -1499,52 +1360,6 @@ export class QqUsageTracker {
     );
   }
 
-  getJevUsage({ startAt, endAt } = {}) {
-    const now = this.now();
-    const start = Number.isFinite(Number(startAt))
-      ? Number(startAt)
-      : startOfShanghaiDay(now);
-    const end = Number.isFinite(Number(endAt)) ? Number(endAt) : now + 1;
-    const rows = this.ensureOpen().prepare(`
-      SELECT
-        group_id AS groupId,
-        source,
-        model,
-        succeeded,
-        input_tokens AS inputTokens,
-        cached_input_tokens AS cachedInputTokens,
-        output_tokens AS outputTokens,
-        total_tokens AS totalTokens,
-        estimated_cost_usd AS estimatedCostUsd,
-        estimated_cost_cny AS estimatedCostCny,
-        input_price_usd_per_million AS inputPriceUsdPerMillion,
-        latency_ms AS latencyMs
-      FROM qq_usage_events
-      WHERE kind = 'jev' AND created_at >= ? AND created_at < ?
-    `).all(start, end);
-    return {
-      startAt: start,
-      endAt: end,
-      pricing: {
-        provider: this.jevPricing.provider,
-        model: this.jevPricing.model,
-        region: this.jevPricing.region,
-        currency: 'CNY',
-        priceUnitTokens: PRICE_UNIT_TOKENS,
-        thresholdTokens: this.jevPricing.thresholdTokens,
-        inputPriceCnyPerMillion: this.jevPricing.short.input,
-        cachedInputPriceCnyPerMillion: this.jevPricing.short.cachedInput,
-        outputPriceCnyPerMillion: this.jevPricing.short.output,
-        longContextInputPriceCnyPerMillion: this.jevPricing.long.input,
-        longContextCachedInputPriceCnyPerMillion: this.jevPricing.long.cachedInput,
-        longContextOutputPriceCnyPerMillion: this.jevPricing.long.output,
-        priceSourceUrl: this.jevPricing.priceSourceUrl,
-        checkedAt: this.jevPricing.checkedAt,
-      },
-      ...calculateJevCosts(rows, this.jevPricing).total,
-    };
-  }
-
   getReport({ startAt, endAt, limit = 20, allGroups = false, exaKeyStatus = null } = {}) {
     const now = this.now();
     const start = Number.isFinite(Number(startAt)) ? Number(startAt) : now - 24 * HOUR_MS;
@@ -1577,7 +1392,7 @@ export class QqUsageTracker {
       AND created_at >= ? AND created_at < ?`).all(start, end);
     const searchCosts = calculateSearchCosts(searchRows);
     const searchBySource = calculateSearchCosts(searchRows.map(r => ({ ...r, groupId: r.source }))).byGroup;
-    const jevRows = database.prepare(`
+    const legacyRows = database.prepare(`
       SELECT
         group_id AS groupId,
         source,
@@ -1595,8 +1410,8 @@ export class QqUsageTracker {
       WHERE kind = 'jev'
         AND created_at >= ? AND created_at < ?
     `).all(start, end);
-    const jevCosts = calculateJevCosts(jevRows, this.jevPricing);
-    const modelChannels = calculateModelChannels(costRows, jevRows, this.jevPricing);
+    const legacyCosts = calculateLegacyCosts(legacyRows);
+    const modelChannels = calculateModelChannels(costRows, legacyRows);
     const savingCostRows = database.prepare(`
       SELECT
         group_id AS groupId,
@@ -1645,7 +1460,7 @@ export class QqUsageTracker {
       modelChannels: modelChannels.byGroup.get('') || [],
       ...privateCost,
       ...(searchCosts.byGroup.get('') ?? emptySearchCosts()),
-      ...(jevCosts.byGroup.get('') ?? serializeJevCostSummary(emptyJevCostSummary())),
+      ...(legacyCosts.byGroup.get('') ?? serializeLegacyCostSummary(emptyLegacyCostSummary())),
       estimatedSavedCostCny: savingCosts.byGroup.get('')?.estimatedCostCny ?? 0,
       requests: Number(privateUsageRow.requests || 0),
       blockedLlmCalls: Number(privateUsageRow.blockedLlmCalls || 0),
@@ -1702,17 +1517,17 @@ export class QqUsageTracker {
       const cost = costs.byGroup.get(row.groupId) ?? serializeCostSummary(
         emptyCostSummary(),
       );
-      const jevCost = jevCosts.byGroup.get(row.groupId)
-        ?? serializeJevCostSummary(emptyJevCostSummary());
+      const legacyCost = legacyCosts.byGroup.get(row.groupId)
+        ?? serializeLegacyCostSummary(emptyLegacyCostSummary());
       const savingCost = savingCosts.byGroup.get(row.groupId)
         ?? serializeCostSummary(emptyCostSummary());
       return {
         ...groupContext,
         modelChannels: modelChannels.byGroup.get(row.groupId) || [],
         ...cost,
-        ...jevCost,
+        ...legacyCost,
         ...(searchCosts.byGroup.get(row.groupId) ?? emptySearchCosts()),
-        combinedEstimatedCostCny: cost.estimatedCostCny + jevCost.jevEstimatedCostCny
+        combinedEstimatedCostCny: cost.estimatedCostCny + legacyCost.legacyEstimatedCostCny
           + (searchCosts.byGroup.get(row.groupId)?.searchEstimatedCostCny ?? 0),
         estimatedSavedCostCny: savingCost.estimatedCostCny,
         activityTier: activity.tier,
@@ -1746,7 +1561,6 @@ export class QqUsageTracker {
       };
     }).sort((left, right) => (
       right.combinedEstimatedCostCny - left.combinedEstimatedCostCny
-      || right.jevEstimatedCostUsd - left.jevEstimatedCostUsd
       || right.totalTokens - left.totalTokens
       || right.llmCalls - left.llmCalls
       || left.groupId.localeCompare(right.groupId)
@@ -1801,10 +1615,10 @@ export class QqUsageTracker {
       searchCalls: Number(row.searchCalls || 0),
       ...(costs.bySource.get(row.source) ?? serializeCostSummary(emptyCostSummary())),
       ...(searchBySource.get(row.source) ?? emptySearchCosts()),
-      ...(jevCosts.bySource.get(String(row.source ?? '').trim())
-        ?? serializeJevCostSummary(emptyJevCostSummary())),
+      ...(legacyCosts.bySource.get(String(row.source ?? '').trim())
+        ?? serializeLegacyCostSummary(emptyLegacyCostSummary())),
     }));
-    const jevTotals = jevCosts.total;
+    const legacyTotals = legacyCosts.total;
     const category = source => {
       // These are internal stage identifiers, never natural-language routing.
       if (source.startsWith('evaluation/')) return ['evaluation', '调试验收'];
@@ -1823,13 +1637,13 @@ export class QqUsageTracker {
       for (const channel of source.modelChannels) {
         item.modelChannelCalls[channel.id] = (item.modelChannelCalls[channel.id] || 0) + channel.calls;
       }
-      item.modelCostCny += source.estimatedCostCny + source.jevEstimatedCostCny;
+      item.modelCostCny += source.estimatedCostCny + source.legacyEstimatedCostCny;
       item.searchCostCny += source.searchEstimatedCostCny;
       item.totalCostCny = item.modelCostCny + item.searchCostCny;
-      item.llmCalls += source.llmCalls + source.jevCalls;
+      item.llmCalls += source.llmCalls + source.legacyCalls;
       item.searchCalls += source.searchCalls;
-      item.tokens += source.totalTokens + source.jevTotalTokens;
-      item.unpricedCalls += source.unpricedCalls + source.jevUnpricedCalls + source.searchUnpricedCalls + source.searchUnknownCalls;
+      item.tokens += source.totalTokens + source.legacyTotalTokens;
+      item.unpricedCalls += source.unpricedCalls + source.legacyUnpricedCalls + source.searchUnpricedCalls + source.searchUnknownCalls;
       item.sources.push(source.source);
       purposes.set(id, item);
     }
@@ -1849,22 +1663,10 @@ export class QqUsageTracker {
         peakTimezone: 'Asia/Shanghai',
         peakPeriods: '工作日 09:00-12:00、14:00-18:00',
         ...costs.total,
-        jev: {
-          provider: this.jevPricing.provider,
-          model: this.jevPricing.model,
-          region: this.jevPricing.region,
+        legacy: {
           currency: 'CNY',
-          priceUnitTokens: PRICE_UNIT_TOKENS,
-          thresholdTokens: this.jevPricing.thresholdTokens,
-          inputPriceCnyPerMillion: this.jevPricing.short.input,
-          cachedInputPriceCnyPerMillion: this.jevPricing.short.cachedInput,
-          outputPriceCnyPerMillion: this.jevPricing.short.output,
-          longContextInputPriceCnyPerMillion: this.jevPricing.long.input,
-          longContextCachedInputPriceCnyPerMillion: this.jevPricing.long.cachedInput,
-          longContextOutputPriceCnyPerMillion: this.jevPricing.long.output,
-          priceSourceUrl: this.jevPricing.priceSourceUrl,
-          checkedAt: this.jevPricing.checkedAt,
-          ...jevTotals,
+          basis: 'stored-historical-cost',
+          ...legacyTotals,
         },
         search: {
           ...searchCosts.total, priceSourceUrl: EXA_PRICE_SOURCE,
@@ -1873,9 +1675,9 @@ export class QqUsageTracker {
         combined: {
           currency: 'CNY',
           deepseekEstimatedCostCny: costs.total.estimatedCostCny,
-          jevEstimatedCostCny: jevTotals.jevEstimatedCostCny,
+          legacyEstimatedCostCny: legacyTotals.legacyEstimatedCostCny,
           searchEstimatedCostCny: searchCosts.total.searchEstimatedCostCny,
-          estimatedCostCny: costs.total.estimatedCostCny + jevTotals.jevEstimatedCostCny
+          estimatedCostCny: costs.total.estimatedCostCny + legacyTotals.legacyEstimatedCostCny
             + searchCosts.total.searchEstimatedCostCny,
         },
       },
@@ -1899,7 +1701,7 @@ export class QqUsageTracker {
       sources,
       costBudget: this.costControl.status(Math.min(now, end - 1)),
       costBreakdown: { basis: 'recorded-usage', includesBackground: true, includesSearch: true,
-        totalCostCny: costs.total.estimatedCostCny + jevTotals.jevEstimatedCostCny + searchCosts.total.searchEstimatedCostCny,
+        totalCostCny: costs.total.estimatedCostCny + legacyTotals.legacyEstimatedCostCny + searchCosts.total.searchEstimatedCostCny,
         items: [...purposes.values()].sort((a, b) => b.totalCostCny - a.totalCostCny),
         note: '含后台无群号任务与已接入记账的验收。按实际 token 和搜索调用估算；平台未对账、外部未记账调用不在此表，未知费用单列。' },
       totals: {
@@ -1919,7 +1721,7 @@ export class QqUsageTracker {
         blockedSearchCalls: Number(totals.blockedSearchCalls || 0),
         searchCalls: Number(totals.searchCalls || 0),
         searchCacheHits: Number(totals.searchCacheHits || 0),
-        ...jevTotals,
+        ...legacyTotals,
       },
       exaKeys: this.getExaKeyReport({ now, status: exaKeyStatus }),
     };

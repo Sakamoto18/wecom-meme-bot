@@ -64,32 +64,33 @@ test('有图片语义场景线索时低信息图开启文化检索，不误开�
   assert.equal(policy.cultureEligible, true);
 });
 
-test('Jev 的事实与时效信号不依赖正则也能开启事实检索', () => {
-  const fact = classifySearchPolicy({ content: '这个说法对吗', factLookupNeeded: 0.8 });
-  assert.equal(fact.factEligible, true);
-  assert.equal(fact.reason, 'fact-intent');
-
-  const fresh = classifySearchPolicy({ content: '现在是什么情况', timeSensitive: 0.7 });
-  assert.equal(fresh.factEligible, true);
-
-  const unknown = classifySearchPolicy({ content: '这个说法对吗', unknownConcept: true });
-  assert.equal(unknown.factEligible, true);
+test('模型明确要求事实与时效检索时不依赖词面判断', () => {
+  const policy = classifySearchPolicy({ content: '这个说法对吗', plannerPlan: {
+    search: { factNeeded: true, cultureNeeded: false, freshness: 'current' },
+  } });
+  assert.equal(policy.factEligible, true);
+  assert.equal(policy.cultureEligible, false);
+  assert.equal(policy.plannerFreshness, 'current');
+  assert.equal(policy.reason, 'semantic-turn-plan');
 });
 
-test('Jev 文化信号达到放宽阈值即可进入文化轨', () => {
-  const culture = classifySearchPolicy({ content: '接一下这个', cultureLookupNeeded: 0.42 });
-  assert.equal(culture.cultureEligible, true);
+test('模型决定只检索文化语境时不强行开启事实轨', () => {
+  const policy = classifySearchPolicy({ content: '接一下这个', plannerPlan: {
+    search: { factNeeded: false, cultureNeeded: true },
+  } });
+  assert.equal(policy.cultureEligible, true);
+  assert.equal(policy.factEligible, false);
 });
 
 test('攻击轮只保留事实轨，文化轨仍关闭', () => {
   const policy = classifySearchPolicy({
     content: '你这个傻逼，一加一等于几',
     attackStyle: true,
-    factLookupNeeded: 0.8,
+    plannerPlan: { search: { factNeeded: true, cultureNeeded: false } },
   });
   assert.equal(policy.factEligible, true);
   assert.equal(policy.cultureEligible, false);
-  assert.equal(policy.reason, 'attack-turn-fact-only');
+  assert.equal(policy.reason, 'semantic-turn-plan');
 });
 
 test('低信息图只有明确求证或来源问题才打开事实轨', () => {

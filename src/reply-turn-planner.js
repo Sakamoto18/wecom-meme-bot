@@ -55,8 +55,9 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   '机器人具备洛克王国远行商人的实时库存查询和商店图发送能力，查询动作不要求用户输入斜杠命令。游戏商店语境中的“远哥”可以指远行商人，结合完整问题和最近对话判断简称、口语及错别字；如果上下文明示真人、其他商店或只是讨论功能，不要转成游戏商店查询。旧回复声称没有数据或让用户截图，不代表当前能力不可用，不能据此拒绝本轮实时查询。',
   'mode=banter|judgment|explanation|verification|support|culture|attack；answer_required=true|false；first_beat=anchor_meme|plain_meme|reaction|judgment|answer|verdict；speech_act=reaction|tease|answer_with_banter|correction_with_banter|agreement_with_twist|follow_up|refusal|silence；confidence=0..1。',
   'attack={decision:none|content|reply|target|mixed,target:none|current_speaker|mentioned_member|quoted_author|content,angle:none|logic|behavior|attitude|contradiction|absurdity|family_meme,intensity:0..1,timing:none|standalone|before_answer|after_answer,reason:"具体语境依据"}。',
-  'search={allowed:boolean,fact_needed:boolean,culture_needed:boolean,freshness:none|general|current,fact_queries:[最多3条],culture_queries:[最多3条],fact_sources:[来源],culture_sources:[来源],xhs_read_images:boolean,xhs_include_comments:boolean}；reasoning_needed=true|false。',
+  'search={allowed:boolean,fact_needed:boolean,culture_needed:boolean,culture_domain:longtu|general,freshness:none|general|current,fact_queries:[最多3条],culture_queries:[最多3条],fact_sources:[来源],culture_sources:[来源],xhs_read_images:boolean,xhs_include_comments:boolean}；reasoning_needed=true|false。',
   `${SEARCH_SOURCE_POLICY} fact_sources 和 culture_sources 分别为事实/文化查询选择来源。`,
+  'search.culture_domain 按当前完整语境选择：需要龙图文化的公共梗含义、用法或出处时为longtu，其他文化检索为general。角色说话像龙图不等于需要龙图专项；不要只凭一个词决定。此字段不改变culture_needed和用户禁止联网的决定。',
   '用户明确要求不联网时 search.allowed=false 且两个 needed=false；否则 allowed=true。needed 决定是否先查，最终回答仍可按完整任务补查，不需要用户说搜索。',
   'response_detail=brief|complete：默认brief，只回答当前问题的一点结论与必要条件。仅当前用户明确要求展开、完整比较/原文/代码，或任务确需多项技能装备配置、连续步骤才能完整交付时为complete；金融/技术题材、需要检索或推理、引用很长都不是展开理由。判断原话及上下文的实际任务，不按关键词套模式。',
   '省略对象的短追问优先承接同一发送者最近的一轮完整问答和当前引用；更早的不同话题只是候选，不能因为一个词可作多义解释就跳回旧话题。若最新相关对话已换主题，不能沿用旧主题；确实无法确定对象就说明歧义，不自行选一个题材写长篇。',
@@ -208,6 +209,7 @@ export function normalizeTurnPlan(value) {
       // an explicit request for evidence.
       factNeeded: bool(searchBody.fact_needed ?? searchBody.factNeeded, factQueries.length > 0),
       cultureNeeded: bool(searchBody.culture_needed ?? searchBody.cultureNeeded, cultureQueries.length > 0),
+      cultureDomain: choice(searchBody.culture_domain ?? searchBody.cultureDomain, new Set(['longtu', 'general']), ''),
       freshness: choice(searchBody.freshness, new Set(['none', 'general', 'current']), 'none'),
       factQueries,
       cultureQueries,
