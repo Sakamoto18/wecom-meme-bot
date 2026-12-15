@@ -9,6 +9,12 @@ Official wordmarks and their provenance are in
 astrbot_plugin_longtu_bridge/assets/logos/README.md. They are loaded locally;
 card generation does not request a favicon or use a screenshot.
 
+## 字符渲染对照（本地原型）
+
+![简介图字符渲染对照：左侧为本机现有实现，右侧为浏览器排版样图](images/card-render-comparison.png)
+
+人工构造的抖音卡片样例，2026-12-15 在 macOS 上生成。左侧使用现有 Pillow 实现，右侧使用浏览器排版与系统字体回退，未加载仓库字体或下载字体。对比花体昵称、特殊符号和生僻字；这是待评审原型，尚未上线，Windows/Linux 和私用区字符兼容性仍待验证。
+
 ## Production paths
 
 The live Xiaohongshu provider is the host service on port 9000:
