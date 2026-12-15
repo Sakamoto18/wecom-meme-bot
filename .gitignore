@@ -21,3 +21,39 @@ deploy/qq/napcat/
 .env.xhs
 
 __pycache__/
+
+# Reproducible local environments and caches; clean unused copies after each task.
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.pyc
+
+# Downloaded installers, build archives and font bundles are not source assets.
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+*.exe
+*.msi
+*.dmg
+*.pkg
+*.ttf
+*.ttc
+*.otf
+*.woff
+*.woff2
+
+# Runtime databases, including copies accidentally created outside data/.
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
