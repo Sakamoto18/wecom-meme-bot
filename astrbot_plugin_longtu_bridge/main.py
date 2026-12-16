@@ -3081,6 +3081,8 @@ class LongtuQqBridge(Star):
         event: AstrMessageEvent,
     ) -> None:
         """纯 At 未进入 Adapter handler 时，在默认 LLM 调用前改走 Node。"""
+        if not hasattr(event, '_longtu_reply_started_at'):
+            event._longtu_reply_started_at = time.monotonic()
         if getattr(self, 'transport_mode', 'legacy') == 'adapter':
             from .adapter_bridge import AdapterBridge
             await AdapterBridge.rescue_pure_mention_before_default_llm(self, event)
@@ -3121,7 +3123,7 @@ class LongtuQqBridge(Star):
         event.stop_event()
 
     def _reply_delay_window(self) -> tuple[float, float]:
-        """Return the configured human-like pre-send delay, capped at 60s."""
+        """Return the target elapsed time for proactive replies, capped at 60s."""
         def number(env_name: str, config_key: str, default: float) -> float:
             raw = os.getenv(env_name)
             if raw is None:
@@ -3139,13 +3141,13 @@ class LongtuQqBridge(Star):
 
         minimum = max(
             0.0,
-            number("LONGTU_QQ_REPLY_DELAY_MIN_SECONDS", "reply_delay_min_seconds", 15.0),
+            number("LONGTU_QQ_REPLY_DELAY_MIN_SECONDS", "reply_delay_min_seconds", 3.0),
         )
         maximum = min(
             60.0,
             max(
                 0.0,
-                number("LONGTU_QQ_REPLY_DELAY_MAX_SECONDS", "reply_delay_max_seconds", 45.0),
+                number("LONGTU_QQ_REPLY_DELAY_MAX_SECONDS", "reply_delay_max_seconds", 6.0),
             ),
         )
         if maximum < minimum:
@@ -3161,7 +3163,7 @@ class LongtuQqBridge(Star):
         if not response.get('active_reply'):
             return
         # Join a repeat after a fixed two seconds, independently of model work
-        # and the longer configurable proactive-chat pacing.
+        # and the configurable proactive-chat pacing.
         if response.get("mode") == "repeat-reply":
             await asyncio.sleep(2)
             return
@@ -3178,12 +3180,16 @@ class LongtuQqBridge(Star):
         minimum, maximum = self._reply_delay_window()
         if maximum <= 0:
             return
-        delay = minimum if maximum <= minimum else random.uniform(minimum, maximum)
+        target = minimum if maximum <= minimum else random.uniform(minimum, maximum)
+        now = time.monotonic()
+        elapsed = max(0.0, now - getattr(event, '_longtu_reply_started_at', now))
+        delay = max(0.0, target - elapsed)
         if delay <= 0:
             return
         logger.info(
             f"QQ 回复打散：chat={'private' if event.is_private_chat() else event.get_group_id()} "
-            f"mode={response.get('mode', '')} delay_ms={int(delay * 1000)}",
+            f"mode={response.get('mode', '')} elapsed_ms={int(elapsed * 1000)} "
+            f"target_ms={int(target * 1000)} delay_ms={int(delay * 1000)}",
         )
         await asyncio.sleep(delay)
 
@@ -3262,6 +3268,8 @@ class LongtuQqBridge(Star):
         )
 
     async def _handle_onebot_message(self, event: AstrMessageEvent):
+        if not hasattr(event, '_longtu_reply_started_at'):
+            event._longtu_reply_started_at = time.monotonic()
         # OneBot normally does not echo this account's own outbound messages,
         # but some NapCat versions do. Never feed our own messages back into
         # the media pipeline.

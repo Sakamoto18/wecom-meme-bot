@@ -36,6 +36,33 @@ class AdapterRegressionTests(fixtures.GalleryReactionTests):
 
 
 class IntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_proactive_pacing_counts_backend_time_in_both_transports(self):
+        response = {'mode': 'chat', 'active_reply': True,
+                    'messages': [{'type': 'text', 'text': '主动回复'}]}
+        for mode in ('legacy', 'adapter'):
+            for generated, remaining in ((2, 3), (8, 0)):
+                with self.subTest(mode=mode, generated=generated):
+                    bridge, event, _, _ = self.build(response, mode)
+                    del bridge._sleep_before_reply
+                    bridge.config.update(reply_delay_min_seconds=5, reply_delay_max_seconds=5)
+                    now = 100.0
+
+                    async def backend(payload):
+                        nonlocal now
+                        now += generated
+                        return copy.deepcopy(response)
+
+                    bridge._request_backend = backend
+                    clock = SimpleNamespace(monotonic=lambda: now, time=main.time.time)
+                    with patch.object(main, 'time', clock), patch.object(main.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+                        sent = await fixtures.drive(bridge, event)
+                    self.assertEqual(event._longtu_reply_started_at, 100)
+                    self.assertEqual(sent[0].chain[0].text, '主动回复')
+                    if remaining:
+                        sleep.assert_awaited_once_with(remaining)
+                    else:
+                        sleep.assert_not_awaited()
+
     async def test_cold_card_and_upload_get_separate_deadlines_and_precede_video(self):
         wait_for = asyncio.wait_for
         for mode in ('legacy', 'adapter'):

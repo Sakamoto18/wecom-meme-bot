@@ -5,6 +5,7 @@ import logging
 import os
 from pathlib import Path
 import random
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 source = ast.parse((Path(__file__).resolve().parents[1] / 'astrbot_plugin_longtu_bridge/main.py').read_text())
 bridge = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'LongtuQqBridge')
 methods = [n for n in bridge.body if getattr(n, 'name', '') in ('_reply_delay_window', '_sleep_before_reply')]
-namespace = dict(asyncio=asyncio, os=os, random=random, AstrMessageEvent=object, logger=logging.getLogger('delay-test'))
+namespace = dict(asyncio=asyncio, os=os, random=random, time=time, AstrMessageEvent=object, logger=logging.getLogger('delay-test'))
 exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(
     name='Bridge', bases=[], keywords=[], body=methods, decorator_list=[],
 )], type_ignores=[])), '<bridge-delay>', 'exec'), namespace)
@@ -44,15 +45,28 @@ class ReplyDelayTests(unittest.IsolatedAsyncioTestCase):
             sleep.assert_not_awaited()
 
     async def test_proactive_chat_keeps_delay_and_silent_observations_do_not_sleep(self):
-        with patch.object(asyncio, 'sleep', new_callable=AsyncMock) as sleep, patch.object(random, 'uniform', return_value=30) as sample:
+        with patch.object(asyncio, 'sleep', new_callable=AsyncMock) as sleep, patch.object(random, 'uniform', return_value=5) as sample:
             await self.bridge._sleep_before_reply(self.event, {'mode': 'chat', 'active_reply': True, 'messages': [{'type': 'text'}]})
-            sample.assert_called_once_with(15, 45)
-            sleep.assert_awaited_once_with(30)
+            sample.assert_called_once_with(3, 6)
+            sleep.assert_awaited_once_with(5)
             sleep.reset_mock()
             await self.bridge._sleep_before_reply(self.event, {'messages': []})
             self.bridge.config['reply_delay_enabled'] = False
             await self.bridge._sleep_before_reply(self.event, {'active_reply': True, 'messages': [{'type': 'text'}]})
             sleep.assert_not_awaited()
+
+    async def test_generation_time_counts_toward_total_and_slow_replies_do_not_wait(self):
+        self.event._longtu_reply_started_at = 100
+        response = {'mode': 'chat', 'active_reply': True, 'messages': [{'type': 'text'}]}
+        with patch.object(asyncio, 'sleep', new_callable=AsyncMock) as sleep, patch.object(random, 'uniform', return_value=5):
+            for now, remaining in ((102, 3), (105, 0), (130, 0)):
+                with self.subTest(now=now), patch.dict(namespace, time=SimpleNamespace(monotonic=lambda: now)):
+                    await self.bridge._sleep_before_reply(self.event, response)
+                    if remaining:
+                        sleep.assert_awaited_once_with(remaining)
+                    else:
+                        sleep.assert_not_awaited()
+                    sleep.reset_mock()
 
     async def test_group_repeat_waits_two_seconds_independent_of_proactive_settings(self):
         with patch.dict(os.environ, {

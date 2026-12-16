@@ -170,21 +170,21 @@
     "default": false
   },
   "reply_delay_enabled": {
-    "description": "主动聊天回复前随机等待，复读固定 2 秒，媒体结果立即发送",
+    "description": "主动聊天按总耗时打散回复，复读固定 2 秒，媒体结果立即发送",
     "type": "bool",
     "default": true,
-    "hint": "仅主动聊天默认等待 15-45 秒，平均约 30 秒；NapCat 群友 +1 复读独立等待 2 秒，不受此开关影响；直接回答、视频、图文、缓存媒体及媒体失败通知不等待。最长可通过 reply_delay_max_seconds 或 LONGTU_QQ_REPLY_DELAY_MAX_SECONDS 调到 60 秒"
+    "hint": "主动聊天从 Bridge 收到消息起随机取 3-6 秒目标，包含模型生成耗时，只等待剩余时间；生成超过目标立即发送，不保证模型在窗口内完成。NapCat 群友 +1 复读独立等待 2 秒，不受此开关影响；直接回答、视频、图文、缓存媒体及媒体失败通知不额外等待。总耗时目标上限可设到 60 秒"
   },
   "reply_delay_min_seconds": {
-    "description": "回复随机等待下限（秒）",
+    "description": "主动回复总耗时目标下限（秒，含生成时间）",
     "type": "float",
-    "default": 15,
+    "default": 3,
     "hint": "不能小于 0；由 LONGTU_QQ_REPLY_DELAY_MIN_SECONDS 覆盖"
   },
   "reply_delay_max_seconds": {
-    "description": "回复随机等待上限（秒）",
+    "description": "主动回复总耗时目标上限（秒，含生成时间）",
     "type": "float",
-    "default": 45,
+    "default": 6,
     "hint": "允许设置到 60 秒；超过 60 秒会自动限制为 60；由 LONGTU_QQ_REPLY_DELAY_MAX_SECONDS 覆盖"
   },
   "media_ack_emoji_id": {
