@@ -68,6 +68,23 @@ class ReplyDelayTests(unittest.IsolatedAsyncioTestCase):
                         sleep.assert_not_awaited()
                     sleep.reset_mock()
 
+    async def test_timed_direct_replies_use_total_floor_on_both_qq_channels(self):
+        self.event._longtu_reply_started_at = 100
+        response = {'mode': 'model', 'messages': [{'type': 'text'}],
+                    'reply_timing': {'backend_ms': 1000, 'min_ms': 3100, 'target_ms': 20000}}
+        with patch.object(asyncio, 'sleep', new_callable=AsyncMock) as sleep, patch.object(random, 'uniform', return_value=3.5) as sample:
+            for platform in ('aiocqhttp', 'qq_official', 'qq_official_webhook'):
+                self.event.get_platform_name = lambda: platform
+                for now, remaining in ((101, 2.5), (119, 0), (125, 0)):
+                    with self.subTest(platform=platform, now=now), patch.dict(namespace, time=SimpleNamespace(monotonic=lambda: now)):
+                        await self.bridge._sleep_before_reply(self.event, response)
+                        sample.assert_called_with(3.1, 6)
+                        if remaining:
+                            sleep.assert_awaited_once_with(remaining)
+                        else:
+                            sleep.assert_not_awaited()
+                        sleep.reset_mock()
+
     async def test_group_repeat_waits_two_seconds_independent_of_proactive_settings(self):
         with patch.dict(os.environ, {
             'LONGTU_QQ_REPLY_DELAY_ENABLED': 'true',

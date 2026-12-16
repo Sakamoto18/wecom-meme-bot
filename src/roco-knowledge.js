@@ -141,6 +141,10 @@ export class RocoKnowledge {
       sessionKey, ids };
   }
 
+  forgetSession(sessionKey) {
+    this.sessions.delete(sessionKey);
+  }
+
   remember(result) {
     if (!result?.sessionKey || !result.ids.length || result.route?.ambiguous) return;
     this.sessions.delete(result.sessionKey);

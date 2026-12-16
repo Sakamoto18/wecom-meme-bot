@@ -23,7 +23,7 @@ import { generateConversationReply, removeInternalReplyMetadata } from './reply-
 import { shouldRequestDetailedAnswer } from './response-style.js';
 import { guardFinalReply } from './reply-expression.js';
 import { safeLogger, optionalReplyEffect } from './reply-resilience.js';
-import { canAnswerFromLocalLanguage } from './reply-turn-planner.js';
+import { needsTurnRetrieval, canAnswerFromLocalLanguage } from './reply-turn-planner.js';
 import {
   isAdminStopCommand,
   isExplicitEngagementEnd,
@@ -3513,7 +3513,8 @@ export class QqBotService {
     const personaContext = this.personaManager?.contextFor?.(message) ?? '';
     const priorityPersonaContext = this.personaManager?.priorityContextFor?.(message) ?? '';
 
-    return this.conversationStore.runExclusive(conversationId, async () => {
+    const replyStartedAt = performance.now();
+    const result = await this.conversationStore.runExclusive(conversationId, async () => {
       if (resetPrivateHistory) {
         this.conversationStore.clear(conversationId);
         this.contextImageHistory?.delete(conversationId);
@@ -3541,7 +3542,36 @@ export class QqBotService {
           ),
         forbiddenHistoryRoleTerms,
       );
-      if (message.chattype === 'group' && options.directBotMention === true
+      // 只取进入本轮前已经存在的历史图片；当前消息的图片仍由现有链路处理，
+      // 不让模型把它误当成“上一轮上下文图片”。
+      // Ownership and source IDs travel with candidates; relevance is decided
+      // semantically below. An earlier empty selection is final for this turn.
+      const historicalContextImageCandidates = options.recentImageSelectionDone
+        ? [] : this.contextImageCandidatesForTurn(
+        conversationId,
+        {
+          candidates: Array.isArray(options.contextImageCandidates)
+            ? options.contextImageCandidates
+            : undefined,
+          speakerUserId,
+          speakerName: senderName,
+          currentText: content,
+          quotedText: extractMessageText(message?.quote),
+          quotedMessageId: String(message?.quote?.msgid || ''),
+          quotedUserId: String(message?.quote?.from?.userid || ''),
+        },
+      );
+      const combinedHistories = message.chattype === 'group' && options.directBotMention === true
+        && this.replyTurnPlanner?.enabled && this.replyTurnPlanner.combinesTextHistory === true
+        && !options.pureBotMention && !options.forwardedContext && String(content ?? '').trim()
+        && !imageBlocks.length && !options.imageAnalysis && !options.recentGroupImageBlocks?.length
+        && !historicalContextImageCandidates.length
+        ? [this.conversationStore.get(conversationId),
+          hasTopicContext ? options.topicContext.history : [], recalledHistory] : null;
+      // The shared planner below will return confirmed history. Candidate
+      // context must not reach generation when its decision is empty/invalid.
+      if (combinedHistories) { relevanceSelected = true; history = []; }
+      if (!combinedHistories && message.chattype === 'group' && options.directBotMention === true
         && typeof this.replyTurnPlanner?.selectHistory === 'function') {
         try {
           const selection = await this.replyTurnPlanner.selectHistory({
@@ -3576,25 +3606,6 @@ export class QqBotService {
           speakerUserId,
         });
       }
-      // 只取进入本轮前已经存在的历史图片；当前消息的图片仍由现有链路处理，
-      // 不让模型把它误当成“上一轮上下文图片”。
-      // Ownership and source IDs travel with candidates; relevance is decided
-      // semantically below. An earlier empty selection is final for this turn.
-      const historicalContextImageCandidates = options.recentImageSelectionDone
-        ? [] : this.contextImageCandidatesForTurn(
-        conversationId,
-        {
-          candidates: Array.isArray(options.contextImageCandidates)
-            ? options.contextImageCandidates
-            : undefined,
-          speakerUserId,
-          speakerName: senderName,
-          currentText: content,
-          quotedText: extractMessageText(message?.quote),
-          quotedMessageId: String(message?.quote?.msgid || ''),
-          quotedUserId: String(message?.quote?.from?.userid || ''),
-        },
-      );
       const memorySummary = resetPrivateHistory
         ? ''
         : removeLinesContainingProtectedRoles(
@@ -3699,6 +3710,7 @@ export class QqBotService {
         && String(content ?? '').trim()) {
         turnPlan = await this.replyTurnPlanner.plan({
           content: imageQuestion, questionEvidence, localLanguageEntries, personaReferences,
+          histories: combinedHistories, speakerUserId,
           currentQuestion: imageQuestion,
           now: Date.now(),
           history,
@@ -3712,6 +3724,10 @@ export class QqBotService {
           imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
           imageInformationPolicy: searchImageInformationPolicy,
         });
+        if (combinedHistories) {
+          history = sanitizeConversationHistory(turnPlan?.historySelection?.history || [], forbiddenHistoryRoleTerms);
+          this.logger.log?.(`QQ 合并上下文规划：group=${message.chatid} selected=${turnPlan?.historySelection?.selected ?? 0} valid=${Boolean(turnPlan?.historySelection)}`);
+        }
         if (message.chattype === 'group' && turnPlan?.localLanguage?.updates?.length) {
           this.conversationStore.rememberLocalLanguage?.(message.chatid, turnPlan.localLanguage.updates, {
             text: content, quote: extractMessageText(message?.quote), messageId: message.msgid,
@@ -3819,7 +3835,13 @@ export class QqBotService {
         }
         : null;
       const localAnswer = canAnswerFromLocalLanguage(turnPlan);
-      const lookupGameKnowledge = !localAnswer && !recordSummary && !options.videoLearningRequest;
+      const lookupGameKnowledge = !localAnswer && !recordSummary && !options.videoLearningRequest
+        && needsTurnRetrieval(turnPlan, 'game');
+      if (!localAnswer && !recordSummary && !options.videoLearningRequest && !needsTurnRetrieval(turnPlan, 'game')) {
+        // The old semantic router cleared this user's prior game entity on an
+        // unrelated turn. Preserve that boundary when the shared plan skips it.
+        this.rocoKnowledge?.forgetSession?.(`${conversationId}:${message.from?.userid ?? ''}`);
+      }
       const gameKnowledge = lookupGameKnowledge
         ? await this.rocoKnowledge?.retrieve(content, {
           sessionKey: `${conversationId}:${message.from?.userid ?? ''}`,
@@ -4086,7 +4108,7 @@ export class QqBotService {
       ));
       this.logger.log(
         `QQ 对话回复模式：${generated.mode}`
-        + `，thinking=${Boolean(generated.thinkingEnabled)}`
+        + `，thinking=${Boolean(generated.generationThinkingEnabled ?? generated.thinkingEnabled)}`
         + `，immersion=${generated.roleplayImmersion ? 'on' : 'off'}`
         + `，attempts=${generated.attempts ?? 1}`
         + `，info_meme=${generated.informationMemeMode ? 'on' : 'off'}`
@@ -4234,6 +4256,10 @@ export class QqBotService {
         messages,
       };
     });
+    if (!result?.messages?.length) return result;
+    const backendMs = Math.round(performance.now() - replyStartedAt);
+    try { this.logger.info?.(`QQ 回复处理耗时：group=${message.chatid || 'private'} message=${message.msgid || '-'} mode=${result.mode} elapsed_ms=${backendMs} target_ms=20000`); } catch { /* diagnostics only */ }
+    return { ...result, reply_timing: { backend_ms: backendMs, min_ms: 3100, target_ms: 20000 } };
   }
 
   scheduleMemorySummary(conversationId) {

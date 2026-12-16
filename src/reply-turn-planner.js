@@ -1,7 +1,8 @@
 import { CONVERSATION_UNDERSTANDING_PROMPT } from './conversation-understanding.js';
 import { QUESTION_EVIDENCE_POLICY } from './question-evidence.js';
 import { buildCalendarReferencePrompt, recentRelativeDateHint, shanghaiDateString } from './relative-time.js';
-import { selectRelevantReplyHistory } from './recent-group-context.js';
+import { selectRelevantReplyHistory, replyHistoryCandidates, selectedReplyHistory,
+  REPLY_HISTORY_SELECTION_PROMPT, REPLY_HISTORY_FOLLOWUP_PROMPT, REPLY_HISTORY_ORDERING } from './recent-group-context.js';
 import { CHARACTER_FOUNDATION } from './character-foundation.js';
 import { LOCAL_MEANING_POLICY } from './knowledge-response-policy.js';
 import { SEARCH_SOURCE_POLICY, normalizeSearchSources } from './search-sources.js';
@@ -43,7 +44,9 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   '输出字段：',
   CHARACTER_FOUNDATION,
   CONVERSATION_UNDERSTANDING_PROMPT,
-  'style_use=true|false：当前交流适合借用评论区接话语感时为true。图片、引用、已检索、纠正或事实问题本身都不禁止；认真求助、严格输出格式或不欢迎玩笑时为false。事实与玩笑混合时可为true，但不能删掉实际答案。',
+  'style_use=true|false：是否需要从评论区接话库选取具体的反转、假配合、自嘲等结构。本轮已有角色人格和本群语感，不需要为了保持嘴欠或自然聊天而每轮查库；能直接自然接住的短交流为false。当前确实适合借用已学的具体接话结构时为true。图片、引用、检索或事实问题本身都不禁止；认真求助、严格格式或不欢迎玩笑时为false。事实与玩笑混合时不能删掉实际答案。',
+  'retrieval={game:true|false|null,meme:true|false|null,association:true|false|null}：按完整当前任务判断是否需要额外读各资料库，不按词语匹配。game 是洛克王国世界图鉴；meme 是已学网络梗、歌词/改词、原句、用法和来源；association 是已学关系向当前情境的迁移。明确无关才false；有可能有关或无法判定填true/null，继续让专门模型查库。陌生名称、缩写、同音错字、同一用户的省略追问不能因为没认出来就false。meme 与 association 在确实要借已学梗接话时应开启，即使没有问定义；普通独立寒暄、催回复、明确切到新话题且无需来源素材时可关闭。false仅省去本轮无关的扫描，不关闭学习、角色、本群语感或联网能力。',
+  'reasoning_needed由任务实际推理难度决定；角色口吻、熟人互损和普通短接话本身不需要深度推理。涉及多步逻辑、计算、冲突证据、复杂事实或必须仔细消歧时为true。字段必须明确给出，不能为了速度把复杂问题标成false。',
   LOCAL_MEANING_POLICY,
   QUESTION_EVIDENCE_POLICY,
   'knowledge_kind=persona|banter|fact|meme|unclear：按当前任务区分角色基础知识、接话玩笑、普通事实/游戏攻略、网络梗考据和待消歧。游戏角色昵称、技能、装备/礼装、配队问题属于fact，不因简称陌生就当meme；结合当前原话与有关历史查询正式名称、版本、技能机制和搭配。只有需要弄清公共梗的机制/用法/出处才是meme。角色基座足以回答或当前只是在比较梗味时，不强制检索起源。',
@@ -74,6 +77,7 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   '用户要求解释、复述、评价引用或聊天记录，或追问“里面说了什么/你怎么看”时，answer_required=true，先规划实质回答；夹带脏话不改变阅读任务。引用里的文字可读而图片不可读时，先回答已提供的文字，仅限定缺失图片；不得把部分预览当完整记录，不得只回答“看得见”、只斗嘴或只发表情。空正文加引用仍是回应引用的请求，不是纯粹叫机器人。',
   '输出前检查 local_language.updates：用户本轮直接给出两端的词义解释/谐音纠正，即使口吻是玩笑或没有要求记住，也必须输出一条upsert。示例输入“咕咕在这里就是鸽了”，输出local_language={"understood":true,"meaning":"这里咕咕指鸽了","answers_current_request":true,"updates":[{"action":"upsert","phrase":"咕咕","meaning":"本群在这里指鸽了","evidence":"咕咕在这里就是鸽了"}]}；仅说“他又咕咕了”没有新解释，updates=[]，只接话时可answers_current_request=true。若说“这里咕咕指某游戏角色，那它怎么培养”，可以记录明确的叫法，但answers_current_request=false、knowledge_kind=fact，仍需查角色资料。',
   'meme 字段只能提出完成 current_task 所需的具体线索，不预写回复或强造笑点。没有锚点、改写或机制就填空字符串，不能填“无公共锚点/不适用”作为候选。叫停或纠错后直接处理任务，不要求模型宣告“我认真了/我搞错了”。用户反驳、互损或说“不是X，是Y”不自动说明机器人之前犯错；只有上下文支持时才按新前提修正。',
+  '输出紧凑JSON：始终给出mode、answer_required、current_task、confidence、reasoning_needed、style_use、retrieval和search的allowed/fact_needed/culture_needed；只有需要检索才给查询词。其余字段有实际决定时才输出，省略无关的空字符串、默认attack/meme对象及空数组，不逐项解释。需要攻击、纠正词义、原句引用、商店或日报动作时必须保留对应字段，不能为了缩短输出丢失任务。',
 ].join('\n');
 
 function text(value, max = 240) {
@@ -189,6 +193,9 @@ export function normalizeTurnPlan(value) {
     ),
     confidence: number(body.confidence, 0.5),
     reasoningNeeded: bool(body.reasoning_needed ?? body.reasoningNeeded, false),
+    reasoningExplicit: body.reasoningExplicit ?? typeof (body.reasoning_needed ?? body.reasoningNeeded) === 'boolean',
+    retrieval: Object.fromEntries(['game', 'meme', 'association'].map(kind => [kind,
+      typeof body.retrieval?.[kind] === 'boolean' ? body.retrieval[kind] : null])),
     responseDetail: choice(body.response_detail ?? body.responseDetail, new Set(['brief', 'complete']), 'brief'),
     attack: {
       decision: attackDecision,
@@ -239,6 +246,13 @@ export function canAnswerFromLocalLanguage(plan) {
     && plan.knowledgeKind === 'banter'
     && plan.search?.factNeeded !== true && plan.search?.cultureNeeded !== true
     && !plan.search?.factQueries?.length && !plan.search?.cultureQueries?.length;
+}
+
+// Only an explicit, confident model decision can omit a library scan.
+// Missing, uncertain or contradictory decisions retain the existing lookup.
+export function needsTurnRetrieval(plan, kind) {
+  if (kind === 'meme' && plan?.knowledgeKind === 'meme') return true;
+  return !(Number(plan?.confidence) >= 0.75 && plan?.retrieval?.[kind] === false);
 }
 
 export function parseTurnPlan(value) {
@@ -364,6 +378,8 @@ function buildPlannerContext(input = {}) {
 }
 
 export class ReplyTurnPlanner {
+  get combinesTextHistory() { return true; }
+
   async selectHistory(input) {
     if (!this.enabled) return null;
     return selectRelevantReplyHistory({ ...input, chatClient: this.chatClient });
@@ -415,12 +431,20 @@ export class ReplyTurnPlanner {
   async plan(input = {}) {
     if (!this.enabled) return null;
     try {
+      const combined = Array.isArray(input.histories);
+      const candidates = combined ? replyHistoryCandidates(input.histories) : [];
       const prompt = '现在输出本轮 JSON 战术卡。';
       const media = Array.isArray(input.imageBlocks) ? input.imageBlocks : [];
       const raw = await this.chatClient.complete([], media.length ? [{ type: 'text', text: prompt }, ...media] : prompt, {
-        systemPrompt: TURN_PLANNER_SYSTEM_PROMPT,
-        sharedContext: buildPlannerContext(input),
-        maxTokens: this.maxTokens,
+        systemPrompt: [TURN_PLANNER_SYSTEM_PROMPT, combined ? [
+          REPLY_HISTORY_SELECTION_PROMPT, REPLY_HISTORY_FOLLOWUP_PROMPT,
+          '本次同时完成上下文筛选和回合规划，不另发ids对象。在同一个战术卡JSON中增加history_ids数组（最多6个整数候选ID）。先依据当前请求选出相关完整问答，再只依据选中历史规划；其余候选不是本轮背景。没有相关历史返回history_ids:[]。',
+        ].join('\n') : ''].filter(Boolean).join('\n'),
+        sharedContext: [buildPlannerContext(combined ? { ...input, history: [] } : input),
+          combined ? JSON.stringify({ speakerUserId: input.speakerUserId,
+            ordering: REPLY_HISTORY_ORDERING, history_candidates: candidates }) : '',
+        ].filter(Boolean).join('\n'),
+        maxTokens: this.maxTokens + (combined ? 100 : 0),
         temperature: 0,
         thinking: { type: 'disabled' },
         timeoutMs: this.timeoutMs,
@@ -428,6 +452,10 @@ export class ReplyTurnPlanner {
       });
       const plan = parseTurnPlan(raw);
       if (!plan) throw new Error('回合规划返回了无法解析的 JSON');
+      if (combined) {
+        const body = JSON.parse(String(raw).trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu, '$1'));
+        plan.historySelection = selectedReplyHistory(body.history_ids ?? (candidates.length ? undefined : []), candidates);
+      }
       return plan;
     } catch (error) {
       this.logger.debug?.(`QQ 回合规划降级：${text(error?.message ?? error, 240)}`);

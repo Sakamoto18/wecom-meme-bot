@@ -513,6 +513,8 @@ async def handle_official_message(bridge, event):
             seen = bridge._official_trial_seen = {}
         key = (appid, str(event.get_group_id()), message_id)
         now = time.monotonic()
+        if not hasattr(event, '_longtu_reply_started_at'):
+            event._longtu_reply_started_at = now
         if key in seen and seen[key] > now - 600:
             return
         seen[key] = now
@@ -679,6 +681,8 @@ async def handle_official_message(bridge, event):
         if callable(update):
             update(event, response)
         logger.info(f'官方后端结果：mode={response.get("mode")} types={[row.get("type") for row in response.get("messages", [])]}')
+        if response.get('reply_timing'):
+            await bridge._sleep_before_reply(event, response)
         if response.get('mode') == 'merchant-current':
             # The Node planner only labels an explicit current-store question;
             # reuse the same live snapshot/image path as /远行商人 so natural

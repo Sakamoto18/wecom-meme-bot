@@ -2928,7 +2928,9 @@ class LongtuQqBridge(Star):
                     message_id = data.get("message_id")
                     if message_id is None:
                         raise RuntimeError("OneBot 龙图发送缺少 message_id 回执")
-                    logger.info(f"龙图表情发送成功：target={destination} message_id={message_id}")
+                    started_at = getattr(event, '_longtu_reply_started_at', None)
+                    elapsed_ms = round((time.monotonic() - started_at) * 1000) if started_at is not None else None
+                    logger.info(f"龙图表情发送成功：target={destination} message_id={message_id} elapsed_ms={elapsed_ms}")
                 except Exception as error:
                     # A timeout may already have delivered the sticker. Do not
                     # blindly resend and duplicate it; surface the failed send.
@@ -3152,12 +3154,13 @@ class LongtuQqBridge(Star):
         return minimum, maximum
 
     async def _sleep_before_reply(self, event: AstrMessageEvent, response: dict) -> None:
-        """Only pace unsolicited replies; direct answers send as soon as ready."""
-        if getattr(event, 'get_platform_name', lambda: '')() in ('qq_official', 'qq_official_webhook'):
+        """Count generation toward conversational pacing on both QQ channels."""
+        timed_reply = isinstance(response, dict) and isinstance(response.get('reply_timing'), dict)
+        if not timed_reply and getattr(event, 'get_platform_name', lambda: '')() in ('qq_official', 'qq_official_webhook'):
             return
         if not isinstance(response, dict) or not response.get("messages"):
             return
-        if not response.get('active_reply'):
+        if not response.get('active_reply') and not timed_reply:
             return
         # Join a repeat after a fixed two seconds, independently of model work
         # and the configurable proactive-chat pacing.
@@ -3177,6 +3180,9 @@ class LongtuQqBridge(Star):
         minimum, maximum = self._reply_delay_window()
         if maximum <= 0:
             return
+        if timed_reply:
+            minimum = max(3.1, minimum)
+            maximum = max(minimum, maximum)
         target = minimum if maximum <= minimum else random.uniform(minimum, maximum)
         now = time.monotonic()
         elapsed = max(0.0, now - getattr(event, '_longtu_reply_started_at', now))

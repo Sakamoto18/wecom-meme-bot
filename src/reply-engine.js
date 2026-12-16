@@ -90,7 +90,7 @@ import {
   repairRelativeDateAnswer,
 } from './relative-time.js';
 import { buildStyleAnchorPrompt, selectStyleAnchors } from './style-anchors.js';
-import { buildTurnPlanPrompt, isConcretePlannerQuery, canAnswerFromLocalLanguage } from './reply-turn-planner.js';
+import { needsTurnRetrieval, buildTurnPlanPrompt, isConcretePlannerQuery, canAnswerFromLocalLanguage } from './reply-turn-planner.js';
 import { SEARCH_SOURCE_POLICY, searchSourceOptions } from './search-sources.js';
 
 const PURE_MENTION_FALLBACK = '叫我有事？';
@@ -761,17 +761,21 @@ async function generateConversationReplyWithStyle(options) {
   const styleEligible = !options.recordSummary && !options.videoLearningRequest?.directLink
     && !referenceTask && !options.requiredIdentityRole && options.turnPlan?.styleUse !== false;
   options.styleTrace.status = styleEligible ? 'eligible' : 'not-applicable';
-  const selection = styleEligible ? await selectReplyStyle({ store: options.tiebaStyleStore,
-    chatClient: options.chatClient, text: String(options.currentQuestion || options.content || ''),
-    history: options.history, turnPlan: options.turnPlan,
-    evidence: { question: options.questionEvidence, image: options.imageSemanticFrame, quote: options.modelInput },
-    onStatus: status => Object.assign(options.styleTrace, status) }) : null;
+  const memeEligible = !factualTask && !options.recordSummary && !options.activeReply && !options.passiveImageComment
+    && !options.videoLearningRequest && !options.gameKnowledge && needsTurnRetrieval(options.turnPlan, 'meme');
+  // Both selectors consume the same original scene, not one another's output.
+  // Keep complete catalogue coverage and their own empty/error semantics.
+  const [selection, recalledMeme] = await Promise.all([
+    styleEligible ? selectReplyStyle({ store: options.tiebaStyleStore,
+      chatClient: options.chatClient, text: String(options.currentQuestion || options.content || ''),
+      history: options.history, turnPlan: options.turnPlan,
+      evidence: { question: options.questionEvidence, image: options.imageSemanticFrame, quote: options.modelInput },
+      onStatus: status => Object.assign(options.styleTrace, status) }) : null,
+    memeEligible ? recallMeme({ store: options.memeKnowledge, chatClient: options.chatClient,
+      text: String(options.currentQuestion || options.content || ''), history: options.history }) : null,
+  ]);
   options.learnedReplyStyle = replyStylePrompt(selection);
   if (selection) options.styleTrace.selectedId = selection.card.id;
-  const recalledMeme = !factualTask && !options.recordSummary && !options.activeReply && !options.passiveImageComment
-    && !options.videoLearningRequest && !options.gameKnowledge
-    ? await recallMeme({ store: options.memeKnowledge, chatClient: options.chatClient,
-      text: String(options.currentQuestion || options.content || ''), history: options.history }) : null;
   let result = normalizeReplyResult(await generateConversationReplyDraft({...options, recalledMeme, replyStyleSelection:selection}));
   if (recalledMeme && result.memeKnowledgeUsed && result.answer) {
     const answer = await reviewMemeUse({ chatClient: options.chatClient, entry: recalledMeme,
@@ -946,6 +950,7 @@ async function generateConversationReplyDraft(options) {
     '先回答或接住当前发言的具体落点；用户问解释才解释，抛梗时直接用贴合的接法，不用泛泛人身嘲讽盖过。',
   ].join('\n') : '';
   const associationSelection = !recordSummary && !learnedMemeTurn && !associationLearning
+    && needsTurnRetrieval(turnPlan, 'association')
     && !['support', 'explanation'].includes(turnPlan?.mode)
     && !/(?:认真回答|别开玩笑|不要玩梗|详细|步骤|急救|自杀|去世)/u.test(currentQuestion || content)
     ? await selectLearnedAssociation({
@@ -954,6 +959,13 @@ async function generateConversationReplyDraft(options) {
     }) : null;
   const associationTransferContext = associationTransferPrompt(associationSelection);
   const immersion = roleplayImmersion && !recordSummary;
+  // Personality remains in the same prompts. A confident plain-chat plan may
+  // avoid an otherwise forced reasoning call; complex/unknown turns keep it.
+  const fastRoleplay = immersion && turnPlan?.reasoningExplicit === true
+    && turnPlan.reasoningNeeded === false && Number(turnPlan.confidence) >= 0.75
+    && ['banter', 'judgment', 'attack'].includes(turnPlan.mode)
+    && turnPlan.responseDetail !== 'complete' && !hasImageContext && !videoBlocks.length
+    && !turnPlan.search?.factNeeded && !turnPlan.search?.cultureNeeded;
   const turnModelInput = immersion ? `${modelInput ?? ''}${ROLEPLAY_IMMERSION_MARKER}` : modelInput;
   const userContent = buildMultimodalUserContent(turnModelInput, imageBlocks, videoBlocks);
   const relativeDateText = [content, currentQuestion, modelInput]
@@ -1157,7 +1169,7 @@ async function generateConversationReplyDraft(options) {
   // Immersion needs thinking mode, whose reasoning shares max_tokens. Fall
   // back to the caller's fast options if thinking returns no visible text.
   const completeImmersive = async (historyInput, contentInput, options = {}) => {
-    if (!immersion) return completeWithPriority(historyInput, contentInput, options);
+    if (!immersion || fastRoleplay) return completeWithPriority(historyInput, contentInput, options);
     try {
       const draft = stripImmersionMonologue(await completeWithPriority(historyInput, contentInput, {
         ...options,
@@ -2470,7 +2482,7 @@ async function generateConversationReplyDraft(options) {
   let qualityRewriteUsed = false;
   // Review heuristics keep using thinkingEnabled; immersion only changes the
   // generation call.
-  const modelThinking = thinkingEnabled || immersion;
+  const modelThinking = thinkingEnabled || (immersion && !fastRoleplay);
   const responseTimeoutMs = modelThinking
     ? 120_000
     : (factEvidenceAvailable ? 75_000 : 60_000);
@@ -2929,6 +2941,7 @@ async function generateConversationReplyDraft(options) {
     searchPolicy: retrievalPolicy,
     thinkingEnabled,
     roleplayImmersion: immersion,
+    generationThinkingEnabled: modelThinking,
     thinkingFallback,
     detailedAnswerRequested,
     compactResponse: !detailedAnswerRequested && !recordSummary && !passiveImageComment,

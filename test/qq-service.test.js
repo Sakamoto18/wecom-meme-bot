@@ -945,11 +945,9 @@ test('下一次无引用艾特先筛选完整历史，保留蛇柜图片摘要�
   conversationStore.appendExchange('group:recall-linked', 'cobra能源行业应用\n【当时图片摘要】眼镜蛇盘在电池柜中', '开柜前先找捕蛇的。');
   conversationStore.appendExchange('group:recall-linked', 'S8决赛八周年', '电竞讨论。');
   const planner = new ReplyTurnPlanner({ chatClient: { isConfigured: true, async complete(_h, input, options) {
-    if (options.usageSource === 'reply-context-relevance') {
-      const { candidates } = JSON.parse(input);
-      return JSON.stringify({ ids: candidates.filter(c => c.messages.some(m => m.content.includes('【当时图片摘要】'))).map(c => c.id) });
-    }
-    return '{}';
+    assert.equal(options.usageSource, 'reply-turn-plan');
+    const { history_candidates: candidates } = JSON.parse(options.sharedContext.split('\n').at(-1));
+    return JSON.stringify({ history_ids: candidates.filter(c => c.messages.some(m => m.content.includes('【当时图片摘要】'))).map(c => c.id) });
   } } });
   const { service, calls } = createService({ conversationStore, replyTurnPlanner: planner });
   await service.handleMessage({ message_type: 'group', group_id: 'recall-linked', message_id: 'followup',
@@ -960,6 +958,32 @@ test('下一次无引用艾特先筛选完整历史，保留蛇柜图片摘要�
   assert.match(history, /眼镜蛇盘在电池柜中/);
   assert.match(history, /捕蛇/);
   assert.doesNotMatch(history, /S8|电竞/);
+});
+
+test('普通文本只做一次合并规划，明确无关时不扫描图鉴并返回发送计时信息', async () => {
+  for (const confidence of [.95, .5]) {
+    let plans = 0, lookups = 0;
+    const forgotten = [];
+    const planner = new ReplyTurnPlanner({ chatClient: { isConfigured: true,
+      async complete(_h, _input, options) {
+        assert.equal(options.usageSource, 'reply-turn-plan');
+        plans++;
+        return JSON.stringify({ mode: 'banter', confidence, history_ids: [], style_use: false,
+          reasoning_needed: false, retrieval: { game: false, meme: false, association: false } });
+      } } });
+    const { service, calls } = createService({ replyTurnPlanner: planner });
+    service.roleplayImmersion = true;
+    service.rocoKnowledge = { async retrieve() { lookups++; return null; }, forgetSession(key) { forgotten.push(key); } };
+    const result = await service.handleMessage({ message_type: 'group', group_id: 'timed', user_id: 'u1',
+      message_id: `plain-${confidence}`, bot_user_id: 'bot', mentions: [{ user_id: 'bot' }], text: '又坐了一天办公室' });
+    assert.equal(plans, 1);
+    assert.equal(lookups, confidence > .75 ? 0 : 1);
+    assert.deepEqual(forgotten, confidence > .75 ? ['group:timed:u1'] : []);
+    assert.equal(calls.filter(c => c.options.usageSource === 'conversation-reply').length, 1);
+    assert.equal(result.reply_timing.min_ms, 3100);
+    assert.equal(result.reply_timing.target_ms, 20000);
+    assert.ok(result.reply_timing.backend_ms >= 0);
+  }
 });
 
 test('群聊回看过滤异群、自身和当前消息，引用原消息时不使用额外回看图片', async () => {
