@@ -57,6 +57,7 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   'merchant_current_request=true|false。只有当最新消息明确是在向机器人询问远行商人当前这一轮的库存、剩余刷新时间、当前商店详情或要求查看当前商店时才设为 true；“远行商人”相关的历史消息、攻略、实现讨论、稀有道具解释、提醒配置或转述别人说法都设为 false。不要根据单个词机械触发，必须确认这是当前商店查询动作。',
   '机器人具备洛克王国远行商人的实时库存查询和商店图发送能力，查询动作不要求用户输入斜杠命令。游戏商店语境中的“远哥”可以指远行商人，结合完整问题和最近对话判断简称、口语及错别字；如果上下文明示真人、其他商店或只是讨论功能，不要转成游戏商店查询。旧回复声称没有数据或让用户截图，不代表当前能力不可用，不能据此拒绝本轮实时查询。',
   'daily_report_request=null 或 {"action":"resend","kind":"learning|usage|both","day":"YYYY-MM-DD或空字符串"}。只有当前发言者明确要求查看或补发机器人已经完成的梗学习日报、用量日报时填写；不是重新学习、补学失败视频、询问功能、假设、否定或引用他人的请求。按北京时间换算今天/昨天/凌晨；未指定日期留空，学习默认今天，用量默认昨天。不同日报要求不同日期时请用户分两条发送。权限与发送由程序核验，不在此决定收件人。',
+  'video_request=null 或 {"action":"retrieve","queries":[最多2条具体检索词]}。只有当前用户确实要求找回、提供、重发某个视频或其观看链接时填写，结合正文、引用、原图和已确认相关历史理解省略指代；仅评价/解释截图、核实新闻、学习视频内容、否定找视频、引用他人的请求或讨论此功能时为null。queries取自实际视频线索（标题、字幕、作者、事件、日期），不能查群昵称/QQ号或沿用旧机器人猜测。没有可用线索可留空，不编造。此任务会先搜索核对具体视频，再自动抓取B站、抖音、小红书并发送，其他平台给真实链接；无需在普通回复里让用户自己搜。用户禁止联网仍遵守search.allowed=false，只处理当前已提供的链接。',
   'mode=banter|judgment|explanation|verification|support|culture|attack；answer_required=true|false；first_beat=anchor_meme|plain_meme|reaction|judgment|answer|verdict；speech_act=reaction|tease|answer_with_banter|correction_with_banter|agreement_with_twist|follow_up|refusal|silence；confidence=0..1。',
   'attack={decision:none|content|reply|target|mixed,target:none|current_speaker|mentioned_member|quoted_author|content,angle:none|logic|behavior|attitude|contradiction|absurdity|family_meme,intensity:0..1,timing:none|standalone|before_answer|after_answer,reason:"具体语境依据"}。',
   'search={allowed:boolean,fact_needed:boolean,culture_needed:boolean,culture_domain:longtu|general,freshness:none|general|current,fact_queries:[最多3条],culture_queries:[最多3条],fact_sources:[来源],culture_sources:[来源],xhs_read_images:boolean,xhs_include_comments:boolean}；reasoning_needed=true|false。',
@@ -173,6 +174,8 @@ export function normalizeTurnPlan(value) {
     currentTask: text(body.current_task ?? body.currentTask, 160),
     dailyReportRequest: body.daily_report_request?.action === 'resend'
       ? { kind: text(body.daily_report_request.kind, 20), day: text(body.daily_report_request.day, 20) } : null,
+    videoRequest: (body.video_request ?? body.videoRequest)?.action === 'retrieve'
+      ? { action: 'retrieve', queries: list((body.video_request ?? body.videoRequest).queries, 2) } : null,
     merchantCurrentRequest: bool(
       body.merchant_current_request ?? body.merchantCurrentRequest,
       false,

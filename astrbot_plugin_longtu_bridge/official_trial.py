@@ -480,6 +480,7 @@ async def handle_official_message(bridge, event):
     # Dedicated entry must never fall through to a second LLM/personality.
     event.call_llm = True
     media_receipt = False
+    retrieval_source_url = ''
     media_stage = 'backend'
     observe_only = False
     try:
@@ -677,6 +678,7 @@ async def handle_official_message(bridge, event):
         media_receipt = bool(not text.startswith('/') and (payload.get('bilibili_card') or MEDIA_ACK_PATTERN.search(text + ' ' + str(rich))))
         from .web_learning_progress import request_learning_backend
         response = await request_learning_backend(bridge, event, payload)
+        retrieval_source_url = str(response.get('sourceUrl') or '')
         update = getattr(bridge, '_update_relation_import', None)
         if callable(update):
             update(event, response)
@@ -774,7 +776,7 @@ async def handle_official_message(bridge, event):
         }, ensure_ascii=False))
         if observe_only:
             return
-        if media_receipt:
+        if media_receipt or retrieval_source_url:
             if isinstance(error, OfficialVideoPreparationError):
                 status = str(error)
             elif media_stage == 'send':
@@ -783,6 +785,8 @@ async def handle_official_message(bridge, event):
                 status = '抓取等待超时，暂未拿到结果，请稍后重试。'
             else:
                 status = '分享处理失败，未能完成抓取或发送，请稍后重试。'
+            if retrieval_source_url:
+                status += '\n' + retrieval_source_url
             try:
                 receipt = MessageChain([Comp.Plain(status)])
                 receipt.use_markdown_ = False

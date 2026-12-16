@@ -10,6 +10,20 @@ from astrbot_plugin_longtu_bridge.main import LongtuQqBridge
 
 
 class OfficialTrialTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retrieved_video_failure_keeps_source_without_incoming_share_link(self):
+        bridge, event = self.fixture()
+        url = 'https://www.bilibili.com/video/BV1test/'
+        bridge._request_backend.return_value = {'mode': 'media', 'sourceUrl': url, 'messages': [
+            {'type': 'video', 'url': 'https://media.example/video.mp4', 'sourceUrl': url}]}
+        bridge._video_card = AsyncMock(return_value='')
+        with patch('astrbot_plugin_longtu_bridge.official_trial.send_chain',
+                   AsyncMock(side_effect=RuntimeError('rejected'))) as send:
+            await handle_official_message(bridge, event)
+        send.assert_awaited_once()
+        notice = event.send.call_args.args[0].chain[0].text
+        self.assertIn('未全部确认发送', notice)
+        self.assertTrue(notice.endswith(url))
+
     async def test_crazy_thursday_collection_preserves_raw_and_component_body(self):
         body = '  肯    肯  德德德\n肯    肯  德\n\n\n\t基    基\n  '
         for raw_content in (False, True):

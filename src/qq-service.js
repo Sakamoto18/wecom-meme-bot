@@ -37,6 +37,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { mediaCandidates } from './media-link-extractor.js';
+import { retrieveVideoReply, videoMessagesFor } from './video-retrieval.js';
 import { buildVideoLearningLinkRequest } from './video-learning-request.js';
 import { QqFollowupTurns } from './qq-followup-turns.js';
 import { parseCurriculumRetry, isCurriculumRetryIntent, resolveCurriculumRetry } from './video-curriculum-retry.js';
@@ -3764,6 +3765,30 @@ export class QqBotService {
           };
         }
       }
+      if (turnPlan?.videoRequest && !options.activeReply && !options.passiveImageComment) {
+        const response = await retrieveVideoReply({
+          request: turnPlan.videoRequest, questionEvidence, history,
+          imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
+          chatClient: this.chatClient, webSearch: this.webSearch,
+          searchEnabled: turnPlan.search?.allowed !== false
+            && this.searchEnabledForMessage(message, { directBotMention: options.directBotMention }),
+          mediaResolver: this.mediaResolver,
+          allowProvider: provider => {
+            const allowed = this.mediaGroupAllowedProviders.get(String(message.chatid || ''));
+            return allowed ? allowed.has(provider) : !this.mediaExcludedGroups.has(String(message.chatid || ''));
+          },
+          resolveOptions: { skipStartDelay: /^qqofficial:[^:]+:user:/.test(message.bot_user_id || '') },
+          recordUsage: row => this.mediaUsageTracker?.record({ ...row,
+            groupId: message.chattype === 'group' ? message.chatid : '', userId: message.from?.userid || '',
+          }),
+        });
+        await optionalReplyEffect(this.logger, '找视频历史', () => this.conversationStore.appendExchange(
+          conversationId, buildStoredUserTurn(content, imageAnalysis, message, aliases),
+          buildStoredAssistantReply(message, interactionContext, response.sourceUrl
+            ? `视频链接：${response.sourceUrl}` : response.messages[0]?.text || ''),
+        ));
+        return response;
+      }
       const explicitImageSearch = hasExplicitImageSearchIntent(imageSearchQuestion);
       const imageInformationPrompt = hasImageContext
         ? '图片信息分类仅用于诊断，不限制解读、检索或表达；按当前完整任务使用图片内容。'
@@ -5878,48 +5903,7 @@ export class QqBotService {
             }],
           };
         }
-        const providerItems = Array.isArray(resolved.mediaItems) && resolved.mediaItems.length > 1
-          ? resolved.mediaItems : [resolved];
-        const previewImages = [...new Set([
-          ...(Array.isArray(resolved.images) ? resolved.images : []),
-          ...providerItems.map((item) => item.coverUrl || item.cover || '').filter(Boolean),
-        ])].slice(0, 18);
-        const messages = providerItems
-          .filter((item) => item?.url)
-          .map((item, index) => {
-            const mediaUrl = String(item.url);
-            // QQ upload reuse is scoped to the actual media, never the group.
-            // Bilibili CID distinguishes parts even when different short links
-            // resolve to the same video; quality variants remain separate.
-            const mediaCacheKey = createHash('sha256').update(candidate.provider === 'bilibili' && item.cid
-              ? `bilibili:${item.cid}:${item.quality || 0}`
-              : `${candidate.provider}:${mediaUrl}`).digest('hex');
-            return {
-              type: 'video',
-              url: mediaUrl,
-              ...(item.officialUrl || resolved.officialUrl
-                ? { officialUrl: item.officialUrl || resolved.officialUrl }
-                : {}),
-              mediaCacheKey,
-              title: item.title || resolved.title || '',
-              coverUrl: item.coverUrl || item.cover || resolved.coverUrl || '',
-              // The first message carries all preview covers so the Bridge can
-              // render one standard multi-image share card for a multi-video
-              // post. Later messages remain lean and only carry their stream.
-              images: index === 0 ? previewImages : [],
-              multiVideo: providerItems.length > 1,
-              author: item.author || resolved.author || '',
-              avatarUrl: item.avatarUrl || resolved.avatarUrl || '',
-              publishedAt: item.publishedAt || resolved.publishedAt || 0,
-              description: item.description || resolved.description || '',
-              aiSummary: item.aiSummary || resolved.aiSummary || '',
-              aiSummarySupported: item.aiSummarySupported === true || resolved.aiSummarySupported === true,
-              aiSummaryStatus: item.aiSummaryStatus || resolved.aiSummaryStatus || '',
-              tags: item.tags?.length ? item.tags : (resolved.tags || []),
-              duration: item.duration || resolved.duration,
-              provider: candidate.provider,
-            };
-          });
+        const messages = videoMessagesFor(candidate, resolved);
         if (messages.length === 0) throw new Error('媒体解析未返回可发送的视频地址');
         return { mode: 'media', messages: candidate.recoveryNotice
           ? [{ type: 'text', text: candidate.recoveryNotice }, ...messages] : messages };

@@ -518,6 +518,8 @@ class LongtuQqBridge(Star):
             # by QQ. Do not retry blindly or falsely claim it was interrupted.
             notice = ('视频发送等待超时，暂未收到 QQ 成功回执，可能仍在发送。建议点击分享前往平台观看。'
                       if timed_out else '视频发送失败，未收到 QQ 成功回执。请稍后重试，或点击分享前往平台观看。')
+            if message.get('sourceUrl'):
+                notice += '\n' + str(message['sourceUrl'])
             if send_failure_notice:
                 try:
                     segments = [{'type': 'text', 'data': {'text': notice}}]
@@ -3773,6 +3775,8 @@ class LongtuQqBridge(Star):
                         if delivered != len(video_messages) and delivered == 0:
                             source_id = str(getattr(getattr(event, 'message_obj', None), 'message_id', '') or '')
                             notice = '多视频分享发送失败，未收到 QQ 成功回执。请稍后重试，或点击分享前往平台观看。'
+                            if response.get('sourceUrl'):
+                                notice += '\n' + str(response['sourceUrl'])
                             with contextlib.suppress(Exception):
                                 segments = [{'type': 'text', 'data': {'text': notice}}]
                                 if source_id:

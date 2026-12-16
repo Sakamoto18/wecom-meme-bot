@@ -90,6 +90,16 @@ class VideoDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('可能仍在发送', notice)
             self.assertNotIn('已中断', notice)
 
+    async def test_retrieved_video_failure_retains_verified_watch_link(self):
+        for error in (RuntimeError('rejected'), asyncio.TimeoutError()):
+            instance, event, actions, reactions = self.setup_sender(error=error)
+            url = 'https://www.bilibili.com/video/BV1test/'
+            self.assertFalse(await instance._send_video_from_backend(event, {
+                'url': 'https://cdn/v.mp4', 'sourceUrl': url,
+            }))
+            self.assertEqual(len(actions), 2)
+            self.assertTrue(actions[1][1]['message'][1]['data']['text'].endswith(url))
+
     async def test_negative_or_missing_receipts_never_count_as_success(self):
         for result in (None, {}, {'status': 'failed', 'retcode': 1200, 'message': 'rejected'},
                        {'retcode': 1200, 'data': {'message_id': 123}}):
