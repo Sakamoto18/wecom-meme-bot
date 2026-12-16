@@ -120,24 +120,36 @@ test('政治新闻避讳真实姓名并保留可读替代表达', async () => {
   );
 });
 
-test('带图默认只输出判断或接梗，不复述图片文字', async () => {
-  let prompt = '';
-  const withCorpus = await generateConversationReply({
-    content: '这怎么评价',
-    currentQuestion: '这怎么评价',
-    modelInput: '当前消息：这怎么评价',
-    hasImageContext: true,
-    imageBlocks: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }],
-    chatClient: {
-      isConfigured: true,
-      async complete(_history, _input, options) {
-        prompt = options.additionalSystemPrompt;
-        return '这榜单把群掌管说成了赛季总监，官威先拉满。';
+test('表情包默认接话，明确要求解读时保留画面解释，原始图片均到达模型', async () => {
+  for (const [question, answer] of [
+    ['来斗图啊', '接住了，下一张。'],
+    ['评价一下', '你这波先拿一分。'],
+    ['描述一下这张图，并解释表情和文字的反差', '文字在逞强，表情却很心虚，反差就在这里。'],
+  ]) {
+    let prompt = '';
+    let sawPixels = false;
+    const result = await generateConversationReply({
+      content: question,
+      currentQuestion: question,
+      modelInput: `当前消息：${question}`,
+      hasImageContext: true,
+      imageBlocks: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }],
+      chatClient: {
+        isConfigured: true,
+        async complete(_history, input, options) {
+          prompt = options.additionalSystemPrompt;
+          sawPixels ||= Array.isArray(input) && input.some(b => b.image_url?.url === 'data:image/png;base64,AA==');
+          return answer;
+        },
       },
-    },
-  });
-  assert.match(prompt, /图片默认只提供证据/);
-  assert.match(prompt, /用户抛梗时接下一拍，问含义时解释，问事实时答清事实/);
+    });
+    assert.equal(result.answer, answer);
+    assert.equal(sawPixels, true);
+    assert.match(prompt, /普通斗图不需要附带任何画面点评/);
+    assert.match(prompt, /单纯发图、斗图或说“评价一下”不等于要求图片分析/);
+    assert.match(prompt, /明确要求描述或分析图片时仍按要求完整回答/);
+    assert.match(prompt, /用户抛梗时接下一拍，问含义时解释，问事实时答清事实/);
+  }
 });
 
 test('普通评价不输出检索媒体尾注，明确追问出处时保留', async () => {

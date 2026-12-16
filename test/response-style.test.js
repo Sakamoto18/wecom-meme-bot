@@ -431,14 +431,14 @@ test('抽象联想拒绝 AI 式确认口癖，保留自然印象表达', () => {
   assert.equal(reviewNormalReply('这个姿势越看越往 114514 那边长。', options).valid, true);
 });
 
-test('图片文化模式压住正经复述并要求具体并置反差', () => {
+test('图片文化模式直接接话，不强制讲解画面关系', () => {
   const stable = buildNormalReplyStablePrompt({ imageCultureMode: true });
   const group = buildGroupChatOutputPrompt({ imageCultureMode: true });
   assert.match(stable, /不要做正经逻辑拆解/);
-  assert.match(stable, /两个具体元素及其关系/);
-  assert.match(stable, /不能只说“地狱、功德、抽象、离谱”/);
-  assert.match(group, /两个并置对象\/属性/);
-  assert.match(group, /单独出现不算回答/);
+  assert.match(stable, /用户明确追问真假、原因、背景或要求解释时/);
+  assert.doesNotMatch(stable, /第一句必须落到图片里的两个具体元素/);
+  assert.match(group, /不把理解过程、画面特征或笑点机制写成解说/);
+  assert.match(group, /用户明确问含义或出处时才解释所问部分/);
   assert.ok(reviewNormalReply('你自己把地狱答案说完了，功德当场扬光。', {
     imageCultureMode: true,
     hasImageContext: true,
@@ -947,7 +947,7 @@ test('语感契约进入普通回复基座和文化复核提示', () => {
   assert.match(buildNormalReplyStablePrompt({}), /只有用户明确求证时才先给真 \/ 假 \/ 无法确认/);
   assert.match(buildNormalReplyRetryPrompt('q', 'd', ['culture-not-grounded'], {
     imageCultureMode: true,
-  }), /具体元素、动作或关系/);
+  }), /动作或关系化成一句自然接话/);
   assert.match(buildNormalReplyRetryPrompt('q', 'd', ['unsupported-provenance'], {
     cultureMode: true,
     searchEvidenceQuality: 'related-only',
