@@ -72,7 +72,7 @@ ALLOWED_BRIDGE_SLASH_COMMANDS = {
     "/add", "/tag", "/del", "/rel", "/rel-list", "/rel-del",
     "/rel-import", "/rel-import-status", "/rel-import-end", "/rel-index-status",
     "/stop", "/usage-report", "/persona", "/crazy-thursday", "/crazy-thursday-add",
-    "/crazy-thursday-list", "/crazy-thursday-del", "/learn-retry", "/learn-retry-status", "/learn-meme", "/learn-status", "/learn-report", "/learn-list", "/learn-review", "/learn-confirm", "/learn-cancel", "/指令", "/远行商人",
+    "/crazy-thursday-list", "/crazy-thursday-del", "/learn-retry", "/learn-retry-status", "/learn-meme", "/learn-status", "/learn-report", "/learn-list", "/learn-review", "/learn-confirm", "/learn-cancel", "/daily-report", "/补发日报", "/指令", "/远行商人",
 }
 PURE_BOT_MENTION_TEXT = "（用户仅 @ 了你，没有附加文字）"
 
@@ -1537,10 +1537,7 @@ class LongtuQqBridge(Star):
     @classmethod
     def _is_allowed_bridge_slash_command(cls, event: AstrMessageEvent) -> bool:
         raw_text = (cls._raw_text(event) or event.message_str or "").strip()
-        if raw_text in ("/指令", "/远行商人"):
-            return True
-        matched = re.match(r"^/([a-z][a-z0-9_-]*)\b", raw_text, re.IGNORECASE)
-        return bool(matched and f"/{matched.group(1).lower()}" in ALLOWED_BRIDGE_SLASH_COMMANDS)
+        return bool(raw_text and raw_text.split()[0].lower() in ALLOWED_BRIDGE_SLASH_COMMANDS)
 
     @classmethod
     def _is_usage_report_command(cls, event: AstrMessageEvent) -> bool:
@@ -3680,6 +3677,11 @@ class LongtuQqBridge(Star):
                     "龙图服务暂时不可用，请稍后再试。",
                 )
                 yield event.plain_result(str(error_message))
+                return
+
+            if response.get('mode') == 'daily-report':
+                from .daily_reports import deliver_daily_reports
+                await deliver_daily_reports(self, event, response)
                 return
 
             if response.get("mode") == "merchant-current":

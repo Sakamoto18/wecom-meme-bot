@@ -30,6 +30,20 @@ import {
 import { ActiveReplyDecider } from '../src/active-reply.js';
 import { ReplyTurnPlanner, normalizeTurnPlan } from '../src/reply-turn-planner.js';
 
+test('管理员私聊可用命令或模型意图补发日报，不再进入回答生成', async () => {
+  const plan = normalizeTurnPlan({ daily_report_request: { action: 'resend', kind: 'learning', day: '2026-12-16' } });
+  for (const text of ['/补发日报 学习 今天', '把今天凌晨那个梗学习报告再发给我']) {
+    const { service, calls } = createService({ adminUsers: new Set(['admin']), replyTurnPlanner: { enabled: true, plan: async () => plan } });
+    service.now = () => Date.parse('2026-12-16T12:00:00+08:00');
+    service.videoLearning = { curriculum: { mid: 'mid' } };
+    service.videoLearningStore = { curriculumReport: () => ({ error: '今日学习结果', items: [] }) };
+    const result = await service.handleMessage({ message_type: 'private', user_id: 'admin', text });
+    assert.equal(result.mode, 'daily-report');
+    assert.equal(result.daily_reports[0].day, '2026-12-16');
+    assert.equal(calls.length, 0);
+  }
+});
+
 function createMeme(filename = 'longtu.png') {
   return {
     filename,

@@ -1,6 +1,22 @@
 // Full web-learning reports use the same image renderer as daily reports.
 // Short progress/help responses stay text; never retry a QQ send here.
 export async function renderWebLearningResponse(result, render) {
+  if (result?.mode === 'daily-report') {
+    const reports = [];
+    for (const report of result.daily_reports) {
+      if (report.kind !== 'learning' || !report.text) { reports.push(report); continue; }
+      let messages;
+      try {
+        const image = await render(report.text, report.items || []);
+        if (!/^base64:\/\/iVBOR/u.test(image)) throw new Error('Invalid report PNG');
+        messages = [{ type: 'image', base64: image.slice('base64://'.length) }];
+      } catch {
+        messages = [{ type: 'text', text: `${report.day} 学习已完成，但日报出图失败，请稍后发送 /补发日报 学习 ${report.day} 重取。` }];
+      }
+      reports.push({ kind: report.kind, day: report.day, messages });
+    }
+    return { ...result, daily_reports: reports };
+  }
   if (result?.mode !== 'web-meme-learning-report') return result;
   const report = result.messages?.find(row => row.type === 'text'
     && String(row.text).startsWith('联网学梗报告：'));

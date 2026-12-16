@@ -40,6 +40,7 @@ import { mediaCandidates } from './media-link-extractor.js';
 import { buildVideoLearningLinkRequest } from './video-learning-request.js';
 import { QqFollowupTurns } from './qq-followup-turns.js';
 import { parseCurriculumRetry, isCurriculumRetryIntent, resolveCurriculumRetry } from './video-curriculum-retry.js';
+import { parseDailyReportCommand, dailyReportResponse } from './daily-report-request.js';
 import { WebMemeConfirmation, parseWebMemeManagement } from './web-meme-confirmation.js';
 import { parseWebMemeLearningRequest, parseWebMemeQuery, WebMemeLearning } from './web-meme-learning.js';
 import { isRemovedError } from './media-removed.js';
@@ -3726,6 +3727,11 @@ export class QqBotService {
           + ` search=${turnPlan?.search?.factNeeded ? `fact(${turnPlan.search.factQueries?.length ?? 0})` : 'off'}`
           + `/${turnPlan?.search?.cultureNeeded ? `culture(${turnPlan.search.cultureQueries?.length ?? 0})` : 'off'}`,
         );
+        if (turnPlan?.dailyReportRequest) {
+          return this.dailyReport(turnPlan.dailyReportRequest, {
+            userId: message.from?.userid, messageType: message.chattype === 'single' ? 'private' : 'group',
+          });
+        }
         // Merchant inventory is a live image-backed command. Once the planner
         // has identified an explicit current-store request, stop before the
         // ordinary reply model and let the channel bridge fetch a fresh round.
@@ -5375,8 +5381,15 @@ export class QqBotService {
     return handle();
   }
 
+  dailyReport(request, scope) {
+    return dailyReportResponse(request, { ...scope, adminUsers: this.adminUsers,
+      store: this.videoLearningStore, mid: this.videoLearning?.curriculum?.mid, now: this.now() });
+  }
+
   async handleUsageTrackedMessage(payload, repeatRun) {
     const retryText = stripBotMention(payload.text);
+    const dailyReport = parseDailyReportCommand(retryText);
+    if (dailyReport && !this.isPeerBotMessage(payload)) return this.dailyReport(dailyReport, payload);
     let retryCommand = parseCurriculumRetry(retryText);
     if ((retryCommand || isCurriculumRetryIntent(retryText)) && !this.isPeerBotMessage(payload)) {
       const administrator = isLongtuAdministrator(payload.userId, this.adminUsers);

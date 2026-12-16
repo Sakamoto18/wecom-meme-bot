@@ -695,6 +695,10 @@ async def handle_official_message(bridge, event):
             notice.use_markdown_ = False
             await event.send(notice)
             return
+        if response.get('mode') == 'daily-report':
+            from .daily_reports import deliver_daily_reports
+            await deliver_daily_reports(bridge, event, response)
+            return
         from .web_learning_progress import deliver_learning_report
         if await deliver_learning_report(event, response, bridge):
             return
