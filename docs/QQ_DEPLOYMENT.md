@@ -697,6 +697,8 @@ QQ_BILIBILI_SESSION_TIMEOUT_MS=8000
 
 `QQ_MEDIA_GROUP_ALLOWED_PROVIDERS` 按群限定可解析的平台，格式 `群号:平台|平台,群号:平台`，平台取 `douyin`、`bilibili`、`xiaohongshu`、`kuaishou`。列进来的群只放行列出的平台，其余平台的分享按普通文本处理，既不解析也不挂表情。这条比 `QQ_MEDIA_EXCLUDED_GROUPS` 的整群开关更精确，因此优先生效——群号同时出现在两处时按白名单放行，不需要从排除名单里摘掉。例如 `QQ_MEDIA_GROUP_ALLOWED_PROVIDERS=821259340:douyin,239375116:douyin` 表示这两个群只开放抖音抓取。未列入的群沿用整群开关。插件侧同名配置项为 `media_group_allowed_providers`，两侧必须一致，否则插件放行的分享会被 Node 拦下（表现为挂了解析中的表情却没有结果）。
 
+2026-12-17 用户要求关闭 `239375116` 的抖音抓取：保留 `QQ_MEDIA_EXCLUDED_GROUPS=821259340,239375116`，将平台白名单改为 `QQ_MEDIA_GROUP_ALLOWED_PROVIDERS=821259340:douyin`。该群不再放行抖音，其他平台原有关闭状态和其他群配置保持不变。Windows 的 Node 与 AstrBot 启动器共用 `.env.qq`，需等回复空闲后重启两者才能同时生效。
+
 媒体解析会按平台选择 provider；必要时尝试通用公开分享页面中的 `og:video`、Twitter Player 或 JSON-LD 元数据及 `yt-dlp` 回退。媒体统计可用同一 Bearer Token 查询：`GET /v1/qq/media-usage?start_at=<毫秒时间戳>&end_at=<毫秒时间戳>`。
 
 
