@@ -13,6 +13,20 @@ method = next(n for n in bridge.body if getattr(n, 'name', '') == '_video_card')
 
 
 class AvatarTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_timeout_has_provider_source_and_render_stage_in_log(self):
+        def render(*args, **kwargs):
+            raise TimeoutError()
+        logger = logging.getLogger('test.card.failure')
+        namespace = {'asyncio': asyncio, 'logger': logger, 'render_video_card': render}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])), '<bridge>', 'exec'), namespace)
+        with self.assertLogs(logger, level='WARNING') as captured:
+            result = await namespace['_video_card'](SimpleNamespace(), {
+                'provider': 'douyin', 'sourceId': 'source123',
+            })
+        self.assertEqual(result, '')
+        self.assertIn('provider=douyin source_id=source123 stage=render', captured.output[0])
+        self.assertIn('TimeoutError: TimeoutError()', captured.output[0])
+
     async def test_xhs_cdn_avatar_is_passed_to_renderer_with_required_headers(self):
         captured = {}
         class Response:

@@ -12,6 +12,7 @@ import queue
 import shutil
 import sys
 import threading
+import time
 import zipfile
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -23,6 +24,9 @@ from PIL import Image, ImageDraw
 ASSETS_VERSION = 'twemoji-15'
 # Includes bounded cover downloads and the first system-browser launch.
 CARD_RENDER_TIMEOUT_SECONDS = 60
+# One budget for driver startup, queueing and browser work; leave room for
+# cover/avatar downloads inside the enclosing card-render deadline.
+RENDER_REQUEST_TIMEOUT_SECONDS = 45
 
 
 def emoji_directory():
@@ -123,7 +127,8 @@ class _BrowserWorker:
         self.ready = Future()
         self.thread = threading.Thread(target=self._run, name='card-typesetter', daemon=True)
         self.thread.start()
-        self.ready.result(timeout=15)
+        # Publish the worker before waiting for startup. A constructor timeout
+        # used to orphan its live thread and make the next card start another.
 
     def _run(self):
         try:
@@ -194,12 +199,23 @@ class _BrowserWorker:
 
     def request(self, op, args):
         future = Future()
-        self.jobs.put((future, op, args), timeout=5)
+        deadline = time.monotonic() + RENDER_REQUEST_TIMEOUT_SECONDS
+        stage = 'startup'
+        remaining = lambda: max(0, deadline - time.monotonic())
         try:
-            return future.result(timeout=30)
-        except TimeoutError:
+            self.ready.result(timeout=remaining())
+            stage = 'queue'
+            self.jobs.put((future, op, args), timeout=min(5, remaining()))
+            stage = 'browser'
+            return future.result(timeout=remaining())
+        except TimeoutError as error:
             future.cancel()
-            raise
+            raise TimeoutError(
+                f'卡片排版超时：stage={stage} op={op} '
+                f'budget={RENDER_REQUEST_TIMEOUT_SECONDS}s',
+            ) from error
+        except queue.Full as error:
+            raise RuntimeError(f'卡片排版队列已满：op={op}') from error
 
 
 _worker = None
@@ -211,7 +227,8 @@ def _request(op, args):
     with _lock:
         if _worker is None or not _worker.thread.is_alive():
             _worker = _BrowserWorker()
-    return _worker.request(op, args)
+        worker = _worker
+    return worker.request(op, args)
 
 
 def close_renderer():

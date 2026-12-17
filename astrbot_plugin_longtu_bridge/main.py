@@ -2778,6 +2778,7 @@ class LongtuQqBridge(Star):
     async def _video_card(self, message: dict) -> str:
         cover = str(message.get("coverUrl") or "").strip()
         avatar_url = str(message.get("avatarUrl") or "").strip()
+        stage = 'assets'
         try:
             cover_bytes = avatar_bytes = b""
             preview_bytes = None
@@ -2803,6 +2804,7 @@ class LongtuQqBridge(Star):
                         avatar_bytes = await response.read()
                 except Exception as error:
                     logger.warning(f"视频原作者头像下载失败：{type(error).__name__} status={getattr(error, 'status', None)}")
+            stage = 'render'
             png = await asyncio.to_thread(render_video_card, message, cover_bytes, avatar_bytes,
                                           preview_bytes=preview_bytes)
             logger.info(
@@ -2814,7 +2816,11 @@ class LongtuQqBridge(Star):
             )
             return base64.b64encode(png).decode("ascii")
         except Exception as error:
-            logger.warning(f"视频分享卡片生成失败：{error}")
+            logger.warning(
+                f"视频分享卡片生成失败：provider={message.get('provider') or ''} "
+                f"source_id={message.get('sourceId') or ''} stage={stage} "
+                f"error={type(error).__name__}: {error!r}",
+            )
             return ""
 
     async def _send_media_card(self, event: AstrMessageEvent, message: dict) -> bool:
@@ -2826,7 +2832,7 @@ class LongtuQqBridge(Star):
         try:
             card = await asyncio.wait_for(self._video_card(message), timeout=CARD_RENDER_TIMEOUT_SECONDS)
             if not card:
-                return False
+                raise RuntimeError('卡片生成返回空内容')
             rendered = time.monotonic()
             stage = 'send'
             result = await asyncio.wait_for(self._send_onebot_segments(

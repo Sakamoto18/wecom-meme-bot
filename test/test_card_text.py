@@ -2,6 +2,8 @@
 import io
 import os
 import tempfile
+import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -68,3 +70,81 @@ class TypesetterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'startup failed'):
                 text.SystemFont(21).getlength('startup')
         self.assertGreater(text.SystemFont(21).getlength('startup'), 0)
+
+    def test_slow_startup_timeout_keeps_one_worker_and_next_request_recovers(self):
+        """A driver finishing after the caller's deadline must not be orphaned."""
+        from playwright import sync_api
+        text.close_renderer()
+        release = threading.Event()
+
+        class DelayedDriver:
+            def __enter__(self):
+                if not release.wait(2):
+                    raise RuntimeError('test did not release startup')
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        def serve(worker, driver):
+            while True:
+                job = worker.jobs.get()
+                if job is None:
+                    return
+                future, op, args = job
+                if future.set_running_or_notify_cancel():
+                    future.set_result(list(args))
+
+        with patch.object(sync_api, 'sync_playwright', return_value=DelayedDriver()) as factory, \
+                patch.object(text._BrowserWorker, '_serve', serve):
+            try:
+                with patch.object(text, 'RENDER_REQUEST_TIMEOUT_SECONDS', .02):
+                    with self.assertRaisesRegex(TimeoutError, 'stage=startup op=clusters'):
+                        text.text_clusters('first')
+                worker = text._worker
+                self.assertIsNotNone(worker)
+                self.assertTrue(worker.thread.is_alive())
+                self.assertTrue(worker.jobs.empty(), 'Timed-out startup must not enqueue stale work')
+                release.set()
+                self.assertEqual(text.text_clusters('next'), list('next'))
+                self.assertIs(text._worker, worker)
+                factory.assert_called_once()
+            finally:
+                release.set()
+                text.close_renderer()
+            self.assertFalse(worker.thread.is_alive())
+
+    def test_first_card_can_wait_past_old_startup_limit(self):
+        from playwright import sync_api
+        text.close_renderer()
+        original = text.Future.result
+
+        class SlowDriver:
+            def __enter__(self):
+                time.sleep(.2)
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        def serve(worker, driver):
+            while True:
+                job = worker.jobs.get()
+                if job is None:
+                    return
+                future, op, args = job
+                if future.set_running_or_notify_cancel():
+                    future.set_result(list(args))
+
+        # Reproduce a 20-second cold driver with the old 15-second limit,
+        # without slowing the regression suite by tens of seconds.
+        def scaled_result(future, timeout=None):
+            return original(future, timeout=timeout / 100 if timeout is not None else None)
+
+        with patch.object(sync_api, 'sync_playwright', return_value=SlowDriver()), \
+                patch.object(text._BrowserWorker, '_serve', serve), \
+                patch.object(text.Future, 'result', scaled_result):
+            try:
+                self.assertEqual(text.text_clusters('首张'), ['首', '张'])
+            finally:
+                text.close_renderer()
