@@ -1,5 +1,17 @@
 # Windows 原生部署与 Linux 并行保留
 
+## CPU 与掉线取证（2026-12-18）
+
+用 AstrBot 已有的 Python 环境运行 `scripts/windows/install-runtime-monitor.ps1`，安装单实例、无窗口的 `Longtu-RuntimeMonitor` 计划任务。每 15 秒记录整机与各核心 CPU、QQ/NapCat 进程 CPU、内存、占用最高的五个进程，以及 OneBot `get_status` 的在线标志和响应耗时。进程 CPU 按整机逻辑核心数归一化；新进程首样为 null，不能当作零占用。记录器不发送群消息、不自动重启服务。
+
+数据保存在已忽略的 `data/windows/metrics/runtime-YYYY-MM-DD.jsonl`，单文件 8 MiB，保留一个轮转副本，超过三天清理。日常清理不要将它们提交到 Git；留存故障摘要即可。停用只需停止/禁用 `Longtu-RuntimeMonitor`，不影响其他组件。诊断时把 UTC 时间换算为北京时间，与 NapCat 收发日志、Bridge 回执和后端用量表的 `latency_ms` 对照；CPU 采样不能证明两个采样点之间没有瞬时尖峰，也不能把接口探测失败直接等同于 QQ 风控。
+
+本次排查：18:14、18:24 的两条回复在后端分别耗时约 76 秒、146 秒，期间 NapCat 仍有收发。16:00 起截取的 89 次 Go 请求完成记录中，39 次为客户端取消；多个请求 HTTP 200 后约 10–13 秒才开始出字。原 8 秒规划预算经常先取消规划，再触发更多串行备用调用。默认预算调整为 16 秒；规划失败时复用已有艾特意图判断，只有模型明确高置信度判定为简单闲聊才取消强制角色深度思考，复杂/不确定、图片、详细解答和需证据的回合保留原路径。工具与人格不关闭。
+
+用量表从本次部署开始记录各 LLM 尝试的耗时（含排队，成功失败均计），此前为零的历史记录无法补算。CPU 历史采样缺失，检查时 CPU 低和没有掉线日志都不足以排除过去瞬间满载，不能将本次修复表述为所有回复已经稳定小于 20 秒。
+
+验收：本地 1,355 项 Node 测试、Windows 230 项 Node 和 4 项监控测试通过。测试群 `1109147947` 的受控慢规划与规划失败回退分别在约 14.6 秒、4.1 秒交付，回执 `155740220`、`191940262` 已回读；监控验收回执 `2128594305` 已回读。受控模型未调用付费接口，不代表线上模型同样快。初始 14 次采样中整机 CPU 最高 76.45%，QQ/NapCat 合计最高 4.95%，OneBot 全部在线。仅重启后端，QQ/NapCat 原进程保留；回滚备份 `C:\migration-backup\reply-stall-20261218-185406`。
+
 卡片渲染依赖与升级步骤见 [简介图排版](video-share-card.md#排版与部署)；移除仓库字体后须先准备系统浏览器、Playwright 和离线 Emoji 资源。所有重启均先执行 [回复空闲保护](../AGENTS.md)。
 
 目标：Windows Server 2022 上的 **Windows QQ → NapCat Windows → AstrBot → Node QQ 后端**，媒体 Provider 使用 Windows Python + Edge。这里不使用 WSL、Docker Desktop、Linux 容器或嵌套虚拟化。

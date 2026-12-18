@@ -163,7 +163,7 @@ sudo docker compose --env-file .env.qq -f docker-compose.server.yml up -d qq-bot
 LONGTU_QQ_ACTIVE_REPLY_ENABLED=true
 # 每轮真实模型生成前先做一次轻量战术规划：分层攻击、按需检索、现实锚点接梗。
 QQ_REPLY_PLANNER_ENABLED=true
-QQ_REPLY_PLANNER_TIMEOUT_MS=8000
+QQ_REPLY_PLANNER_TIMEOUT_MS=16000
 QQ_REPLY_PLANNER_MAX_TOKENS=600
 # 龙图语境的公开检索与跨群短卡缓存。
 LONGTU_QQ_LONGTU_RETRIEVAL_ENABLED=true

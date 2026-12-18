@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseMentionIntent, shouldCheckMentionIntent } from '../src/mention-intent.js';
+import { parseMentionIntent, shouldCheckMentionIntent, isSimpleMentionContinuation } from '../src/mention-intent.js';
 
 test('只把真人直接艾特中的短歧义文本交给语义判断，不按内容直接判攻击', () => {
   for (const text of ['看看奶子', '在？', '那五口的呢', '帮忙不了，算了']) {
@@ -23,5 +23,17 @@ test('语义检查只接受有限长度的 banter 字段，其他输出交回正
   assert.equal(parseMentionIntent('```json\n{"kind":"banter","reply":"有屁就放，搁这试门铃呢。"}\n```'), '有屁就放，搁这试门铃呢。');
   for (const value of ['不确定', '{"kind":"continue"}', '{"kind":"banter"}', '{"kind":"banter","reply":12}', '{"kind":"banter","reply":""}', JSON.stringify({kind:'banter',reply:'很长'.repeat(40)}), JSON.stringify({kind:'banter',reply:'第一条\n第二条'})]) {
     assert.equal(parseMentionIntent(value), null, value);
+  }
+});
+
+test('fast fallback requires an explicit confident model decision, never a timeout or coercion', () => {
+  assert.equal(isSimpleMentionContinuation('{"kind":"continue","fast_reply_safe":true,"confidence":0.9}'), true);
+  for (const body of [null, {}, { kind: 'continue' },
+    { kind: 'banter', fast_reply_safe: true, confidence: .9 },
+    { kind: 'continue', fast_reply_safe: 'true', confidence: .9 },
+    { kind: 'continue', fast_reply_safe: true, confidence: '0.9' },
+    { kind: 'continue', fast_reply_safe: true, confidence: .5 },
+    { kind: 'continue', fast_reply_safe: true, confidence: 2 }]) {
+    assert.equal(isSimpleMentionContinuation(JSON.stringify(body)), false);
   }
 });

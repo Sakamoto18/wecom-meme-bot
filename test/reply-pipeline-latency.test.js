@@ -79,6 +79,38 @@ test('plain chat avoids forced reasoning while preserving persona; complex/uncer
   }
 });
 
+test('failed planning reuses mention judgment without another call; uncertain and complex turns retain reasoning', async () => {
+  for (const [decision, extra, expected] of [
+    [{ kind: 'continue', fast_reply_safe: true, confidence: .95 }, {}, 'disabled'],
+    [{ kind: 'continue', fast_reply_safe: false, confidence: .95 }, {}, 'enabled'],
+    [{ kind: 'continue', fast_reply_safe: true, confidence: .5 }, {}, 'enabled'],
+    [null, {}, 'enabled'],
+    [{ kind: 'continue', fast_reply_safe: true, confidence: .95 }, { hasImageContext: true }, 'enabled'],
+    [{ kind: 'continue', fast_reply_safe: true, confidence: .95 }, {
+      turnPlan: normalizeTurnPlan({ mode: 'explanation', reasoning_needed: true, confidence: .95 }),
+    }, 'enabled'],
+  ]) {
+    const calls = [];
+    await generateConversationReply({ content: '又坐了一天办公室', modelInput: '又坐了一天办公室',
+      currentQuestion: '又坐了一天办公室', roleplayImmersion: true, directBotMention: true,
+      priorityPersonaContext: '测试人格：自然接话。', webSearchEnabled: true,
+      webSearch: { enabled: true, async search() { throw Error('Unexpected search'); } },
+      ...extra, chatClient: { isConfigured: true, async complete(_history, _input, options) {
+        calls.push(options);
+        if (options.usageSource === 'mention-intent-reply') {
+          if (!decision) throw Error('timeout');
+          return JSON.stringify(decision);
+        }
+        return '椅子都快给你坐出包浆了。';
+      } } });
+    const generation = calls.find(c => c.usageSource === 'conversation-reply');
+    assert.equal(generation.thinking.type, expected);
+    assert.match(generation.prioritySystemPrompt, /测试人格/);
+    assert.ok(generation.tools.some(t => t.function.name === 'web_search'));
+    assert.ok(calls.filter(c => c.usageSource === 'mention-intent-reply').length <= 1);
+  }
+});
+
 test('style and meme recall start independently; neither waits for the other to finish', { timeout: 2000 }, async () => {
   const started = deferred(), release = deferred();
   const selectors = new Set();

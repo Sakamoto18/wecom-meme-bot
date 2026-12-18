@@ -121,7 +121,7 @@ for (const official of [false, true]) for (const kind of ['private-text', 'group
     assert.equal(h.officialCalls(), 0);
     assert.ok(h.trace.some(x => x.source === 'reply-turn-plan'));
     const generation = h.trace.find(x => x.source === 'conversation-reply');
-    assert.ok(generation); assert.equal(generation.wire.params.reasoning_effort, 'medium');
+    assert.ok(generation); assert.equal(generation.wire.params.reasoning_effort, picture ? 'medium' : 'off');
     assert.match(generation.wire.params.system, /龙玉涛/);
     if (picture) {
       assert.ok(h.trace.some(x => x.source === 'image-understanding'));

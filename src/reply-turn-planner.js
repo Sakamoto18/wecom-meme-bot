@@ -390,7 +390,9 @@ export class ReplyTurnPlanner {
 
   constructor(options = {}) {
     this.chatClient = options.chatClient ?? null;
-    this.timeoutMs = Math.max(2_000, Number(options.timeoutMs ?? 8_000) || 8_000);
+    // Observed Go first-text latency is often 10–13s. Aborting the planner
+    // at 8s discards its routing and expands into several slower fallback calls.
+    this.timeoutMs = Math.max(2_000, Number(options.timeoutMs ?? 16_000) || 16_000);
     this.maxTokens = Math.max(200, Math.min(900, Number(options.maxTokens ?? 600) || 600));
     this.logger = options.logger ?? console;
   }

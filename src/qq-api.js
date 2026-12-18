@@ -909,7 +909,7 @@ export async function createQqRuntime() {
     true,
   ) ? new ReplyTurnPlanner({
     chatClient,
-    timeoutMs: parsePositiveInteger(process.env.QQ_REPLY_PLANNER_TIMEOUT_MS) ?? 8_000,
+    timeoutMs: parsePositiveInteger(process.env.QQ_REPLY_PLANNER_TIMEOUT_MS),
     maxTokens: parsePositiveInteger(process.env.QQ_REPLY_PLANNER_MAX_TOKENS) ?? 600,
     logger: console,
   }) : null;

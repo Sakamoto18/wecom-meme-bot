@@ -41,7 +41,8 @@ test('QQ Bridge 先禁用默认 LLM，并在回复经过 RespondStage 后停止�
   assert.match(source, /"\/usage-report"/);
   assert.match(source, /"\/learn-meme"/);
   assert.match(source, /"\/指令"/);
-  assert.match(source, /if raw_text in \("\/指令", "\/远行商人"\):/);
+  assert.match(source, /if merchant_text == '\/远行商人':/);
+  assert.match(source, /await handle_merchant_command\(self, event, merchant_text\)/);
   assert.match(source, /"\/persona"/);
   for (const command of ['/rel-import', '/rel-import-status', '/rel-import-end', '/rel-index-status']) {
     assert.ok(source.includes(`"${command}"`));

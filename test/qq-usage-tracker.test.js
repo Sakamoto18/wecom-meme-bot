@@ -28,6 +28,25 @@ function createTracker(options = {}) {
   };
 }
 
+test('records elapsed time separately for successful and failed LLM attempts', async () => {
+  let now = Date.UTC(2026, 11, 18, 10);
+  const f = createTracker({ now: () => now });
+  try {
+    const client = f.tracker.wrapChatClient({ model: 'test', isConfigured: true,
+      async complete(_h, _input, options) {
+        now += 1250;
+        options.onUsage({ usage: { total_tokens: 20 } });
+        await options.onBeforeUpstreamRequest();
+        now += 4500;
+        throw Error('timeout');
+      } });
+    await assert.rejects(client.complete([], 'fixture', { usageSource: 'latency-test' }), /timeout/);
+    assert.deepEqual(f.tracker.ensureOpen().prepare(
+      'SELECT succeeded, latency_ms FROM qq_usage_events ORDER BY id').all()
+      .map(r => ({ ...r })), [{ succeeded: 1, latency_ms: 1250 }, { succeeded: 0, latency_ms: 4500 }]);
+  } finally { f.close(); }
+});
+
 for (const budget of ['calls', 'tokens']) {
   test(`Go 使用平台窗口，官方${budget}保护独立计数且不阻断 Go`, async () => {
     const f = createTracker(budget === 'calls'

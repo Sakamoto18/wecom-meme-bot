@@ -1256,7 +1256,7 @@ export class QqUsageTracker {
     this.ensureOpen().prepare(`
       UPDATE qq_usage_events
       SET succeeded = ?, input_tokens = ?, output_tokens = ?, total_tokens = ?,
-          cached_input_tokens = ?, quota_tokens = ?
+          cached_input_tokens = ?, quota_tokens = ?, latency_ms = MAX(0, ? - created_at)
       WHERE id = ? AND kind = 'llm'
     `).run(
       succeeded ? 1 : 0,
@@ -1265,6 +1265,7 @@ export class QqUsageTracker {
       totalTokens,
       cachedInputTokens,
       quotaTokens,
+      this.now(),
       reservationId,
     );
   }

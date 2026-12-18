@@ -57,7 +57,7 @@ import {
   FORWARD_SUMMARY_PROMPT,
   isImageEvaluationIntent,
 } from './image-reply-context.js';
-import { MENTION_INTENT_PROMPT, parseMentionIntent, shouldCheckMentionIntent } from './mention-intent.js';
+import { MENTION_INTENT_PROMPT, parseMentionIntent, shouldCheckMentionIntent, isSimpleMentionContinuation } from './mention-intent.js';
 import { buildCultureRecallContext } from './cultural-retrieval.js';
 import {
   classifySearchPolicy,
@@ -961,7 +961,7 @@ async function generateConversationReplyDraft(options) {
   const immersion = roleplayImmersion && !recordSummary;
   // Personality remains in the same prompts. A confident plain-chat plan may
   // avoid an otherwise forced reasoning call; complex/unknown turns keep it.
-  const fastRoleplay = immersion && turnPlan?.reasoningExplicit === true
+  let fastRoleplay = immersion && turnPlan?.reasoningExplicit === true
     && turnPlan.reasoningNeeded === false && Number(turnPlan.confidence) >= 0.75
     && ['banter', 'judgment', 'attack'].includes(turnPlan.mode)
     && turnPlan.responseDetail !== 'complete' && !hasImageContext && !videoBlocks.length
@@ -1256,6 +1256,10 @@ async function generateConversationReplyDraft(options) {
         thinking: { type: 'disabled' },
       });
       mentionReply = parseMentionIntent(decision);
+      // Reuse this existing semantic call when the planner failed. A timeout
+      // alone is never evidence that a turn is simple; unknown decisions keep
+      // reasoning, and the later evidence/detail checks can still require it.
+      if (!turnPlan && isSimpleMentionContinuation(decision)) fastRoleplay = immersion;
     } catch {
       // Failure or ambiguity must preserve the user's normal answer path.
     }
@@ -2482,7 +2486,9 @@ async function generateConversationReplyDraft(options) {
   let qualityRewriteUsed = false;
   // Review heuristics keep using thinkingEnabled; immersion only changes the
   // generation call.
-  const modelThinking = thinkingEnabled || (immersion && !fastRoleplay);
+  const modelThinking = thinkingEnabled || (immersion && (!fastRoleplay
+    || (!turnPlan && (hasImageContext || videoBlocks.length > 0 || detailedAnswerRequested
+      || factSearchAttempted || cultureSearchAttempted || factEvidenceAvailable))));
   const responseTimeoutMs = modelThinking
     ? 120_000
     : (factEvidenceAvailable ? 75_000 : 60_000);
