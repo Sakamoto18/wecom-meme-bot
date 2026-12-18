@@ -258,6 +258,8 @@ export function createQqApiServer(options) {
   );
   const { service, apiToken } = options;
   const replayMediaRequest = createMediaRequestReplay();
+  const replayReplyRequest = createMediaRequestReplay({ mediaOnly: false,
+    waitMs: options.replyPollWaitMs ?? 20_000 });
   const health = options.health ?? (() => ({ ok: true }));
   const usageTracker = options.usageTracker;
   const mediaUsageTracker = options.mediaUsageTracker;
@@ -271,7 +273,6 @@ export function createQqApiServer(options) {
 
   let activeMessages = 0;
   const server = createServer(async (request, response) => {
-    let handlingMessage = false;
     try {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
       if (request.method === 'GET' && url.pathname === '/healthz') {
@@ -507,6 +508,15 @@ export function createQqApiServer(options) {
         return;
       }
 
+      if (request.method === 'GET' && url.pathname === '/v1/qq/reply-result') {
+        if (!isAuthorized(request, apiToken)) {
+          sendJson(response, 401, { ok: false, error: '认证失败' }); return;
+        }
+        const result = await replayReplyRequest.poll(url.searchParams.get('request_id'));
+        sendJson(response, result.mode === 'reply-pending' ? 202 : 200, { ok: true, ...result });
+        return;
+      }
+
       if (url.pathname !== '/v1/qq/message') {
         sendJson(response, 404, { ok: false, error: '接口不存在' });
         return;
@@ -520,27 +530,34 @@ export function createQqApiServer(options) {
         return;
       }
 
-      activeMessages++; handlingMessage = true;
       const payload = await readJsonBody(request);
-      const rawResult = await replayMediaRequest(
-        request.headers['x-longtu-media-request'], payload,
-        () => withReplyPriority(payload.observe_only !== true, () => service.handleMessage(payload)),
-      );
-      const result = await renderWebLearningResponse(rawResult, renderLearningReport);
-      if (result.mode === 'web-meme-learning-report' && service.webMemeLearning) {
+      const execute = async () => {
+        // Count the job until completion, including after its HTTP poll ends.
+        // The deployment idle guard must still see unfinished generation.
+        activeMessages++;
         try {
-          const confirmation = new WebMemeConfirmation(service.webMemeLearning);
-          const scope = {
-            chatType: payload.message_type === 'private' ? 'private' : 'group',
-            groupId: String(payload.group_id || ''), userId: String(payload.user_id || ''), botUserId: String(payload.bot_user_id || ''),
-          };
-          const text = rawResult.messages?.find(row => row.type === 'text')?.text;
-          const image = result.messages?.find(row => row.type === 'image')?.base64;
-          confirmation.rememberReportImage(scope, text, image);
-          if (image) result.learning_delivery_token = confirmation.issueDelivery(scope, text);
-        } catch (error) { console.warn('学习报告引用索引保存失败：', error?.name); }
-      }
-      sendJson(response, 200, { ok: true, ...result });
+          const rawResult = await withReplyPriority(payload.observe_only !== true, () => service.handleMessage(payload));
+          const result = await renderWebLearningResponse(rawResult, renderLearningReport);
+          if (result.mode === 'web-meme-learning-report' && service.webMemeLearning) {
+            try {
+              const confirmation = new WebMemeConfirmation(service.webMemeLearning);
+              const scope = {
+                chatType: payload.message_type === 'private' ? 'private' : 'group',
+                groupId: String(payload.group_id || ''), userId: String(payload.user_id || ''), botUserId: String(payload.bot_user_id || ''),
+              };
+              const text = rawResult.messages?.find(row => row.type === 'text')?.text;
+              const image = result.messages?.find(row => row.type === 'image')?.base64;
+              confirmation.rememberReportImage(scope, text, image);
+              if (image) result.learning_delivery_token = confirmation.issueDelivery(scope, text);
+            } catch (error) { console.warn('学习报告引用索引保存失败：', error?.name); }
+          }
+          return result;
+        } finally { activeMessages--; }
+      };
+      const replyToken = request.headers['x-longtu-reply-request'];
+      const result = await (replyToken ? replayReplyRequest : replayMediaRequest)(
+        replyToken || request.headers['x-longtu-media-request'], payload, execute);
+      sendJson(response, result.mode === 'reply-pending' ? 202 : 200, { ok: true, ...result });
     } catch (error) {
       console.error('QQ API 原始异常：', error?.stack || error);
       const statusCode = error.statusCode
@@ -552,7 +569,7 @@ export function createQqApiServer(options) {
         ok: false,
         error: statusCode >= 500 ? 'QQ Bot 服务暂时不可用' : error.message,
       });
-    } finally { if (handlingMessage) activeMessages--; }
+    }
   });
 
   server.on('clientError', (_error, socket) => {

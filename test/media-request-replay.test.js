@@ -85,3 +85,49 @@ test('API recovers a dropped HTTP response without returning duplicate/empty or 
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('reply polling survives original HTTP deadline and retains the active-job guard', { timeout: 3000 }, async () => {
+  let complete, calls = 0;
+  const answer = { mode: 'model', messages: [{ type: 'text', text: '完整核查结果' }], references: ['https://example.org/source'] };
+  const server = createQqApiServer({ apiToken: 'test', replyPollWaitMs: 10,
+    service: { handleMessage: async () => { calls++; return new Promise(resolve => { complete = () => resolve(answer); }); } } });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { Authorization: 'Bearer test', 'Content-Type': 'application/json', 'X-Longtu-Reply-Request': token };
+  const body = { ...payload, media_share: false, text: '查一下引用里的消息' };
+  try {
+    const post = await fetch(base + '/v1/qq/message', { method: 'POST', headers, body: JSON.stringify(body) });
+    assert.equal(post.status, 202);
+    assert.deepEqual(await post.json(), { ok: true, mode: 'reply-pending', request_id: token, messages: [] });
+    const path = base + '/v1/qq/reply-result?request_id=' + token;
+    assert.equal((await fetch(path)).status, 401);
+    assert.equal((await fetch(path, { headers })).status, 202);
+    assert.equal((await fetch(base + '/v1/qq/operations', { headers }).then(r => r.json())).activeMessages, 1);
+    const mismatch = await fetch(base + '/v1/qq/message', { method: 'POST', headers,
+      body: JSON.stringify({ ...body, group_id: 'other' }) });
+    assert.equal(mismatch.status, 409);
+    complete();
+    assert.deepEqual(await fetch(path, { headers }).then(r => r.json()), { ok: true, ...answer });
+    assert.deepEqual(await fetch(base + '/v1/qq/message', { method: 'POST', headers,
+      body: JSON.stringify(body) }).then(r => r.json()), { ok: true, ...answer });
+    assert.equal(calls, 1);
+    assert.equal((await fetch(base + '/v1/qq/operations', { headers }).then(r => r.json())).activeMessages, 0);
+    assert.equal((await fetch(path.replace(token, 'b'.repeat(32)), { headers })).status, 404);
+  } finally {
+    complete?.(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('late failure and expiry are explicit; polling never re-executes a lost request', async () => {
+  let reject, clock = 0, calls = 0;
+  const run = createMediaRequestReplay({ mediaOnly: false, waitMs: 1, ttlMs: 10, now: () => clock });
+  assert.equal((await run(token, { ...payload, media_share: false }, () => {
+    calls++; return new Promise((_resolve, fail) => { reject = fail; });
+  })).mode, 'reply-pending');
+  reject(new Error('late failure'));
+  await assert.rejects(run.poll(token), /late failure/);
+  await assert.rejects(run.poll(token), /late failure/);
+  clock = 11;
+  await assert.rejects(run.poll(token), { statusCode: 404 });
+  assert.equal(calls, 1);
+});

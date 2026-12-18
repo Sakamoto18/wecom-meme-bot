@@ -6,27 +6,44 @@ const failure = (message, statusCode = 409) => Object.assign(new Error(message),
 // message. Only its transport retry may replay this result. Normal duplicate
 // events still go through QqService's existing message deduplication.
 export function createMediaRequestReplay({ ttlMs = 300_000, maxEntries = 256,
-  maxBytes = 32 * 1024 * 1024, now = Date.now } = {}) {
+  maxBytes = 32 * 1024 * 1024, now = Date.now, mediaOnly = true, waitMs = 0 } = {}) {
   const entries = new Map();
   let bytes = 0;
-  return async function run(token, payload, execute) {
-    if (!token || payload?.media_share !== true || !payload.message_id) return execute();
+  const validate = token => {
     if (typeof token !== 'string' || !/^[a-f0-9]{32}$/u.test(token)) {
-      throw failure('媒体请求标识无效', 400);
+      throw failure('请求标识无效', 400);
     }
+  };
+  const prune = () => {
     for (const [key, entry] of entries) {
       if (entry.expiresAt <= now()) {
         bytes -= entry.bytes;
         entries.delete(key);
       }
     }
+  };
+  const read = async (token, entry) => {
+    if (!entry.pending) {
+      if (entry.error) throw entry.error;
+      return JSON.parse(entry.json);
+    }
+    if (!waitMs) return entry.pending;
+    let timer;
+    try {
+      return await Promise.race([entry.pending, new Promise(resolve => {
+        timer = setTimeout(() => resolve({ mode: 'reply-pending', request_id: token, messages: [] }), waitMs);
+      })]);
+    } finally { clearTimeout(timer); }
+  };
+  const run = async function (token, payload, execute) {
+    if (!token || (mediaOnly && payload?.media_share !== true) || !payload.message_id) return execute();
+    validate(token);
+    prune();
     const digest = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
     const previous = entries.get(token);
     if (previous) {
       if (previous.digest !== digest) throw failure('媒体请求标识对应的内容不一致');
-      if (previous.pending) return previous.pending;
-      if (previous.error) throw previous.error;
-      return JSON.parse(previous.json);
+      return read(token, previous);
     }
     // Never evict an accepted request to make room for another: an uncertain
     // first response must not turn its retry into a second execution.
@@ -53,6 +70,16 @@ export function createMediaRequestReplay({ ttlMs = 300_000, maxEntries = 256,
       entry.pending = null;
       entry.expiresAt = now() + ttlMs;
     });
-    return entry.pending;
+    return read(token, entry);
   };
+  // Polling only observes an accepted invocation; a missing/expired token can
+  // never start another model request or replay a side effect.
+  run.poll = async token => {
+    validate(token);
+    prune();
+    const entry = entries.get(token);
+    if (!entry) throw failure('请求结果不存在或已过期', 404);
+    return read(token, entry);
+  };
+  return run;
 }

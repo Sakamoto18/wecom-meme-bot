@@ -1,4 +1,4 @@
-"""Recover one media API transport failure without replaying QQ sends."""
+"""Recover backend results without re-executing jobs or replaying QQ sends."""
 import asyncio
 import logging
 import uuid
@@ -6,6 +6,52 @@ import uuid
 import aiohttp
 
 logger = logging.getLogger(__name__)
+REPLY_REQUEST_SECONDS = 35
+REPLY_MAX_WAIT_SECONDS = 900
+
+
+async def request_reply(session, url, payload, headers):
+    request_id = uuid.uuid4().hex
+    headers = {**headers, 'X-Longtu-Reply-Request': request_id}
+    poll_url = url.rsplit('/', 1)[0] + '/reply-result'
+    polling = False
+    failures = 0
+    try:
+        async with asyncio.timeout(REPLY_MAX_WAIT_SECONDS), aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=REPLY_REQUEST_SECONDS),
+            connector=aiohttp.TCPConnector(force_close=True),
+        ) as fresh:
+            while True:
+                try:
+                    async with fresh.request(
+                        'GET' if polling else 'POST', poll_url if polling else url,
+                        headers=headers, **({'params': {'request_id': request_id}} if polling else {'json': payload}),
+                    ) as response:
+                        if response.status not in (200, 202):
+                            raise RuntimeError(f'QQ Bot API 返回 HTTP {response.status}')
+                        body = await response.json(content_type=None)
+                        if not body.get('ok') or not isinstance(body.get('messages'), list):
+                            raise RuntimeError('QQ Bot API 返回格式无效')
+                        if response.status == 200:
+                            if body.get('mode') == 'reply-pending':
+                                raise RuntimeError('QQ Bot API 续取状态无效')
+                            return body
+                        if body.get('mode') != 'reply-pending' or body.get('request_id') != request_id:
+                            raise RuntimeError('QQ Bot API 续取标识不一致')
+                        polling = True
+                        failures = 0
+                except (aiohttp.ClientOSError, aiohttp.ServerDisconnectedError,
+                        aiohttp.ClientPayloadError, asyncio.TimeoutError) as error:
+                    if isinstance(error, aiohttp.ClientSSLError) or failures >= 2:
+                        raise
+                    failures += 1
+                    logger.warning('回复连接中断，续取同一任务：group=%s message=%s error=%s',
+                                   payload.get('group_id', ''), payload['message_id'], type(error).__name__)
+                # Successful long polls normally wait 20s on the server. Also
+                # bound retry/poll frequency if a proxy responds immediately.
+                await asyncio.sleep(.2)
+    except asyncio.TimeoutError as error:
+        raise RuntimeError('回复结果续取超时；未重新执行模型任务') from error
 
 
 async def read_response(session, url, payload, headers):
@@ -21,6 +67,9 @@ async def read_response(session, url, payload, headers):
 
 async def request_backend(session, url, token, payload):
     headers = {"Authorization": f"Bearer {token}"}
+    if (payload.get('message_id') and payload.get('observe_only') is not True
+            and payload.get('media_share') is not True):
+        return await request_reply(session, url, payload, headers)
     if payload.get('media_share') is not True or not payload.get('message_id'):
         return await read_response(session, url, payload, headers)
     headers['X-Longtu-Media-Request'] = uuid.uuid4().hex

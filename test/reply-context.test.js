@@ -89,3 +89,40 @@ test('相同像素出现在不同附件位置时仍保留每个位置，仅去�
   } }, { imageBlocks: media });
   await client.complete([], [{ type: 'text', text: '问题' }, ...media.slice(0, 2)]);
 });
+
+test('eight verified tiles are reused for material selection; answer, repair and verification keep all pixels', async () => {
+  const { buildQuestionEvidence } = await import('../src/question-evidence.js');
+  const media = Array.from({ length: 8 }, (_, i) => [
+    { type: 'text', text: `长图切片 ${i + 1}/8` },
+    { type: 'image_url', image_url: { url: `https://images.invalid/tile${i}.png` } },
+  ]).flat();
+  const imageAnalysis = { items: Array.from({ length: 8 }, (_, i) => ({
+    sourceLabel: `长图切片 ${i + 1}/8`, failed: false, description: `内容${i}`,
+    visibleText: [`原文${i}`], candidateReadings: [{ reading: `候选${i}`, confidence: 'low' }],
+  })) };
+  const evidence = buildQuestionEvidence({ question: '核查来源', imageBlocks: media, imageAnalysis });
+  const counts = [];
+  const client = withReplyContext({ complete: async (_h, input, settings) => {
+    const seen = Array.isArray(input) ? input.filter(b => b.type === 'image_url').length : 0;
+    counts.push(seen);
+    const sent = JSON.stringify([input, settings]);
+    for (let i = 0; i < 8; i++) {
+      assert.ok(sent.includes(`原文${i}`)); assert.ok(sent.includes(`候选${i}`));
+    }
+    return 'ok';
+  } }, { ...contexts, questionEvidence: evidence, imageBlocks: media });
+  for (const usageSource of ['tieba-style-recall', 'tieba-style-select', 'meme-recall', 'meme-recall-final',
+    'association-transfer', 'conversation-reply', 'knowledge-review', 'reply-expression-repair', 'reply-length-edit']) {
+    await client.complete([], '原有选材请求', { usageSource });
+  }
+  assert.deepEqual(counts, [0, 0, 0, 0, 0, 8, 8, 8, 8]);
+
+  for (const mutate of [e => { e.images.pop(); }, e => { e.images[0].failed = true; },
+    e => { e.attachments[0].digest = 'wrong'; }, e => { e.images[0].sourceLabel = 'wrong'; }]) {
+    const incomplete = structuredClone(evidence); mutate(incomplete);
+    const fallback = withReplyContext({ complete: async (_h, input) => {
+      assert.equal(input.filter(b => b.type === 'image_url').length, 8);
+    } }, { questionEvidence: incomplete, imageBlocks: media });
+    await fallback.complete([], '选材', { usageSource: 'meme-recall' });
+  }
+});
