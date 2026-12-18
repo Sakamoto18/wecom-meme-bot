@@ -39,7 +39,7 @@ import { createHash } from 'node:crypto';
 import { mediaCandidates } from './media-link-extractor.js';
 import { retrieveVideoReply, videoMessagesFor } from './video-retrieval.js';
 import { buildVideoLearningLinkRequest } from './video-learning-request.js';
-import { withQqReplyBudget, markQqReplyStarted, qqReplyTiming, setQqReplyKnowledge } from './qq-reply-budget.js';
+import { QQ_TEXT_TARGET_MS, withQqReplyBudget, markQqReplyStarted, qqReplyTiming, setQqReplyKnowledge } from './qq-reply-budget.js';
 import { QqFollowupTurns } from './qq-followup-turns.js';
 import { currentReplySignal, withReplyPriority } from './reply-priority.js';
 import { parseCurriculumRetry, isCurriculumRetryIntent, resolveCurriculumRetry } from './video-curriculum-retry.js';
@@ -3590,12 +3590,14 @@ export class QqBotService {
       const recordContext = options.forwardedContext ?? '';
       const recordSummary = Boolean(recordContext
         && /总结|概括|梳理|提炼|汇总|说(?:了)?(?:什么|啥)|什么内容|读一下|念一下/u.test(options.imageQuestion ?? content));
-      // The planner already sees the quote, the record and source-labelled
-      // images. Select history there too, instead of a second reasoning pass.
+      // For fresh attachments, read each original with its question and OCR
+      // first. The planner sees those observations, the originals and history
+      // together. Cached pictures are never candidates when we have new pixels.
       const combinedHistories = message.chattype === 'group' && options.directBotMention === true
         && this.replyTurnPlanner?.enabled && this.replyTurnPlanner.combinesTextHistory === true
         && !options.pureBotMention && !recordSummary && String(content ?? '').trim()
-        && !imageBlocks.length && !options.imageAnalysis && !historicalContextImageCandidates.length
+        && !options.imageAnalysis && (options.currentImagesOnly === true
+          || (!imageBlocks.length && !historicalContextImageCandidates.length))
         ? [this.conversationStore.get(conversationId),
           hasTopicContext ? options.topicContext.history : [], recalledHistory] : null;
       // The shared planner below will return confirmed history. Candidate
@@ -4326,8 +4328,8 @@ export class QqBotService {
     if (!result?.messages?.length) return result;
     const timing = qqReplyTiming();
     const backendMs = timing?.elapsedMs ?? Math.round(performance.now() - replyStartedAt);
-    try { this.logger.info?.(`QQ 回复处理耗时：group=${message.chatid || 'private'} message=${message.msgid || '-'} mode=${result.mode} elapsed_ms=${backendMs} target_ms=20000 queue_ms=${timing?.queueMs ?? 0} skipped=${timing?.skipped.join(',') || '-'}`); } catch { /* diagnostics only */ }
-    return { ...result, reply_timing: { backend_ms: backendMs, min_ms: 3100, target_ms: 20000 } };
+    try { this.logger.info?.(`QQ 回复处理耗时：group=${message.chatid || 'private'} message=${message.msgid || '-'} mode=${result.mode} elapsed_ms=${backendMs} target_ms=${QQ_TEXT_TARGET_MS} queue_ms=${timing?.queueMs ?? 0} skipped=${timing?.skipped.join(',') || '-'}`); } catch { /* diagnostics only */ }
+    return { ...result, reply_timing: { backend_ms: backendMs, min_ms: 3100, target_ms: QQ_TEXT_TARGET_MS } };
   }
 
   scheduleMemorySummary(conversationId) {
@@ -6222,6 +6224,9 @@ export class QqBotService {
       payload.senderName,
       {
         imageBlocks: preparedImages.blocks,
+        currentImagesOnly: preparedImages.imageCount > 0 && !message.quote && !payload.quotedMessageId
+          && !payload.forwardedText && !payload.quotedForwardedText && !payload.quotedImageBase64s.length
+          && !payload.forwardImageBase64s.length && !payload.quotedForwardImageBase64s.length,
         imageNotice: preparedImages.notice,
         attachmentSha256s: contextualAliasMatch?.sha256s,
         imageQuestion: payload.text,

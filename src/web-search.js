@@ -3,6 +3,7 @@ import { ExaHttpError, ExaKeyPool, parseExaApiKeys } from './exa-key-pool.js';
 import { randomUUID } from 'node:crypto';
 import { normalizeSearchSources } from './search-sources.js';
 import { XhsSearchClient, xhsNoteIdentity } from './xhs-search.js';
+import { qqRetrievalRemainingMs } from './qq-reply-budget.js';
 
 const DEFAULT_ENDPOINT = 'https://www.bing.com/search';
 const DEFAULT_EXA_ENDPOINT = 'https://api.exa.ai/search';
@@ -313,6 +314,52 @@ function resultEvidenceQuality(results = []) {
   // A general search proves that related pages exist, not who made the
   // earliest post or what the original source was.
   return 'related-only';
+}
+
+function hasSearchEvidence(value, domains = []) {
+  if (!value || value.available === false || value.resultCount === 0 || value.evidenceQuality === 'none') return false;
+  if (!Array.isArray(value.results)) {
+    return value.resultCount > 0 && typeof value.context === 'string' && Boolean(value.context.trim());
+  }
+  return value.results.some(row => {
+    if (!row?.url || !matchesSearchDomains(row.url, domains)) return false;
+    const url = URL.parse(row.url);
+    if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password) return false;
+    if (row.contentSource === 'xiaohongshu-browser') {
+      // A note's generated reading-status label alone contains no evidence.
+      return Boolean(row.body?.trim() || row.imageText?.length || row.comments?.length);
+    }
+    return [row.title, row.description, row.text, row.snippet].some(text => typeof text === 'string' && text.trim());
+  });
+}
+
+// Keep the first useful source even if the retrieval window has already closed.
+// The remaining searches may be shared with other callers. Let them finish and
+// account for usage, but return an ordered snapshot that late results cannot edit.
+export async function settleSearchTasks(tasks, isUsable = hasSearchEvidence) {
+  if (tasks.length < 2 || !Number.isFinite(qqRetrievalRemainingMs())) return Promise.allSettled(tasks);
+  const outcomes = Array(tasks.length).fill(null);
+  const first = Promise.withResolvers();
+  const all = Promise.all(tasks.map(async (task, index) => {
+    try {
+      const value = await task;
+      if (isUsable(value)) first.resolve();
+      outcomes[index] = { status: 'fulfilled', value };
+    } catch (reason) {
+      outcomes[index] = { status: 'rejected', reason };
+    }
+  }));
+  await Promise.race([first.promise, all]);
+  if (!outcomes.includes(null)) return outcomes;
+  const remaining = qqRetrievalRemainingMs();
+  if (!Number.isFinite(remaining)) await all;
+  else if (remaining > 0) {
+    let timer;
+    try { await Promise.race([all, new Promise(resolve => { timer = setTimeout(resolve, remaining); })]); }
+    finally { clearTimeout(timer); }
+  }
+  return outcomes.map(outcome => outcome ?? { status: 'rejected',
+    reason: Object.assign(new Error('本轮补充来源检索时间已用完'), { name: 'ReplyBudgetExceeded' }) });
 }
 
 // Search engines sometimes tokenize a compound Chinese query at the first
@@ -657,13 +704,18 @@ export class LongtuWebSearch {
     if (!useXhs && sources.includes('web')) return this.searchWebCoalesced(content, options);
     const query = String(options.query ?? content).trim().slice(0, 240);
     const tasks = [];
-    if (sources.includes('web')) tasks.push(['web', this.searchWebCoalesced(content, options)]);
-    if (useXhs) tasks.push(['xiaohongshu', this.xhsSearch.search(query, options)]);
-    const outcomes = await Promise.allSettled(tasks.map(([, task]) => task));
+    if (sources.includes('web')) tasks.push(['web', () => this.searchWebCoalesced(content, options)]);
+    if (useXhs) tasks.push(['xiaohongshu', () => this.xhsSearch.search(query, options)]);
+    const outcomes = await settleSearchTasks(tasks.map(async ([, search]) => {
+      const value = await search();
+      if (value?.available === false || !Array.isArray(value?.results)) throw new Error('检索来源不可用');
+      return value;
+    }), value => hasSearchEvidence(value, domains));
     const successes = outcomes.flatMap(outcome => outcome.status === 'fulfilled' ? [outcome.value] : []);
     if (!successes.length && outcomes.length) throw outcomes.find(outcome => outcome.status === 'rejected').reason;
     const sourceErrors = outcomes.flatMap((outcome, index) => outcome.status === 'rejected'
-      ? [{ source: tasks[index][0], error: outcome.reason?.name === 'QqUsageLimitError' ? 'quota' : 'unavailable' }] : []);
+      ? [{ source: tasks[index][0], error: outcome.reason?.name === 'QqUsageLimitError' ? 'quota'
+        : outcome.reason?.name === 'ReplyBudgetExceeded' ? 'timeout' : 'unavailable' }] : []);
     // Round-robin preserves both providers under a bounded final context. A
     // signed note URL is retained, but tokens never create duplicate evidence.
     const results = [], seen = new Set();

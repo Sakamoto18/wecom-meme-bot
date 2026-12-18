@@ -26,17 +26,66 @@ test('全梗库跨问题复用目录前缀，末批老梗仍可选中，历史�
     const result = await recallMeme({ store, chatClient: client, text, history: [{ role: 'user', content: `${sender}：上文` }] });
     assert.equal(result.term, '梗320');
   }
-  assert.equal(client.calls.length, 6);
-  for (let i = 0; i < 3; i++) {
-    const a = client.calls[i], b = client.calls[i + 3];
+  assert.equal(client.calls.length, 4);
+  for (let i = 0; i < 2; i++) {
+    const a = client.calls[i], b = client.calls[i + 2];
     assert.equal(prefix(a, 'text'), prefix(b, 'text'));
-    assert.deepEqual(a.data.candidates, catalogue.slice(i * 160, (i + 1) * 160));
+    assert.deepEqual(a.data.candidates, catalogue.slice(i * 200, (i + 1) * 200).map(row => ({
+      term: row.term, aliases: row.aliases, meaning: row.meaning,
+      lyrics: [row.lyrics[0].line], cues: row.replyHooks,
+    })));
     assert.equal(b.data.history[0].content, '乙：上文');
   }
   catalogue[0].meaning = '刚核实的新解释';
   await recallMeme({ store, chatClient: client, text: '第三个问题' });
-  assert.notEqual(prefix(client.calls[0], 'text'), prefix(client.calls[6], 'text'));
-  assert.equal(client.calls[6].data.candidates[0].meaning, '刚核实的新解释');
+  assert.notEqual(prefix(client.calls[0], 'text'), prefix(client.calls[4], 'text'));
+  assert.equal(client.calls[4].data.candidates[0].meaning, '刚核实的新解释');
+});
+
+test('380 个高置信梗一次并发覆盖，短索引只用于选择，回答仍取得完整证据', async () => {
+  const catalogue = Array.from({ length: 380 }, (_, i) => ({
+    term: `旧词条${i}`, aliases: [`别称${i}`, `代号${i}`],
+    meaning: '描述核心反差和常见用法。'.repeat(15),
+    usage: ['用来回应意外反转。', '第二条场景。', '第三条场景。'],
+    replyHooks: ['刚才谁说不来的？', '第二条接法。', '第三条接法。'],
+    lyrics: [{ line: '哪里来的风', source: '已核实的出处与时间戳。'.repeat(4) }],
+  }));
+  const store = { recallCatalogue: () => catalogue,
+    lookupExact: term => ({ ...catalogue.find(c => c.term === term), confidence: 'high' }) };
+  const client = capture(data => ({ term: data.candidates.find(c => c.term === '旧词条379')?.term || null }));
+  const pending = recallMeme({ store, chatClient: client, text: '突然吓到我' });
+  assert.equal(client.calls.length, 2, '两个批次在等待首个模型结果前都已提交');
+  const result = await pending;
+  assert.equal(client.calls.length, 2);
+  const candidates = client.calls.flatMap(c => c.data.candidates);
+  assert.deepEqual(candidates.map(c => [c.term, c.aliases]), catalogue.map(c => [c.term, c.aliases]));
+  assert.deepEqual(candidates[0].lyrics, ['哪里来的风']);
+  assert.deepEqual(candidates[0].cues, ['刚才谁说不来的？', '用来回应意外反转。']);
+  assert.ok(JSON.stringify(candidates).length < JSON.stringify(catalogue).length / 2);
+  assert.equal(result.meaning, catalogue.at(-1).meaning);
+  assert.deepEqual(result.lyrics, catalogue.at(-1).lyrics);
+});
+
+test('跨批竞争交给模型复选，批次失败、复选拒绝或词条失效均不强选', async () => {
+  const catalogue = Array.from({ length: 201 }, (_, i) => ({ term: `词条${i}`, meaning: '语义证据'.repeat(35) }));
+  for (const state of ['valid', 'timeout', 'invalid', 'empty', 'expired', 'downgraded']) {
+    const store = { recallCatalogue: () => catalogue, lookupExact: term => state === 'expired'
+      ? null : { term, confidence: state === 'downgraded' ? 'medium' : 'high' } };
+    const client = capture(({ candidates }, options) => {
+      if (options.usageSource === 'meme-recall-final') return { term: state === 'empty' ? null : '词条200' };
+      if (candidates[0].term === '词条200') {
+        if (state === 'timeout') throw new Error('timeout');
+        if (state === 'invalid') return { term: '词条0' };
+      }
+      return { term: candidates[0].term };
+    });
+    const result = await recallMeme({ store, chatClient: client, text: '测试问题' });
+    assert.equal(result?.term ?? null, state === 'valid' ? '词条200' : null, state);
+    if (state === 'valid') {
+      assert.equal(client.calls.at(-1).options.usageSource, 'meme-recall-final');
+      assert.deepEqual(client.calls.at(-1).data.candidates, [catalogue[0], catalogue[200]]);
+    }
+  }
 });
 
 test('图库目录不受当前别名提示影响，提示仍完整传递且不能隐藏后面的图片', async () => {

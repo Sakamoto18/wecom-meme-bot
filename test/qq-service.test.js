@@ -983,7 +983,7 @@ test('普通文本只做一次合并规划，明确无关时不扫描图鉴并�
     assert.deepEqual(forgotten, confidence > .75 ? ['group:timed:u1'] : []);
     assert.equal(calls.filter(c => c.options.usageSource === 'conversation-reply').length, 1);
     assert.equal(result.reply_timing.min_ms, 3100);
-    assert.equal(result.reply_timing.target_ms, 20000);
+    assert.equal(result.reply_timing.target_ms, 30000);
     assert.ok(result.reply_timing.backend_ms >= 0);
   }
 });

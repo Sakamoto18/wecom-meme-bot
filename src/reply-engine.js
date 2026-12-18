@@ -1,3 +1,5 @@
+import { qqRetrievalRemainingMs } from './qq-reply-budget.js';
+import { settleSearchTasks } from './web-search.js';
 import { CONVERSATION_UNDERSTANDING_PROMPT } from './conversation-understanding.js';
 import { withReplyContext } from './reply-context.js';
 import { evidenceScopedSearch } from './question-evidence.js';
@@ -747,6 +749,142 @@ export async function generateConversationReply(options) {
   return normalizeReplyResult({ ...result, answer: cleaned || result.answer, tiebaStyle: options.styleTrace });
 }
 
+function plannedCultureTerms(turnPlan) {
+  return (Array.isArray(turnPlan?.search?.cultureQueries) ? turnPlan.search.cultureQueries : [])
+    .map(query => String(query ?? '').trim().slice(0, 180)).filter(Boolean).slice(0, 3);
+}
+
+async function runCultureSearch({ webSearch, turnPlan, cultureQuery, plannedCultureQueries,
+  plannedCultureSearchRequested, useLongtuKnowledge, semanticImageSearch, lyricTemplateMode,
+  longtuRetrievalEnabled = true, longtuTiebaSearchEnabled = true, longtuRetrievalMaxQueries = 2 }) {
+  const cultureSearchMode = useLongtuKnowledge ? 'longtu' : 'meme';
+  const cultureSourceScope = {
+    candidates: [],
+    // 中文梗优先从 B 站公开梗视频/专栏找语境，百科与 Wiki 只作补充。
+    includeDomains: ['bilibili.com', 'b23.tv', 'baike.baidu.com', 'zh.moegirl.org.cn', 'zh.wikipedia.org', 'en.wikipedia.org'],
+    crossCheck: false,
+  };
+  const xhsOptions = { sources: ['xiaohongshu'], query: cultureQuery, mode: cultureSearchMode,
+    semanticCandidates: true, usageSource: 'web-search-culture-xiaohongshu',
+    xhsReadImages: turnPlan?.search?.xhsReadImages,
+    xhsIncludeComments: turnPlan?.search?.xhsIncludeComments };
+  const xhsSelected = turnPlan?.search?.cultureSources?.includes('xiaohongshu');
+  const webSelected = !turnPlan?.search?.cultureSources || turnPlan.search.cultureSources.includes('web');
+  const tieba = useLongtuKnowledge && longtuRetrievalEnabled && longtuTiebaSearchEnabled;
+  if (tieba) {
+    const terms = (plannedCultureQueries.length ? plannedCultureQueries : [cultureQuery])
+      .slice(0, Math.max(1, Number(longtuRetrievalMaxQueries) || 2));
+    const tasks = (webSelected ? terms : []).map((term) => webSearch.search(term, {
+      mode: 'longtu',
+      query: `site:tieba.baidu.com ${term} 龙图 语境 含义`.slice(0, 180),
+      includeDomains: ['tieba.baidu.com'],
+      usageSource: 'web-search-culture-longtu-tieba',
+    }));
+    if (xhsSelected) tasks.push(webSearch.search(cultureQuery, xhsOptions));
+    const outcomes = await settleSearchTasks(tasks);
+    const successful = outcomes.filter((outcome) => outcome.status === 'fulfilled')
+      .map((outcome) => outcome.value);
+    const failed = outcomes.find((outcome) => outcome.status === 'rejected');
+    if (failed && successful.length === 0) throw failed.reason;
+    const combined = combineCultureSearchResults(successful);
+    if (failed) combined.context = [combined.context, '部分贴吧语境查询失败，未取回的证据不可视为已确认。'].filter(Boolean).join('\n');
+    return combined;
+  }
+  if (lyricTemplateMode) {
+    // A repeated lyric is a source-identification problem. Search Bilibili
+    // first (where the recent remix/鬼畜 usually lives), then use wiki-like
+    // pages only as a secondary semantic cross-check. Do not let a generic
+    // web hit become a confident culture card without an exact match.
+    const sourceTasks = [
+      {
+        query: `${cultureQuery} 二创 鬼畜`.slice(0, 180),
+        domains: ['bilibili.com', 'b23.tv'],
+        usageSource: 'web-search-culture-lyric-bilibili',
+      },
+      {
+        query: `${cultureQuery} 梗 来源`.slice(0, 180),
+        domains: ['baike.baidu.com', 'zh.moegirl.org.cn', 'zh.wikipedia.org'],
+        usageSource: 'web-search-culture-lyric-wiki',
+      },
+    ];
+    const tasks = (webSelected ? sourceTasks : []).map((task) => searchWithSourceScope(
+      webSearch,
+      task.query,
+      { mode: 'meme', usageSource: task.usageSource },
+      { includeDomains: task.domains, candidates: [], crossCheck: false },
+    ));
+    if (xhsSelected) tasks.push(webSearch.search(cultureQuery, xhsOptions));
+    const outcomes = await settleSearchTasks(tasks);
+    const successful = outcomes
+      .filter((outcome) => outcome.status === 'fulfilled')
+      .map((outcome) => outcome.value);
+    const failed = outcomes.find((outcome) => outcome.status === 'rejected');
+    if (failed && successful.length === 0) throw failed.reason;
+    const combined = combineCultureSearchResults(successful);
+    if (failed) combined.context = [combined.context, '部分来源检索失败，未取回的证据不可视为已确认。'].filter(Boolean).join('\n');
+    return combined;
+  }
+  const textScope = sourceScopeFromText(cultureQuery);
+  const scope = (semanticImageSearch || lyricTemplateMode)
+    ? cultureSourceScope
+    : textScope;
+  const searchOptions = {
+    mode: cultureSearchMode,
+    usageSource: `web-search-culture-${cultureSearchMode}`,
+    query: cultureQuery, semanticCandidates: true,
+    sources: turnPlan?.search?.cultureSources,
+    xhsReadImages: turnPlan?.search?.xhsReadImages,
+    xhsIncludeComments: turnPlan?.search?.xhsIncludeComments,
+  };
+  const primary = scope.includeDomains.length
+    ? searchWithSourceScope(webSearch, cultureQuery, searchOptions, scope)
+    : webSearch.search(cultureQuery, searchOptions);
+  const primaryResult = await primary;
+  // Planner supplied a concrete named phrase, but the general meme rail
+  // returned nothing. Give the configured Longtu/Tieba rail one bounded
+  // fallback so a known group meme is not reduced to a literal metaphor.
+  if (plannedCultureSearchRequested
+    && !useLongtuKnowledge
+    && longtuRetrievalEnabled
+    && longtuTiebaSearchEnabled
+    && !(primaryResult?.context || primaryResult?.resultCount)) {
+    try {
+      const fallback = await webSearch.search(cultureQuery, {
+        mode: 'longtu',
+        query: `site:tieba.baidu.com ${cultureQuery} 龙图 语境 含义`.slice(0, 180),
+        includeDomains: ['tieba.baidu.com'],
+        usageSource: 'web-search-culture-longtu-fallback',
+      });
+      if (fallback?.context || fallback?.resultCount) return fallback;
+    } catch {
+      // Keep the empty primary result and let the output contract say it is
+      // unconfirmed; a second search must never block the reply.
+    }
+  }
+  return primaryResult;
+}
+
+// Only start an already authorized, explicit search. The same scoped search
+// function and promise supply the later draft, including partial/error states.
+function startPlannedCultureLookup(options) {
+  const { turnPlan, questionEvidence } = options;
+  const search = turnPlan?.search;
+  if (!Number.isFinite(qqRetrievalRemainingMs()) || !options.webSearchEnabled || !options.webSearch
+    || !options.chatClient?.isConfigured || options.pureBotMention || !turnPlan?.answerRequired
+    || !search?.cultureNeeded || search.allowed === false || turnPlan.mode === 'attack'
+    || (turnPlan.attack?.decision && turnPlan.attack.decision !== 'none')) return null;
+  const terms = plannedCultureTerms(turnPlan);
+  if (!terms.length) return null;
+  const useLongtuKnowledge = search.cultureDomain === 'longtu'
+    || (!search.cultureDomain && shouldSearchLongtuKnowledge(options.content));
+  const cultureQuery = terms.join(' ').slice(0, 240);
+  const task = runCultureSearch({ ...options, webSearch: evidenceScopedSearch(options.webSearch, questionEvidence),
+    cultureQuery, plannedCultureQueries: terms, plannedCultureSearchRequested: true, useLongtuKnowledge });
+  // Recall may finish later or the request may be superseded.
+  task.catch(() => {});
+  return { task, useLongtuKnowledge, cultureQuery };
+}
+
 async function generateConversationReplyWithStyle(options) {
   const referenceTask = ['explain', 'quote'].includes(options.turnPlan?.referenceUse?.kind)
     && options.personaReferences?.some(row => options.turnPlan.referenceUse.ids?.includes(row.id));
@@ -765,6 +903,7 @@ async function generateConversationReplyWithStyle(options) {
     && !options.videoLearningRequest && !options.gameKnowledge && needsTurnRetrieval(options.turnPlan, 'meme');
   // Both selectors consume the same original scene, not one another's output.
   // Keep complete catalogue coverage and their own empty/error semantics.
+  const cultureLookup = memeEligible ? startPlannedCultureLookup(options) : null;
   const [selection, recalledMeme] = await Promise.all([
     styleEligible ? selectReplyStyle({ store: options.tiebaStyleStore,
       chatClient: options.chatClient, text: String(options.currentQuestion || options.content || ''),
@@ -776,7 +915,7 @@ async function generateConversationReplyWithStyle(options) {
   ]);
   options.learnedReplyStyle = replyStylePrompt(selection);
   if (selection) options.styleTrace.selectedId = selection.card.id;
-  let result = normalizeReplyResult(await generateConversationReplyDraft({...options, recalledMeme, replyStyleSelection:selection}));
+  let result = normalizeReplyResult(await generateConversationReplyDraft({...options, cultureLookup, recalledMeme, replyStyleSelection:selection}));
   if (recalledMeme && result.memeKnowledgeUsed && result.answer) {
     const answer = await reviewMemeUse({ chatClient: options.chatClient, entry: recalledMeme,
       text: String(options.currentQuestion || options.content || ''), answer: result.answer });
@@ -1632,11 +1771,7 @@ async function generateConversationReplyDraft(options) {
     .map((query) => String(query ?? '').trim().slice(0, 180))
     .filter(Boolean)
     .slice(0, 3);
-  const plannedCultureQueries = (Array.isArray(turnPlan?.search?.cultureQueries)
-    ? turnPlan.search.cultureQueries : [])
-    .map((query) => String(query ?? '').trim().slice(0, 180))
-    .filter(Boolean)
-    .slice(0, 3);
+  const plannedCultureQueries = plannedCultureTerms(turnPlan);
   // A planner can correctly request evidence while returning no safe query
   // (for example, a newly named Chinese team). Use the current user text as a
   // bounded fallback query instead of letting query-shape regexes cancel the
@@ -1694,12 +1829,6 @@ async function generateConversationReplyDraft(options) {
   const cultureQuery = plannedCultureQueries.length > 0
     ? plannedCultureQueries.join(' ').slice(0, 240)
     : (semanticImageSearch ? cultureLookupQuery : String(currentQuestion || content || '').trim().slice(0, 240));
-  const cultureSourceScope = {
-    candidates: [],
-    // 中文梗优先从 B 站公开梗视频/专栏找语境，百科与 Wiki 只作补充。
-    includeDomains: ['bilibili.com', 'b23.tv', 'baike.baidu.com', 'zh.moegirl.org.cn', 'zh.wikipedia.org', 'en.wikipedia.org'],
-    crossCheck: false,
-  };
   let cultureCard = null;
   let cultureCacheHit = false;
   let memeKnowledgeEntry = learnedPhraseEntry;
@@ -1820,7 +1949,7 @@ async function generateConversationReplyDraft(options) {
         });
         taskQueries.add(query);
       });
-      const outcomes = await Promise.allSettled(tasks.map((task) => searchWithSourceScope(
+      const outcomes = await settleSearchTasks(tasks.map((task) => searchWithSourceScope(
         webSearch,
         task.query,
         { mode: task.mode, usageSource: task.usageSource, query: task.query, semanticCandidates: true,
@@ -1856,7 +1985,7 @@ async function generateConversationReplyDraft(options) {
           ? `${query} ${recentSearchHint}`.slice(0, 300)
           : query
       )).filter((query, index, all) => all.indexOf(query) === index).slice(0, 3);
-      const outcomes = await Promise.allSettled(scheduledQueries.map((query) => {
+      const outcomes = await settleSearchTasks(scheduledQueries.map((query) => {
         const scope = sourceScopeFromText(query);
         const searchOptions = {
           mode: turnPlan?.search?.freshness === 'current' || recentSearchHint ? 'current' : factSearchMode,
@@ -1893,112 +2022,18 @@ async function generateConversationReplyDraft(options) {
       : webSearch.search(factualQuery, searchOptions);
   };
 
-  const runCultureSearch = async () => {
-    const xhsOptions = { sources: ['xiaohongshu'], query: cultureQuery, mode: cultureSearchMode,
-      semanticCandidates: true, usageSource: 'web-search-culture-xiaohongshu',
-      xhsReadImages: turnPlan?.search?.xhsReadImages,
-      xhsIncludeComments: turnPlan?.search?.xhsIncludeComments };
-    const xhsSelected = turnPlan?.search?.cultureSources?.includes('xiaohongshu');
-    const webSelected = !turnPlan?.search?.cultureSources || turnPlan.search.cultureSources.includes('web');
-    const tieba = useLongtuKnowledge && longtuRetrievalEnabled && longtuTiebaSearchEnabled;
-    if (tieba) {
-      const terms = (plannedCultureQueries.length ? plannedCultureQueries : [cultureQuery])
-        .slice(0, Math.max(1, Number(longtuRetrievalMaxQueries) || 2));
-      const tasks = (webSelected ? terms : []).map((term) => webSearch.search(term, {
-        mode: 'longtu',
-        query: `site:tieba.baidu.com ${term} 龙图 语境 含义`.slice(0, 180),
-        includeDomains: ['tieba.baidu.com'],
-        usageSource: 'web-search-culture-longtu-tieba',
-      }));
-      if (xhsSelected) tasks.push(webSearch.search(cultureQuery, xhsOptions));
-      const outcomes = await Promise.allSettled(tasks);
-      const successful = outcomes.filter((outcome) => outcome.status === 'fulfilled')
-        .map((outcome) => outcome.value);
-      const failed = outcomes.find((outcome) => outcome.status === 'rejected');
-      if (failed && successful.length === 0) throw failed.reason;
-      const combined = combineCultureSearchResults(successful);
-      if (failed) combined.context = [combined.context, '部分贴吧语境查询失败，未取回的证据不可视为已确认。'].filter(Boolean).join('\n');
-      return combined;
-    }
-    if (lyricTemplateMode) {
-      // A repeated lyric is a source-identification problem. Search Bilibili
-      // first (where the recent remix/鬼畜 usually lives), then use wiki-like
-      // pages only as a secondary semantic cross-check. Do not let a generic
-      // web hit become a confident culture card without an exact match.
-      const sourceTasks = [
-        {
-          query: `${cultureQuery} 二创 鬼畜`.slice(0, 180),
-          domains: ['bilibili.com', 'b23.tv'],
-          usageSource: 'web-search-culture-lyric-bilibili',
-        },
-        {
-          query: `${cultureQuery} 梗 来源`.slice(0, 180),
-          domains: ['baike.baidu.com', 'zh.moegirl.org.cn', 'zh.wikipedia.org'],
-          usageSource: 'web-search-culture-lyric-wiki',
-        },
-      ];
-      const tasks = (webSelected ? sourceTasks : []).map((task) => searchWithSourceScope(
-        webSearch,
-        task.query,
-        { mode: 'meme', usageSource: task.usageSource },
-        { includeDomains: task.domains, candidates: [], crossCheck: false },
-      ));
-      if (xhsSelected) tasks.push(webSearch.search(cultureQuery, xhsOptions));
-      const outcomes = await Promise.allSettled(tasks);
-      const successful = outcomes
-        .filter((outcome) => outcome.status === 'fulfilled')
-        .map((outcome) => outcome.value);
-      const failed = outcomes.find((outcome) => outcome.status === 'rejected');
-      if (failed && successful.length === 0) throw failed.reason;
-      const combined = combineCultureSearchResults(successful);
-      if (failed) combined.context = [combined.context, '部分来源检索失败，未取回的证据不可视为已确认。'].filter(Boolean).join('\n');
-      return combined;
-    }
-    const textScope = sourceScopeFromText(cultureQuery);
-    const scope = (semanticImageSearch || lyricTemplateMode)
-      ? cultureSourceScope
-      : textScope;
-    const searchOptions = {
-      mode: cultureSearchMode,
-      usageSource: `web-search-culture-${cultureSearchMode}`,
-      query: cultureQuery, semanticCandidates: true,
-      sources: turnPlan?.search?.cultureSources,
-      xhsReadImages: turnPlan?.search?.xhsReadImages,
-      xhsIncludeComments: turnPlan?.search?.xhsIncludeComments,
-    };
-    const primary = scope.includeDomains.length
-      ? searchWithSourceScope(webSearch, cultureQuery, searchOptions, scope)
-      : webSearch.search(cultureQuery, searchOptions);
-    const primaryResult = await primary;
-    // Planner supplied a concrete named phrase, but the general meme rail
-    // returned nothing. Give the configured Longtu/Tieba rail one bounded
-    // fallback so a known group meme is not reduced to a literal metaphor.
-    if (plannedCultureSearchRequested
-      && !useLongtuKnowledge
-      && longtuRetrievalEnabled
-      && longtuTiebaSearchEnabled
-      && !(primaryResult?.context || primaryResult?.resultCount)) {
-      try {
-        const fallback = await webSearch.search(cultureQuery, {
-          mode: 'longtu',
-          query: `site:tieba.baidu.com ${cultureQuery} 龙图 语境 含义`.slice(0, 180),
-          includeDomains: ['tieba.baidu.com'],
-          usageSource: 'web-search-culture-longtu-fallback',
-        });
-        if (fallback?.context || fallback?.resultCount) return fallback;
-      } catch {
-        // Keep the empty primary result and let the output contract say it is
-        // unconfirmed; a second search must never block the reply.
-      }
-    }
-    return primaryResult;
-  };
+  const lookup = options.cultureLookup;
+  const cultureSearch = () => lookup && lookup.cultureQuery === cultureQuery
+    && lookup.useLongtuKnowledge === useLongtuKnowledge && !semanticImageSearch && !lyricTemplateMode
+    ? lookup.task : runCultureSearch({ webSearch, turnPlan, cultureQuery, plannedCultureQueries,
+      plannedCultureSearchRequested, useLongtuKnowledge, semanticImageSearch, lyricTemplateMode,
+      longtuRetrievalEnabled, longtuTiebaSearchEnabled, longtuRetrievalMaxQueries });
 
   const searchTasks = [];
   if (factSearchAttempted) searchTasks.push(['fact', runFactSearch()]);
-  if (cultureSearchAttempted) searchTasks.push(['culture', runCultureSearch()]);
+  if (cultureSearchAttempted) searchTasks.push(['culture', cultureSearch()]);
   if (searchTasks.length > 0) {
-    const outcomes = await Promise.allSettled(searchTasks.map(([, task]) => task));
+    const outcomes = await settleSearchTasks(searchTasks.map(([, task]) => task));
     outcomes.forEach((outcome, index) => {
       const kind = searchTasks[index][0];
       if (kind === 'fact') {
@@ -2071,13 +2106,15 @@ async function generateConversationReplyDraft(options) {
     && (forcedVideoLearning || plannedCultureSearchRequested || lyricTemplateMode);
   const researchAssessment = eligibleLearning && !forcedVideoLearning && videoLearningTerm
     ? await assessMemeResearch({ chatClient, question: currentQuestion || content, history,
-      term: videoLearningTerm, questionEvidence, sources: exaResults, entry: memeKnowledgeEntry, knowledgeContext }) : null;
+      term: videoLearningTerm, questionEvidence, sources: exaResults, entry: memeKnowledgeEntry, knowledgeContext,
+      draftContext: Number.isFinite(qqRetrievalRemainingMs()) ? { personaContext, priorityPersonaContext } : null }) : null;
   // A nickname/unknown term is not proof of a meme. Ordinary knowledge must
   // use factual sources and return an answer, not wait for meme-origin proof.
   if (!forcedVideoLearning && ((researchAssessment && ['fact', 'unclear', 'persona', 'banter'].includes(researchAssessment.kind))
     || (!recordSummary && !activeReply && !passiveImageComment && ['fact', 'persona'].includes(turnPlan?.knowledgeKind)))) {
     const resolved = await answerKnowledgeQuestion({ questionEvidence, imageBlocks, chatClient, webSearch, webSearchEnabled,
       question: currentQuestion || content, history, sources: exaResults,
+      initialDraft: researchAssessment?.draft,
       kind: researchAssessment?.kind || turnPlan?.knowledgeKind || 'fact', initialQueries: researchAssessment?.queries || plannedFactQueries,
       personaContext, priorityPersonaContext, knowledgeContext });
     await continueKnowledgeAfterFailure(resolved);

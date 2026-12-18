@@ -3,6 +3,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 // A single clock includes time in the group queue. Optional catalogues cannot
 // each start a new 8–30 second timeout when an earlier stage was slow.
 const turns = new AsyncLocalStorage();
+export const QQ_TEXT_TARGET_MS = 30_000;
+// Leave the second half for drafting, evidence review and QQ delivery.
+const RETRIEVAL_MS = QQ_TEXT_TARGET_MS / 2;
 const PREPARE_MS = 7_500;
 const FINISH_MS = 18_000;
 const extras = new Set(['tieba-style-recall', 'tieba-style-select', 'association-transfer',
@@ -14,6 +17,11 @@ export async function withQqReplyBudget(task, now = Date.now) {
   const turn = { now, start: now(), skipped: new Set(), active: true };
   try { return await turns.run(turn, task); }
   finally { turn.active = false; }
+}
+
+export function qqRetrievalRemainingMs() {
+  const turn = turns.getStore();
+  return turn?.active ? Math.max(0, turn.start + RETRIEVAL_MS - turn.now()) : Infinity;
 }
 
 export function markQqReplyStarted() {
@@ -43,10 +51,15 @@ export function budgetQqCall(options) {
   const source = options.usageSource;
   if (!turn?.active || (!extras.has(source) && !finishing.has(source))) return options;
   if (turn.game && source === 'roco-route') return options;
-  if (turn.meme && (source === 'meme-recall' || source === 'meme-recall-final')) return options;
   const now = turn.now();
   if (finishing.has(source)) turn.finishBy ??= Math.min(turn.start + FINISH_MS, now + 2_500);
-  const end = finishing.has(source) ? turn.finishBy : turn.start + PREPARE_MS;
+  let end = finishing.has(source) ? turn.finishBy : turn.start + PREPARE_MS;
+  if (turn.meme && (source === 'meme-recall' || source === 'meme-recall-final')) {
+    // One clock for every batch and the final comparison. Even a slow image
+    // turn gets a short attempt at explicit recall. A miss never forces a hit.
+    turn.recallBy ??= now + Math.max(3_500, Math.min(7_500, qqRetrievalRemainingMs()));
+    end = turn.recallBy;
+  }
   const deadlineAt = Math.min(end, Number(options.deadlineAt) || Infinity,
     now + (options.timeoutMs ?? Infinity));
   if (deadlineAt - now < 1_000) {
