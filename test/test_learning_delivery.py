@@ -1,16 +1,19 @@
 import ast
 import asyncio
 import logging
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 source = ast.parse((Path(__file__).resolve().parents[1] / 'astrbot_plugin_longtu_bridge/main.py').read_text())
 helpers = [n for n in source.body if getattr(n, 'name', '') in ('learning_delivery_message', 'catchup_report_lines')]
 bridge = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'LongtuQqBridge')
-methods = [n for n in bridge.body if getattr(n, 'name', '') in ('_learning_api_url', '_deliver_learning_results')]
-namespace = dict(asyncio=asyncio, logger=logging.getLogger('learning-test'))
+methods = [n for n in bridge.body if getattr(n, 'name', '') in (
+    '_learning_api_url', '_deliver_learning_results', '_learning_delivery_loop')]
+namespace = dict(asyncio=asyncio, logger=logging.getLogger('learning-test'),
+                 __package__='astrbot_plugin_longtu_bridge', LEARNING_POLL_SECONDS=.001)
 exec(compile(ast.fix_missing_locations(ast.Module(body=[*helpers, ast.ClassDef(
     name='Bridge', bases=[], keywords=[], body=methods, decorator_list=[],
 )], type_ignores=[])), '<bridge-learning>', 'exec'), namespace)
@@ -34,6 +37,24 @@ class FakeResponse:
 
 
 class LearningDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_receipt_retries_continue_without_inbound_messages_even_after_poll_failure(self):
+        b = namespace['Bridge']()
+        b.report_stop = asyncio.Event()
+        b._deliver_learning_results = AsyncMock(side_effect=[OSError(), 0])
+
+        async def retry(bridge):
+            self.assertIs(bridge, b)
+            if flush.await_count == 1:
+                raise OSError()
+            b.report_stop.set()
+
+        flush = AsyncMock(side_effect=retry)
+        with patch.dict(sys.modules, {'astrbot_plugin_longtu_bridge.learning_report_receipt':
+                                     SimpleNamespace(flush_receipts=flush)}):
+            await asyncio.wait_for(b._learning_delivery_loop(), timeout=1)
+        self.assertEqual(flush.await_count, 2)
+        self.assertEqual(b._deliver_learning_results.await_count, 2)
+
     def test_group_and_private_targets_reply_to_the_original_message(self):
         action, target, message = learning_delivery_message({
             'chatType': 'group', 'groupId': '913546080', 'userId': '1', 'messageId': '123', 'text': '似了就是死了',

@@ -4,6 +4,20 @@ from unittest.mock import AsyncMock
 from astrbot_plugin_longtu_bridge.web_learning_progress import learning_receipt, is_learning_request
 
 class ProgressTests(unittest.IsolatedAsyncioTestCase):
+    async def test_normal_messages_bypass_busy_receipt_outbox(self):
+        import asyncio
+        from astrbot_plugin_longtu_bridge.web_learning_progress import request_learning_backend
+        lock = asyncio.Lock()
+        bridge = SimpleNamespace(session=object(), _learning_receipt_lock=lock,
+                                 _request_backend=AsyncMock(return_value={'mode': 'chat'}))
+        async with lock:
+            answers = await asyncio.wait_for(asyncio.gather(*[
+                request_learning_backend(bridge, None, {'text': '普通消息', 'group_id': group})
+                for group in ('123', '456')
+            ]), timeout=1)
+        self.assertEqual(answers, [{'mode': 'chat'}] * 2)
+        self.assertEqual(bridge._request_backend.await_count, 2)
+
     async def test_receipt_only_for_explicit_request_not_progress_or_passive(self):
         event = SimpleNamespace(is_private_chat=lambda: False, send=AsyncMock())
         payload = {'text': '/learn-meme 肥嘟嘟', 'bot_user_id': 'bot', 'mentions': [{'user_id': 'bot'}]}

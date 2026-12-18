@@ -1,8 +1,12 @@
 """Adapter-backed history lookup; selection limits are shared with legacy."""
-from .group_context import *
+import asyncio
+import time
+
+from .group_context import MAX_MESSAGES, context_from_history
 
 
-async def fetch_recent_group_context(event, image_loader, *, text="", pure_mention=False, include_images=True, transport=None):
+async def fetch_recent_group_context(event, image_loader, *, text="", pure_mention=False, include_images=True,
+                                     transport=None, image_cache=None):
     if transport is None or not transport.available or not transport.capabilities.history:
         return {}
     group_id = str(event.get_group_id())
@@ -13,32 +17,4 @@ async def fetch_recent_group_context(event, image_loader, *, text="", pure_menti
     if isinstance(raw_event, dict) and isinstance(raw_event.get("time"), (int, float)):
         now = min(now, raw_event["time"])
     raw = await asyncio.wait_for(transport.history(group_id, str(event.message_obj.message_id), MAX_MESSAGES), timeout=3)
-    body = raw.get("data", raw) if isinstance(raw, dict) else None
-    if (not isinstance(body, dict) or not isinstance(body.get("messages"), list)
-            or raw.get("status") == "failed" or raw.get("retcode", 0) not in (0, None)):
-        raise RuntimeError("Group history API unavailable")
-    rows = select_recent_messages(
-        raw, group_id=group_id, bot_id=str(event.get_self_id()),
-        message_id=str(event.message_obj.message_id), now=now,
-    )
-    images = []
-    total = 0
-    if include_images:
-        # Share the same sender-first source policy as the legacy bridge.
-        for source in image_context_sources(rows, str(event.get_sender_id()), now):
-            async def read(data):
-                try:
-                    return await asyncio.wait_for(image_loader(event, data), timeout=4)
-                except Exception:
-                    return ""
-            loaded = await asyncio.gather(*(read(data) for data in source["_images"][:MAX_CONTEXT_IMAGES - len(images)]))
-            for encoded in loaded:
-                if not isinstance(encoded, str) or not encoded or total + len(encoded) > MAX_IMAGE_CHARACTERS:
-                    continue
-                total += len(encoded)
-                images.append({"message_id": source["message_id"], "base64": encoded})
-    return {
-        "group_id": group_id,
-        "messages": [{key: value for key, value in row.items() if key != "_images"} for row in rows],
-        "images": images,
-    }
+    return await context_from_history(event, raw, now, image_loader, include_images, image_cache)

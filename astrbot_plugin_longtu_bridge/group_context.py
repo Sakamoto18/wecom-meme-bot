@@ -69,7 +69,8 @@ def select_recent_messages(raw, *, group_id, bot_id, message_id, now):
     return selected
 
 
-async def fetch_recent_group_context(event, image_loader, *, text="", pure_mention=False, include_images=True):
+async def fetch_recent_group_context(event, image_loader, *, text="", pure_mention=False, include_images=True,
+                                     image_cache=None):
     call_action = getattr(getattr(event, "bot", None), "call_action", None)
     if not callable(call_action):
         return {}
@@ -85,12 +86,42 @@ async def fetch_recent_group_context(event, image_loader, *, text="", pure_menti
         message_seq=str(event.message_obj.message_id), count=MAX_MESSAGES,
         reverseOrder=False,
     ), timeout=3)
+    return await context_from_history(event, raw, now, image_loader, include_images, image_cache)
+
+
+def cached_source_images(image_cache, group_id, bot_id, source):
+    """Reuse only a complete, ordered copy of this exact history event."""
+    if not image_cache or not group_id or not bot_id:
+        return []
+    for row in image_cache.get(f"group:{group_id}", ()):
+        if (not row.get("complete") or row.get("bot_user_id") != bot_id
+                or row.get("message_id") != source["message_id"] or row.get("user_id") != source["user_id"]
+                or not 0 <= time.monotonic() - row["created_at"] <= 120):
+            continue
+        images = row["images"]
+        if len(images) != len(source["_images"]):
+            return []
+        for encoded, data in zip(images, source["_images"]):
+            if not encoded or len(encoded) % 4:
+                return []
+            expected = str(data.get("file_size") or "")
+            if expected.isdigit() and int(expected):
+                padding = 2 if encoded.endswith("==") else int(encoded.endswith("="))
+                if len(encoded) // 4 * 3 - padding != int(expected):
+                    return []
+        return images
+    return []
+
+
+async def context_from_history(event, raw, now, image_loader, include_images, image_cache):
+    group_id = str(event.get_group_id())
+    bot_id = str(event.get_self_id() or "")
     body = raw.get("data", raw) if isinstance(raw, dict) else None
     if (not isinstance(body, dict) or not isinstance(body.get("messages"), list)
             or raw.get("status") == "failed" or raw.get("retcode", 0) not in (0, None)):
         raise RuntimeError("Group history API unavailable")
     rows = select_recent_messages(
-        raw, group_id=group_id, bot_id=str(event.get_self_id()),
+        raw, group_id=group_id, bot_id=bot_id,
         message_id=str(event.message_obj.message_id), now=now,
     )
     images = []
@@ -98,13 +129,19 @@ async def fetch_recent_group_context(event, image_loader, *, text="", pure_menti
     if include_images:
         # Download the asker's latest source first; another member's source is
         # only a candidate, selected for relevance by the backend.
+        async def read(data):
+            try:
+                return await asyncio.wait_for(image_loader(event, data), timeout=4)
+            except Exception:
+                return ""
+
         for source in image_context_sources(rows, str(event.get_sender_id()), now):
-            async def read(data):
-                try:
-                    return await asyncio.wait_for(image_loader(event, data), timeout=4)
-                except Exception:
-                    return ""
-            loaded = await asyncio.gather(*(read(data) for data in source["_images"][:MAX_CONTEXT_IMAGES - len(images)]))
+            remaining = MAX_CONTEXT_IMAGES - len(images)
+            if not remaining:
+                break
+            cached = cached_source_images(image_cache, group_id, bot_id, source)
+            loaded = cached[:remaining] if cached else await asyncio.gather(
+                *(read(data) for data in source["_images"][:remaining]))
             for encoded in loaded:
                 if not isinstance(encoded, str) or not encoded or total + len(encoded) > MAX_IMAGE_CHARACTERS:
                     continue

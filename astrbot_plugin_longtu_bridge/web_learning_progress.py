@@ -62,12 +62,6 @@ async def request_learning_backend(bridge, event, payload, *, intervals=(35, 45)
     """One receipt + at most two progress notices, leaving a final-report slot in QQ."""
     import asyncio
     import contextlib
-    if getattr(bridge, 'session', None):
-        try:
-            from .learning_report_receipt import flush_receipts
-            await flush_receipts(bridge)
-        except Exception as error:
-            logger.warning(f'学习回执补登暂不可用：{type(error).__name__}')
     if not learning_targeted(event, payload):
         return await bridge._request_backend(payload)
     await learning_receipt(event, payload)

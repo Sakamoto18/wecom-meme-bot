@@ -825,6 +825,7 @@ class AdapterBridge(LongtuQqBridge):
                 pure_mention=bool(payload.get("pure_bot_mention")),
                 include_images=not payload.get("has_image"),
                 transport=transport_for(self, event=event),
+                image_cache=getattr(self, "recent_image_cache", None),
             )
             logger.info(
                 f"QQ 艾特回看群聊：group={event.get_group_id()} "

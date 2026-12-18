@@ -610,6 +610,13 @@ class LongtuQqBridge(Star):
                 raise
             except Exception as error:
                 logger.warning(f"视频学梗投递轮询失败：{error}")
+            # Retry durable report acknowledgements independently of incoming
+            # messages, even if the delivery poll above failed or QQ is idle.
+            try:
+                from .learning_report_receipt import flush_receipts
+                await flush_receipts(self)
+            except Exception as error:
+                logger.warning(f"学习回执补登暂不可用：{type(error).__name__}")
             try:
                 await asyncio.wait_for(self.report_stop.wait(), timeout=LEARNING_POLL_SECONDS)
                 return
@@ -1896,6 +1903,8 @@ class LongtuQqBridge(Star):
         self,
         event: AstrMessageEvent,
         images: list[str],
+        *,
+        expected_count: int | None = None,
     ) -> None:
         if not images:
             return
@@ -1919,6 +1928,8 @@ class LongtuQqBridge(Star):
         mid = str(event.message_obj.message_id or "")
         rows = [row for row in rows if now - row["created_at"] <= 120 and row["message_id"] != mid]
         rows.append({"created_at": now, "message_id": mid,
+                     "bot_user_id": str(getattr(event, "get_self_id", lambda: "")() or ""),
+                     "complete": len(selected) == len(images) == expected_count,
                      "user_id": str(event.get_sender_id()), "sender_name": event.get_sender_name(),
                      "text": str(event.message_str or "[图片]")[:800], "images": selected})
         if not hasattr(self, "recent_image_cache"):
@@ -1930,17 +1941,27 @@ class LongtuQqBridge(Star):
         while len(self.recent_image_cache) > RECENT_IMAGE_CACHE_MAX_ENTRIES:
             self.recent_image_cache.pop(next(iter(self.recent_image_cache)))
 
-    def _recent_image_candidates(self, event) -> dict:
+    def _recent_image_candidates(self, event, context=None) -> dict:
+        from .group_context import MAX_CONTEXT_IMAGES, MAX_IMAGE_CHARACTERS
+
+        bot_id = str(getattr(event, "get_self_id", lambda: "")() or "")
         rows = [row for row in getattr(self, "recent_image_cache", {}).get(self._recent_image_cache_key(event), [])
                 if 0 <= time.monotonic() - row["created_at"] <= 120
+                and row.get("bot_user_id") == bot_id
                 and row["message_id"] != str(event.message_obj.message_id or "")]
         own = next((row for row in reversed(rows) if row["user_id"] == str(event.get_sender_id())), None)
         other = next((row for row in reversed(rows) if row["user_id"] != str(event.get_sender_id())), None)
-        selected = [row for row in (own, other) if row]
-        images, total = [], 0
+        # History rows have already been checked against the cache. Never
+        # reattach rejected bytes after a failed read or reset the image budget.
+        known = {str(row["message_id"]) for row in (context or {}).get("messages", [])}
+        selected = [row for row in (own, other) if row and row["message_id"] not in known]
+        prior = (context or {}).get("images", [])
+        images, total = [], sum(len(image["base64"]) for image in prior)
         for row in selected:
             for image in row["images"]:
-                if total + len(image) <= 8 * 1024 * 1024:
+                if len(prior) + len(images) >= MAX_CONTEXT_IMAGES:
+                    break
+                if total + len(image) <= MAX_IMAGE_CHARACTERS:
                     images.append({"message_id": row["message_id"], "base64": image})
                     total += len(image)
         return {"group_id": event.get_group_id(),
@@ -3034,6 +3055,7 @@ class LongtuQqBridge(Star):
                 text=self._raw_text(event),
                 pure_mention=bool(payload.get("pure_bot_mention")),
                 include_images=not payload.get("has_image"),
+                image_cache=getattr(self, "recent_image_cache", None),
             )
             logger.info(
                 f"QQ 艾特回看群聊：group={event.get_group_id()} "
@@ -3588,7 +3610,10 @@ class LongtuQqBridge(Star):
                     f"已从机器人发送回执缓存恢复 {len(quoted_image_base64s)} 张引用图片",
                 )
 
-            self._cache_recent_images(event, [*image_base64s, *forward_image_base64s, *observed_forward_images])
+            self._cache_recent_images(
+                event, [*image_base64s, *forward_image_base64s, *observed_forward_images],
+                expected_count=sum(isinstance(item, Comp.Image) for item in components),
+            )
 
             # 历史图片只作为带来源的候选，禁止按词命中后冒充本条附件。
             # Node 结合整句、发言人和历史决定是否使用，空选择也必须尊重。
@@ -3664,15 +3689,10 @@ class LongtuQqBridge(Star):
                         and reply_component is None and not payload["has_image"]):
                     candidate_lookup = getattr(self, "_recent_image_candidates", None)
                     if callable(candidate_lookup):
-                        cached = candidate_lookup(event)
                         context = payload["recent_group_context"] or {"group_id": event.get_group_id(), "messages": [], "images": []}
-                        known = {str(row["message_id"]) for row in context.get("images", [])}
-                        for row in cached.get("messages", []):
-                            if row["message_id"] not in known:
-                                if not any(str(item["message_id"]) == row["message_id"] for item in context.get("messages", [])):
-                                    context.setdefault("messages", []).append(row)
-                                context.setdefault("images", []).extend(
-                                    image for image in cached["images"] if image["message_id"] == row["message_id"])
+                        cached = candidate_lookup(event, context)
+                        context.setdefault("messages", []).extend(cached["messages"])
+                        context.setdefault("images", []).extend(cached["images"])
                         payload["recent_group_context"] = context
                 from .web_learning_progress import request_learning_backend
                 response = await request_learning_backend(self, event, payload)

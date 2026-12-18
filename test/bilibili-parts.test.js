@@ -274,6 +274,21 @@ test('主链并发和缓存复用只合并同一个 P，P1/P2 使用不同流', 
   assert.equal(calls.filter(url => url.includes('/playurl?')).length, 2);
 });
 
+test('B 站短链完成后，BV、AV 和播放器共用已核实的分 P，其他分 P 独立抓取', async t => {
+  const calls = [];
+  const resolver = await resolverFor(t, mockApi(calls, { data: { ...metadata, aid: 123, bvid: 'BV1Gh411t7WY' } }));
+  t.mock.method(resolver, 'registerRemoteMedia', value => ({ ...value, url: value.mediaUrl }));
+  const resolve = url => resolver.resolve({ provider: 'bilibili', url });
+  const two = await resolve(SHORT + '?share_source=qq');
+  assert.equal(two.page, 2);
+  assert.strictEqual(await resolve(SHORT), two);
+  assert.strictEqual(await resolve(VIDEO + '?p=2'), two);
+  assert.strictEqual(await resolve('https://player.bilibili.com/player.html?aid=123&page=2'), two);
+  assert.equal(calls.length, 3);
+  assert.equal((await resolve(VIDEO)).page, 1);
+  assert.equal(calls.filter(url => url.includes('/playurl?')).length, 2);
+});
+
 test('B站公开接口失败后 yt-dlp 仍收到短链解析出的 P2，不访问可能指向 P1 的页面元数据', async (t) => {
   const calls = [];
   const resolver = await resolverFor(t, mockApi(calls, { playFails: true }));

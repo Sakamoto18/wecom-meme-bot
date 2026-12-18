@@ -192,6 +192,34 @@ class QuoteImageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([i['base64'] for i in context['images']], images)
         self.assertEqual([i['message_id'] for i in context['images']], ['three'] * 3)
 
+    def test_incomplete_source_is_never_marked_reusable_for_history(self):
+        instance = Bridge()
+        event = SimpleNamespace(is_private_chat=lambda: False, get_group_id=lambda: '123',
+            get_self_id=lambda: 'bot', get_sender_id=lambda: 'asker', get_sender_name=lambda: 'asker',
+            message_obj=SimpleNamespace(message_id='three'), message_str='三张图')
+        for images, complete in [(['YQ==', 'Yg=='], False), (['YQ==', 'invalid!', 'Yw=='], False),
+                                 (['YQ==', 'Yg==', 'Yw=='], True)]:
+            instance._cache_recent_images(event, images, expected_count=3)
+            cached = instance.recent_image_cache['group:123'][0]
+            self.assertEqual(cached['complete'], complete)
+            self.assertEqual(cached['bot_user_id'], 'bot')
+
+    def test_cache_fallback_respects_history_author_and_remaining_budget(self):
+        instance = Bridge()
+        event = SimpleNamespace(is_private_chat=lambda: False, get_group_id=lambda: '123',
+            get_self_id=lambda: 'bot', get_sender_id=lambda: 'asker', get_sender_name=lambda: 'asker',
+            message_obj=SimpleNamespace(message_id='own'), message_str='图片')
+        instance._cache_recent_images(event, ['YQ==', 'Yg=='], expected_count=2)
+        event.message_obj.message_id = 'question'
+        lookup = instance._recent_image_candidates
+        self.assertEqual(lookup(event, {'messages': [{'message_id': 'own', 'user_id': 'different'}]})['images'], [])
+        prior = [{'base64': 'Yw==', 'message_id': 'prior'}] * 7
+        self.assertEqual(lookup(event, {'images': prior})['images'], [{'message_id': 'own', 'base64': 'YQ=='}])
+        full = [{'base64': 'A' * (8 * 1024 * 1024), 'message_id': 'prior'}]
+        self.assertEqual(lookup(event, {'images': full})['images'], [])
+        event.get_self_id = lambda: 'different-bot'
+        self.assertEqual(lookup(event)['images'], [])
+
     async def test_plain_prose_with_reference_words_never_attaches_stale_image(self):
         for text in ['前面路口右转', '刚才吃了个饭', '这个配色太艳了吗']:
             payload, _, instance = await self.run_message(no_quote=True, text=text)

@@ -2883,18 +2883,23 @@ export class QqBotService {
       release = resolve;
     });
     this.groupProcessingQueues.set(groupId, current);
-    // Keep FIFO ordering for history, administrative stops and media. Earlier
-    // observations can yield optional work until the last waiting reply starts.
+    // Order admission and shared state changes. A turn can let the next
+    // message in once its inputs are fixed, before waiting on external I/O.
     if (foreground) this.lastQueuedGroupReply.set(groupId, current);
     await previous.catch(() => {});
     if (this.lastQueuedGroupReply.get(groupId) === current) this.lastQueuedGroupReply.delete(groupId);
-    try {
-      return await task();
-    } finally {
+    const advance = () => {
+      if (!release) return;
       release();
+      release = null;
       if (this.groupProcessingQueues.get(groupId) === current) {
         this.groupProcessingQueues.delete(groupId);
       }
+    };
+    try {
+      return await task(advance);
+    } finally {
+      advance();
     }
   }
 
@@ -3314,6 +3319,7 @@ export class QqBotService {
       }
       const ocrLines = await this.ocrImageBlock(entry.block);
       currentReplySignal()?.throwIfAborted();
+      if (options.stopRequested?.()) return;
       const recordIndex = entry.label.match(/合并转发图片 (\d+)/u)?.[1];
       const contextPosition = recordIndex ? recordContext.indexOf(`[图片#${recordIndex}]`) : -1;
       const surroundingText = contextPosition >= 0
@@ -3332,6 +3338,7 @@ export class QqBotService {
         const requestOptions = {
           maxTokens: recordContext ? 1900 : 1500,
           usageSource: 'image-understanding',
+          qqMultiImage: entries.length > 1,
           timeoutMs: 60_000,
           temperature: 0.1,
           thinking: { type: 'disabled' },
@@ -3409,7 +3416,7 @@ export class QqBotService {
     // 等待拖过 Bridge 超时。最后按原始顺序排序，不受完成先后影响。
     let nextIndex = 0;
     await Promise.all(Array.from({ length: Math.min(3, entries.length) }, async () => {
-      while (nextIndex < entries.length) {
+      while (nextIndex < entries.length && !options.stopRequested?.()) {
         currentReplySignal()?.throwIfAborted();
         const index = nextIndex++;
         await analyzeEntry(entries[index], index);
@@ -3539,13 +3546,20 @@ export class QqBotService {
     const priorityPersonaContext = this.personaManager?.priorityContextFor?.(message) ?? '';
 
     const replyStartedAt = performance.now();
-    const result = await this.conversationStore.runExclusive(conversationId, async () => {
+    // Only the execution queue is per speaker. Store each completed exchange
+    // atomically in the original group. Quoted records are independent turns.
+    const queueKey = options.parallelGroupReply
+      ? JSON.stringify(['qq-speaker', conversationId, speakerUserId, Boolean(options.forwardedContext)])
+      : conversationId;
+    const result = await this.conversationStore.runExclusive(queueKey, async () => {
       currentReplySignal()?.throwIfAborted();
+      if (options.stopRequested?.()) return { mode: 'admin-stop-preempted', messages: [] };
       if (resetPrivateHistory) {
         this.conversationStore.clear(conversationId);
         this.contextImageHistory?.delete(conversationId);
         this.logger.log(`QQ 私聊问候开启新话题，已忽略旧上下文：${conversationId}`);
       }
+      const priorHistory = options.turnSnapshot?.history ?? this.conversationStore.get(conversationId);
       const hasTopicContext = message.chattype === 'group'
         && options.topicContext
         && Array.isArray(options.topicContext.history);
@@ -3561,7 +3575,7 @@ export class QqBotService {
           ? []
           : topicHistory ?? this.historyForGroup(
             message.chattype === 'group' ? message.chatid : '',
-            this.conversationStore.get(conversationId),
+            priorHistory,
             // 主动插话沿用旁观判定的短上下文；明确 @/引用仍由 activeReply
             // 进入同一引擎，但只带最近语境，避免短答反复重传整段旧群聊。
             { passiveDecision: options.activeReply === true },
@@ -3598,7 +3612,7 @@ export class QqBotService {
         && !options.pureBotMention && !recordSummary && String(content ?? '').trim()
         && !options.imageAnalysis && (options.currentImagesOnly === true
           || (!imageBlocks.length && !historicalContextImageCandidates.length))
-        ? [this.conversationStore.get(conversationId),
+        ? [priorHistory,
           hasTopicContext ? options.topicContext.history : [], recalledHistory] : null;
       // The shared planner below will return confirmed history. Candidate
       // context must not reach generation when its decision is empty/invalid.
@@ -3611,7 +3625,7 @@ export class QqBotService {
             speakerUserId,
             imageBlocks,
             histories: [
-              this.conversationStore.get(conversationId),
+              priorHistory,
               hasTopicContext ? options.topicContext.history : [],
               recalledHistory,
             ],
@@ -3641,7 +3655,7 @@ export class QqBotService {
       const memorySummary = resetPrivateHistory
         ? ''
         : removeLinesContainingProtectedRoles(
-          this.conversationStore.getSummary?.(conversationId) ?? '',
+          options.turnSnapshot?.summary ?? this.conversationStore.getSummary?.(conversationId) ?? '',
           forbiddenHistoryRoleTerms,
         );
       const imageQuestion = buildQuestionEvidence({ message, question: options.imageQuestion ?? content }).userText;
@@ -3662,10 +3676,12 @@ export class QqBotService {
           recordContext,
           {
             artAppraisal,
+            stopRequested: options.stopRequested,
             contextHint: [quotedQuestionContext, ...history.slice(-8).map((entry) => `${entry.role}: ${entry.content}`)].filter(Boolean).join('\n'),
           },
         );
       currentReplySignal()?.throwIfAborted();
+      if (options.stopRequested?.()) return { mode: 'admin-stop-preempted', messages: [] };
       if (recordContext) {
         const results = imageAnalysis?.items ?? [];
         this.logger.log(`QQ 转发图片理解：conversation=${conversationId} received=${imageBlocks.filter(b => b.type === 'image_url').length} analyzed=${results.filter(item => !item.failed).length} failed=${results.filter(item => item.failed).length}`);
@@ -3823,6 +3839,7 @@ export class QqBotService {
             groupId: message.chattype === 'group' ? message.chatid : '', userId: message.from?.userid || '',
           }),
         });
+        if (options.stopRequested?.()) return { mode: 'admin-stop-preempted', messages: [] };
         await optionalReplyEffect(this.logger, '找视频历史', () => this.conversationStore.appendExchange(
           conversationId, buildStoredUserTurn(content, imageAnalysis, message, aliases),
           buildStoredAssistantReply(message, interactionContext, response.sourceUrl
@@ -4144,6 +4161,7 @@ export class QqBotService {
         );
       }
 
+      if (options.stopRequested?.()) return { mode: 'admin-stop-preempted', messages: [] };
       if (options.followupStale?.()) return { mode: 'superseded', messages: [] };
       if (generated.mode === 'game-knowledge') await optionalReplyEffect(this.logger, '游戏知识缓存',
         () => this.rocoKnowledge?.remember(gameKnowledge));
@@ -4170,11 +4188,6 @@ export class QqBotService {
         };
       }
       const answer = generated.answer;
-      await optionalReplyEffect(this.logger, '联想反馈', () => this.rememberAbstractAssociationFeedback(
-        conversationId,
-        generated.abstractAssociations,
-        answer,
-      ));
       this.logger.log(
         `QQ 对话回复模式：${generated.mode}`
         + `，thinking=${Boolean(generated.generationThinkingEnabled ?? generated.thinkingEnabled)}`
@@ -4201,22 +4214,6 @@ export class QqBotService {
           + ` candidate=${generated.styleSignals.attackCandidate ? 'yes' : 'no'}`
           + ` rule_route=${generated.mode === 'generated-attack' ? 'attack' : 'normal'}`,
         );
-      }
-      await optionalReplyEffect(this.logger, '对话历史', () => this.conversationStore.appendExchange(
-        conversationId,
-        buildStoredUserTurn(content, imageAnalysis, message, aliases),
-        buildStoredAssistantReply(message, interactionContext, answer),
-      ));
-      await optionalReplyEffect(this.logger, '群话题自回复', () => this.groupMemory?.recordOwnReply?.({
-          groupId: message.chattype === 'group' ? message.chatid : '',
-          topicId: options.topicContext?.topicId || null,
-          text: answer,
-          messageId: `bot:${message.chatid || conversationId}:${message.msgid || this.now()}`,
-      }));
-      if (this.backgroundSummariesEnabled(
-        message.chattype === 'group' ? message.chatid : '',
-      )) {
-        void optionalReplyEffect(this.logger, '会话摘要调度', () => this.scheduleMemorySummary(conversationId));
       }
       // 普通闲聊按完整句子拆成几条更像群友接话；代码块和列表仍保持单条，
       // 避免把结构化内容切碎。阈值保持在一整句以上，不退回碎片式发言。
@@ -4271,14 +4268,6 @@ export class QqBotService {
             semanticDeclined = semanticShas.length === 0;
           }
         }
-        const shouldAttachMeme = !semanticDeclined && (forceMeme || attachmentSha256s.length > 0
-          || sceneAliasMatches.length > 0);
-        if (!shouldAttachMeme) {
-          return {
-            mode: generated.mode,
-            messages,
-          };
-        }
         let attachedMeme;
         if (attachmentSha256s.length > 0) {
           try {
@@ -4309,7 +4298,7 @@ export class QqBotService {
         // Ordinary answers only attach a semantically matched candidate. A
         // random meme is still required for explicit banter/pure mentions,
         // while a missing contextual match simply leaves text by itself.
-        if (!attachedMeme && forceMeme) {
+        if (!attachedMeme && forceMeme && !semanticDeclined) {
           attachedMeme = await this.memeStore.pick('longtu', selectionOptions);
         }
         if (attachedMeme) {
@@ -4320,6 +4309,31 @@ export class QqBotService {
         this.logger.warn(`QQ 普通回复附图失败，文本不受影响：${error.message}`);
       }
 
+      // A follow-up or /stop can arrive during attachment selection. Only
+      // commit the exchange after that last potentially slow operation.
+      if (options.stopRequested?.()) return { mode: 'admin-stop-preempted', messages: [] };
+      if (options.followupStale?.()) return { mode: 'superseded', messages: [] };
+      await optionalReplyEffect(this.logger, '对话历史', () => this.conversationStore.appendExchange(
+        conversationId,
+        buildStoredUserTurn(content, imageAnalysis, message, aliases),
+        buildStoredAssistantReply(message, interactionContext, answer),
+      ));
+      await optionalReplyEffect(this.logger, '群话题自回复', () => this.groupMemory?.recordOwnReply?.({
+          groupId: message.chattype === 'group' ? message.chatid : '',
+          topicId: options.topicContext?.topicId || null,
+          text: answer,
+          messageId: `bot:${message.chatid || conversationId}:${message.msgid || this.now()}`,
+      }));
+      if (this.backgroundSummariesEnabled(
+        message.chattype === 'group' ? message.chatid : '',
+      )) {
+        void optionalReplyEffect(this.logger, '会话摘要调度', () => this.scheduleMemorySummary(conversationId));
+      }
+      await optionalReplyEffect(this.logger, '联想反馈', () => this.rememberAbstractAssociationFeedback(
+        conversationId,
+        generated.abstractAssociations,
+        answer,
+      ));
       return {
         mode: generated.mode,
         messages,
@@ -4695,6 +4709,10 @@ export class QqBotService {
     return { mode: 'observed', messages: [] };
   }
 
+  groupTurnSnapshot(conversationId, history = this.conversationStore.get(conversationId)) {
+    return { history, summary: this.conversationStore.getSummary?.(conversationId) ?? '' };
+  }
+
   async handleObservedMessage(payload, message, conversationContent, { allowModelWork = true } = {}) {
     const conversationId = getConversationId(message);
     const historicalContextImageCandidates = this.contextImageCandidates(conversationId);
@@ -4709,8 +4727,9 @@ export class QqBotService {
       this.logActiveDecision(payload, { reply: false, reason: 'direct-reply-pending' });
       return this.observeMessage(payload, message, { allowModelWork: false });
     }
+    const turnSnapshot = this.activeReplyDecider ? this.groupTurnSnapshot(conversationId) : undefined;
     const task = () => this.handleProactiveMessage(payload, message, conversationContent,
-      { historicalContextImageCandidates, peerBotMessage });
+      { historicalContextImageCandidates, peerBotMessage, turnSnapshot });
     if (this.usageTracker?.costControl?.enabled) {
       const outcome = await this.usageTracker.costControl.run('proactive', task);
       return outcome.ran ? outcome.value : this.observeMessage(payload, message, { allowModelWork: false });
@@ -4735,7 +4754,7 @@ export class QqBotService {
   }
 
   async handleProactiveMessage(payload, message, conversationContent,
-    { historicalContextImageCandidates, peerBotMessage }) {
+    { historicalContextImageCandidates, peerBotMessage, turnSnapshot }) {
     const conversationId = getConversationId(message);
     if (!this.activeReplyDecider) {
       return this.observeMessage(payload, message);
@@ -4827,7 +4846,7 @@ export class QqBotService {
         ? topicContext.history
         : this.historyForGroup(
           payload.groupId,
-          this.conversationStore.get(conversationId),
+          turnSnapshot.history,
           { passiveDecision: true },
         ),
       topicContext,
@@ -4839,6 +4858,7 @@ export class QqBotService {
       return this.observeMessage(payload, message);
     }
 
+    if (payload.stopRequested?.()) return { mode: 'admin-stop-preempted', messages: [] };
     this.logger.log(`QQ 主动回复已触发：${payload.groupId}/${payload.userId}`);
     const preparedImages = passiveImage?.prepared ?? await prepareImageBlocks(payload, this.logger);
     const activeReplyPriority = String(decision.reason).includes('must')
@@ -4861,6 +4881,8 @@ export class QqBotService {
         activeReplyPriority,
         directBotMention: this.isDirectHumanMentionTrigger(payload),
         contextImageCandidates: historicalContextImageCandidates,
+        stopRequested: payload.stopRequested,
+        turnSnapshot,
         topicContext,
       },
     );
@@ -5554,20 +5576,24 @@ export class QqBotService {
       this.markGroupStopRequested(payload.groupId);
     }
 
+    if (payload.messageType === 'group') {
+      const revision = this.groupStopRevision(payload.groupId);
+      payload.stopRequested = () => this.groupStopRevision(payload.groupId) !== revision;
+    }
     try {
-      const processMessage = async () => {
+      const processMessage = async (advanceGroup) => {
         markQqReplyStarted();
         if (payload.followupStale?.()) return { mode: 'superseded', messages: [] };
-        const startedAtStopRevision = payload.messageType === 'group'
-          ? this.groupStopRevision(payload.groupId)
-          : 0;
+        if (payload.stopRequested?.() && !payload.observeOnly && !preemptiveAdminStop) {
+          return { mode: 'admin-stop-preempted', messages: [] };
+        }
         const result = repeatRun
           ? await this.handleRepeatMessage(payload, repeatRun.repeat)
-          : await this.handleNormalizedMessage(payload);
+          : await this.handleNormalizedMessage(payload, advanceGroup);
         if (payload.followupStale?.()) return { mode: 'superseded', messages: [] };
         if (payload.messageType === 'group'
           && result?.messages?.length > 0
-          && this.groupStopRevision(payload.groupId) !== startedAtStopRevision) {
+          && payload.stopRequested?.()) {
           this.logger.log(
             `QQ 超管终止抢占了尚未发出的 Bot 回复：${payload.groupId}/${payload.userId}`,
           );
@@ -5713,12 +5739,13 @@ export class QqBotService {
 
   }
 
-  async handleNormalizedMessage(payload) {
+  async handleNormalizedMessage(payload, advanceGroup) {
     const webLearning = parseWebMemeLearningRequest(stripBotMention(payload.text));
     if (webLearning && !this.isPeerBotMessage(payload)) {
       if (payload.messageType === 'group' && !this.isDirectHumanEngagementTrigger(payload)) {
         return { mode: 'observed', messages: [] };
       }
+      advanceGroup?.();
       const text = webLearning.error || await this.webMemeLearning.learn(webLearning.term, {
         chatType: payload.messageType, groupId: payload.groupId, userId: payload.userId, messageId: payload.messageId,
       });
@@ -5813,6 +5840,7 @@ export class QqBotService {
         return { mode: 'media-excluded', messages: [] };
       }
       if (!this.mediaResolver?.enabled) return { mode: 'media-disabled', messages: [] };
+      advanceGroup?.();
       try {
         const recovered = await this.mediaResolver.recoverBilibiliCard(payload.bilibiliCard, this.chatClient);
         supportedCandidates = [recovered];
@@ -5840,6 +5868,7 @@ export class QqBotService {
       ? buildVideoLearningLinkRequest({ text: payload.text, candidates: directLearningCandidates })
       : null;
     // The wording decides; a share or an unrelated question keeps the normal path.
+    if (directLearningCandidate && payload.mediaShare) advanceGroup?.();
     const directLearningRequest = directLearningCandidate
       && await this.replyTurnPlanner?.wantsVideoLearning?.({
         text: payload.text,
@@ -5860,14 +5889,17 @@ export class QqBotService {
       if (!this.mediaResolver?.enabled) {
         return { mode: 'media-disabled', messages: [] };
       }
+      advanceGroup?.();
       const startedAt = Date.now();
       // A QQ share card can contain several platform URLs (抖音's multi-video
       // share is represented this way rather than as one provider response).
       // Resolve all supported URLs before choosing the legacy single-video path;
       // otherwise the old `[0]` selection silently drops every later video.
+      let priorResult;
       if (supportedCandidates.length > 1) {
-        const multiResults = [];
-        for (const multiCandidate of supportedCandidates.slice(0, 4)) {
+        // The resolver bounds actual downloads. Promise.all preserves card
+        // order even when a cached item finishes before a cold one.
+        const multiResults = await Promise.all(supportedCandidates.slice(0, 4).map(async multiCandidate => {
           const multiStartedAt = Date.now();
           try {
             const multiResolved = await this.mediaResolver.resolve(multiCandidate, mediaResolveOptions);
@@ -5881,11 +5913,13 @@ export class QqBotService {
               downloadBytes: multiResolved.downloadBytes,
               outputBytes: multiResolved.outputBytes,
             });
-            multiResults.push({ candidate: multiCandidate, resolved: multiResolved });
+            return { candidate: multiCandidate, resolved: multiResolved };
           } catch (multiError) {
             this.logger.warn(`多视频分享中的一条解析失败：provider=${multiCandidate.provider} error=${multiError.message}`);
+            return { candidate: multiCandidate, error: multiError };
           }
-        }
+        }));
+        priorResult = multiResults.find(item => item.resolved) ?? multiResults[0];
         const multiVideos = multiResults.flatMap(({ candidate: multiCandidate, resolved: multiResolved }) => {
           if (!multiResolved?.url) return [];
           return [{
@@ -5919,7 +5953,7 @@ export class QqBotService {
           return { mode: 'media', messages: multiVideos };
         }
       }
-      const candidate = supportedCandidates[0];
+      const candidate = priorResult?.candidate ?? supportedCandidates[0];
       let candidateSummary = 'invalid-url';
       try {
         const parsedCandidate = new URL(candidate.url);
@@ -5928,20 +5962,20 @@ export class QqBotService {
       } catch { /* normalized candidates should already be valid */ }
       this.logger.info(`媒体解析开始：group=${payload.groupId || ''} provider=${candidate.provider} source=${candidateSummary}`);
       try {
-        const resolved = await this.mediaResolver.resolve(candidate, mediaResolveOptions);
-        const sourceUrlHash = createHash('sha256')
-          .update(candidate.url)
-          .digest('hex');
-        this.mediaUsageTracker?.record({
-          groupId: payload.messageType === 'group' ? payload.groupId : '',
-          userId: payload.userId,
-          provider: candidate.provider,
-          operation: 'resolve',
-          sourceUrlHash,
-          durationMs: Date.now() - startedAt,
-          downloadBytes: resolved.downloadBytes,
-          outputBytes: resolved.outputBytes,
-        });
+        if (priorResult?.error) throw priorResult.error;
+        const resolved = priorResult ? priorResult.resolved : await this.mediaResolver.resolve(candidate, mediaResolveOptions);
+        if (!priorResult) {
+          this.mediaUsageTracker?.record({
+            groupId: payload.messageType === 'group' ? payload.groupId : '',
+            userId: payload.userId,
+            provider: candidate.provider,
+            operation: 'resolve',
+            sourceUrlHash: createHash('sha256').update(candidate.url).digest('hex'),
+            durationMs: Date.now() - startedAt,
+            downloadBytes: resolved.downloadBytes,
+            outputBytes: resolved.outputBytes,
+          });
+        }
         const partLog = resolved.page ? ` page=${resolved.page} cid=${resolved.cid || ''}` : '';
         this.logger.info(`媒体解析完成：group=${payload.groupId || ''} provider=${candidate.provider} extractor=${resolved.extractor || ''} quality=${resolved.quality || 0}${partLog} title=${String(resolved.title || '').slice(0, 120)} videos=${resolved.mediaItems?.length || 1} images=${resolved.images?.length || 0} output_bytes=${resolved.outputBytes || 0} media_duration_s=${resolved.duration || 0} duration_ms=${Date.now() - startedAt}`);
         if (resolved.contentKind === 'gallery'
@@ -6132,7 +6166,10 @@ export class QqBotService {
       }
     }
     if (payload.observeOnly) {
-      return this.handleObservedMessage(payload, message, conversationContent, { allowModelWork: !yieldObservation });
+      // Record the incoming context synchronously before the next admission.
+      const observed = this.handleObservedMessage(payload, message, conversationContent, { allowModelWork: !yieldObservation });
+      if (!peerBotMessage) advanceGroup?.();
+      return observed;
     }
 
     const managementCommand = parseLongtuManagementCommand(payload.text);
@@ -6171,8 +6208,14 @@ export class QqBotService {
       return this.replyLongtu('文字请求', message);
     }
 
+    const parallelGroupReply = payload.messageType === 'group' && !peerBotMessage;
+    const turnSnapshot = parallelGroupReply ? this.groupTurnSnapshot(conversationId, history) : undefined;
+    const contextImageCandidates = parallelGroupReply ? this.contextImageCandidates(conversationId) : undefined;
+    const priorImages = this.pruneContextImageHistory(conversationId);
+    if (parallelGroupReply) advanceGroup?.();
     const preparedImages = await prepareImageBlocks(payload, this.logger);
     currentReplySignal()?.throwIfAborted();
+    if (payload.stopRequested?.()) return { mode: 'admin-stop-preempted', messages: [] };
     let recall = !message.quote
       ? payload.recentGroupContext : { messages: [], images: [] };
     // Official adapters may have no history API. Also guard against an older
@@ -6180,7 +6223,7 @@ export class QqBotService {
     // still has the asker's preceding upload.
     if (preparedImages.blocks.length === 0 && !message.quote
       && !payload.observeOnly) {
-      const own = this.pruneContextImageHistory(conversationId).filter(e => e.senderUserId === payload.userId
+      const own = priorImages.filter(e => e.senderUserId === payload.userId
         && this.now() - e.createdAt <= 120_000);
       const latest = own.at(-1);
       const alreadyOwn = recall.images.some(i => recall.messages.some(r => r.messageId === i.messageId && r.userId === payload.userId));
@@ -6193,11 +6236,11 @@ export class QqBotService {
           { messageId: id, userId: payload.userId, senderName: payload.senderName, text: latest.summary || '[图片]' }],
         images: [...images, ...recall.images].slice(0, MAX_RECENT_CONTEXT_IMAGES) };
       }
-      const other = this.pruneContextImageHistory(conversationId).findLast(e => e.senderUserId
+      const other = priorImages.findLast(e => e.senderUserId
         && e.senderUserId !== payload.userId && this.now() - e.createdAt <= 120_000);
       if (other && !recall.images.some(i => recall.messages.some(r => r.messageId === i.messageId && r.userId !== payload.userId))) {
         const id = `local-image:${other.messageId || other.id}`;
-        const group = other.messageId ? this.pruneContextImageHistory(conversationId)
+        const group = other.messageId ? priorImages
           .filter(e => e.senderUserId === other.senderUserId && e.messageId === other.messageId) : [other];
         const images = group.map(e => ({ messageId: id, base64: e.block.image_url.url.split(',')[1] }));
         recall = { ...recall, messages: [...recall.messages,
@@ -6233,6 +6276,10 @@ export class QqBotService {
         forwardedContext: [payload.forwardedText, payload.quotedForwardedText].filter(Boolean).join('\n'),
         longtuAliases,
         followupStale: payload.followupStale,
+        stopRequested: payload.stopRequested,
+        parallelGroupReply,
+        turnSnapshot,
+        contextImageCandidates,
         pureBotMention: payload.pureBotMention,
         directBotMention: this.isDirectHumanMentionTrigger(payload),
         recentGroupContext: recall,

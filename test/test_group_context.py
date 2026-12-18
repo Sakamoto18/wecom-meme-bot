@@ -1,6 +1,7 @@
 import asyncio
 import ast
 import importlib.util
+import time
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -74,6 +75,65 @@ class GroupContextTests(unittest.IsolatedAsyncioTestCase):
         bounded, loader = await self.fetch([row('many', user='asker', images=20)])
         self.assertEqual(len(bounded['images']), module.MAX_CONTEXT_IMAGES)
         self.assertEqual(loader.await_count, module.MAX_CONTEXT_IMAGES)
+
+    async def cached_contexts(self, rows, cache):
+        from astrbot_plugin_longtu_bridge import adapter_group_context
+        legacy = await self.fetch(rows, image_cache=cache)
+        event = SimpleNamespace(get_group_id=lambda: '123', get_self_id=lambda: 'bot',
+            get_sender_id=lambda: 'asker', message_obj=SimpleNamespace(message_id='current'))
+        transport = SimpleNamespace(available=True, capabilities=SimpleNamespace(history=True),
+            history=AsyncMock(return_value={'messages': rows}))
+        loader = AsyncMock(return_value='aW1hZ2U=')
+        with patch.object(adapter_group_context.time, 'time', return_value=1000):
+            modern = await adapter_group_context.fetch_recent_group_context(
+                event, loader, transport=transport, image_cache=cache)
+        return legacy, (modern, loader)
+
+    async def test_complete_cached_sources_keep_history_order_repetitions_and_budget(self):
+        rows = [row('own', user='asker', images=3), row('other', images=7)]
+        cache = {'group:123': [
+            dict(message_id='own', user_id='asker', bot_user_id='bot', complete=True,
+                 created_at=time.monotonic(), images=['YQ==', 'Yg==', 'YQ==']),
+            dict(message_id='other', user_id='100', bot_user_id='bot', complete=True,
+                 created_at=time.monotonic(), images=['Yw=='] * 7),
+        ]}
+        for context, loader in await self.cached_contexts(rows, cache):
+            loader.assert_not_awaited()
+            self.assertEqual([i['message_id'] for i in context['images']], ['own'] * 3 + ['other'] * 5)
+            self.assertEqual([i['base64'] for i in context['images']], ['YQ==', 'Yg==', 'YQ=='] + ['Yw=='] * 5)
+            self.assertEqual([m['sender_name'] for m in context['messages']], ['群友甲', '群友甲'])
+
+    async def test_cached_source_requires_matching_scope_age_and_all_images(self):
+        rows = [row('own', user='asker', images=2)]
+        entry = dict(message_id='own', user_id='asker', bot_user_id='bot', complete=True,
+                     created_at=time.monotonic(), images=['YQ==', 'Yg=='])
+        for change in [dict(group='999'), dict(message_id='wrong'), dict(user_id='other'),
+                       dict(bot_user_id='other'), dict(created_at=time.monotonic() - 121),
+                       dict(complete=False), dict(images=['YQ==']), dict(images=['', 'Yg=='])]:
+            with self.subTest(change=change):
+                cache = {'group:' + change.get('group', '123'): [{**entry, **change}]}
+                for context, loader in await self.cached_contexts(rows, cache):
+                    self.assertEqual(loader.await_count, 2)
+                    self.assertEqual([i['base64'] for i in context['images']], ['aW1hZ2U='] * 2)
+
+    async def test_cache_hit_and_network_miss_share_one_byte_budget(self):
+        rows = [row('own', user='asker', images=1), row('other', images=1)]
+        encoded = 'A' * module.MAX_IMAGE_CHARACTERS
+        cache = {'group:123': [dict(message_id='own', user_id='asker', bot_user_id='bot',
+                                     created_at=time.monotonic(), complete=True, images=[encoded])]}
+        for context, loader in await self.cached_contexts(rows, cache):
+            self.assertEqual([i['message_id'] for i in context['images']], ['own'])
+            self.assertEqual(loader.await_count, 1)
+
+    async def test_cached_thumbnail_cannot_replace_declared_original(self):
+        rows = [row('own', user='asker', images=1)]
+        cache = {'group:123': [dict(message_id='own', user_id='asker', bot_user_id='bot',
+                                     created_at=time.monotonic(), complete=True, images=['YQ=='])]}
+        for size, downloads in [('1', 0), ('2', 1)]:
+            rows[0]['message'][1]['data']['file_size'] = size
+            for context, loader in await self.cached_contexts(rows, cache):
+                self.assertEqual(loader.await_count, downloads)
+                self.assertEqual(context['images'][0]['base64'], 'aW1hZ2U=' if downloads else 'YQ==')
 
     async def test_candidates_are_available_without_keyword_gates(self):
         for text, expected in [('你怎么看', 1), ('解释一下', 1), ('明天天气如何', 1), ('烧鸡', 1)]:

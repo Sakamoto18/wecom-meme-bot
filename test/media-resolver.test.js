@@ -74,10 +74,12 @@ test('三个群不同链接有界并发，同链接合并，已有缓存不等�
 test('三个群共用一次失败解析后，下次分享重新抓取，不缓存失败', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'media-retry-'));
   const finish = Promise.withResolvers();
+  const started = Promise.withResolvers();
   let calls = 0;
   const resolver = new MediaResolver({ logger: quietLogger, enabled: true, cacheDirectory: directory,
     providerResolver: async () => {
       calls++;
+      started.resolve();
       await finish.promise;
       if (calls === 1) throw new Error('provider timeout');
       return { sourceId: '123', contentKind: 'gallery', images: ['https://cdn.example/ok.jpg'] };
@@ -86,13 +88,9 @@ test('三个群共用一次失败解析后，下次分享重新抓取，不缓�
   try {
     const candidate = { url: 'https://www.douyin.com/note/123', provider: 'douyin' };
     // Let all three callers join the first task before simulating its failure.
-    const originalCleanup = resolver.cleanupExpired.bind(resolver);
-    const joined = Promise.withResolvers();
-    let arrivals = 0;
-    resolver.cleanupExpired = async () => { await originalCleanup(); if (++arrivals === 3) joined.resolve(); };
     const pending = Promise.allSettled([1, 2, 3].map(() => resolver.resolve(candidate)));
-    await joined.promise;
-    await new Promise(resolve => setImmediate(resolve));
+    await started.promise;
+    assert.equal(resolver.inflight.size, 1);
     finish.resolve();
     assert.ok((await pending).every(r => r.status === 'rejected'));
     assert.equal(calls, 1);
@@ -105,6 +103,95 @@ test('三个群共用一次失败解析后，下次分享重新抓取，不缓�
     resolver.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('缓存命中不扫描磁盘，笔记规范链接保留签名隔离且不改写传给 Provider 的原始链接', async t => {
+  const cacheDirectory = await mkdtemp(path.join(os.tmpdir(), 'media-key-'));
+  const urls = [];
+  const resolver = new MediaResolver({ logger: quietLogger, enabled: true, cacheDirectory,
+    providerResolver: async ({ url }) => {
+      urls.push(url);
+      return { images: [`https://cdn.example/${urls.length}.jpg`] };
+    },
+  });
+  t.after(async () => { resolver.close(); await rm(cacheDirectory, { recursive: true, force: true }); });
+  await resolver.cacheReady;
+  const cleanup = t.mock.method(resolver, 'cleanupExpired', async () => {});
+  const resolve = url => resolver.resolve({ provider: 'xiaohongshu', url });
+  const original = 'https://www.xiaohongshu.com/discovery/item/abc123?xsec_token=a%2Bb%3D&share_source=qq';
+  const first = await resolve(original);
+  const canonical = 'https://www.xiaohongshu.com/explore/abc123?xsec_token=a%2Bb%3D';
+  const hits = await Promise.all(Array.from({ length: 50 }, () => resolve(canonical)));
+  assert.ok(hits.every(hit => hit === first));
+  assert.equal(cleanup.mock.callCount(), 0);
+  const other = canonical.replace('a%2Bb', 'a%2Bc');
+  assert.notStrictEqual(await resolve(other), first);
+  assert.deepEqual(urls, [original, other]);
+});
+
+test('不同抖音短链均先核验身份，再共用同一作品的转码，新增别名不延长作品有效期', async t => {
+  const cacheDirectory = await mkdtemp(path.join(os.tmpdir(), 'media-identity-'));
+  let now = Date.now(), conversions = 0;
+  const urls = [];
+  const gate = Promise.withResolvers();
+  const both = Promise.withResolvers();
+  t.mock.method(Date, 'now', () => now);
+  const resolver = new MediaResolver({ logger: quietLogger, enabled: true, cacheDirectory,
+    cacheTtlMs: 600_000, maxConcurrent: 2,
+    providerResolver: async ({ url }) => {
+      urls.push(url);
+      if (urls.length === 2) both.resolve();
+      const id = url.includes('/different/') ? '999' : '123';
+      return { sourceId: id, contentKind: 'gallery', images: [`https://cdn.example/${id}.jpg`] };
+    },
+  });
+  t.after(async () => { gate.resolve(); resolver.close(); await rm(cacheDirectory, { recursive: true, force: true }); });
+  t.mock.method(resolver, 'prepareAnimatedGalleryImages', async (_provided, images) => {
+    conversions++;
+    await gate.promise;
+    return images;
+  });
+  const resolve = url => resolver.resolve({ provider: 'douyin', url });
+  const a = resolve('https://v.douyin.com/one/');
+  const b = resolve('https://v.douyin.com/two/');
+  await both.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(conversions, 1);
+  gate.resolve();
+  const first = await a;
+  assert.strictEqual(await b, first);
+  assert.equal(resolver.verifiedInflight.size, 0);
+  assert.strictEqual(await resolve('https://www.douyin.com/note/123'), first);
+  assert.equal(urls.length, 2);
+  // The query alone cannot let an unverified opaque redirect bypass its own lookup.
+  assert.equal((await resolve('https://v.douyin.com/different/?modal_id=123')).sourceId, '999');
+  now += 590_000;
+  assert.strictEqual(await resolve('https://v.douyin.com/three/'), first);
+  assert.equal(urls.length, 4);
+  assert.equal(conversions, 2);
+  now += 10_001;
+  assert.notStrictEqual(await resolve('https://v.douyin.com/three/'), first);
+  assert.equal(urls.length, 5);
+  assert.equal(conversions, 3);
+});
+
+test('缓存不会返回已经失效的本地视频代理', async t => {
+  const cacheDirectory = await mkdtemp(path.join(os.tmpdir(), 'media-proxy-'));
+  let calls = 0;
+  const resolver = new MediaResolver({ logger: quietLogger, enabled: true, cacheDirectory,
+    providerResolver: async () => {
+      calls++;
+      return { sourceId: '123', contentKind: 'video', mediaUrl: 'https://cdn.example/123.mp4', size: 1024 };
+    },
+  });
+  t.after(async () => { resolver.close(); await rm(cacheDirectory, { recursive: true, force: true }); });
+  t.mock.method(resolver, 'registerRemoteMedia', item => resolver.registerMedia(item));
+  const share = () => resolver.resolve({ provider: 'douyin', url: 'https://www.douyin.com/video/123' });
+  const first = await share();
+  assert.strictEqual(await share(), first);
+  resolver.mediaFiles.delete(first.mediaId);
+  assert.notEqual((await share()).mediaId, first.mediaId);
+  assert.equal(calls, 2);
 });
 
 test('B站 QQ 小程序播放器地址转换为 yt-dlp 支持的视频页', () => {

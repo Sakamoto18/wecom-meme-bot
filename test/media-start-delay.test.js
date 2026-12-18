@@ -99,6 +99,74 @@ test('其他群已开始抓取相同链接时直接共用，不额外等待 2 �
   assert.deepEqual(sleeps.calls.map(row => row.ms), [2000]);
 });
 
+test('同一作品在冷抓取等待期即可合并，官方请求可立即启动同一任务', { timeout: 2000 }, async t => {
+  const requests = [];
+  const { resolver, sleeps } = await setup(t, {
+    ...qqMediaStartDelayOptions({}),
+    providerResolver: async ({ url }) => { requests.push(url); return gallery('123'); },
+  });
+  const link = { ...candidate('123'), url: 'https://www.douyin.com/note/123/?share_source=qq' };
+  const first = resolver.resolve(link);
+  const second = resolver.resolve(candidate('123'));
+  assert.deepEqual(sleeps.calls.map(x => x.ms), [2000]);
+  assert.equal(resolver.active, 0);
+  assert.equal(requests.length, 0);
+  // Do not release the timer. Official QQ may start the work immediately.
+  const official = await resolver.resolve(candidate('123'), { skipStartDelay: true });
+  assert.strictEqual(await first, official);
+  assert.strictEqual(await second, official);
+  assert.deepEqual(requests, [link.url]);
+  assert.equal(resolver.inflight.size, 0);
+});
+
+test('短链已确认作品并开始转码时，直链立即共用，不排队或增加 2 秒等待', { timeout: 2000 }, async t => {
+  let calls = 0;
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { resolver, sleeps } = await setup(t, {
+    ...qqMediaStartDelayOptions({}), maxConcurrent: 1,
+    providerResolver: async () => { calls++; return gallery('123'); },
+  });
+  t.mock.method(resolver, 'prepareAnimatedGalleryImages', async (_provided, images) => {
+    started.resolve();
+    await finish.promise;
+    return images;
+  });
+  const short = resolver.resolve({ provider: 'douyin', url: 'https://v.douyin.com/abc/' });
+  await sleeps.reached(1);
+  sleeps.calls[0].resolve();
+  await started.promise;
+  const direct = resolver.resolve(candidate('123'));
+  finish.resolve();
+  assert.deepEqual(sleeps.calls.map(x => x.ms), [2000]);
+  assert.equal(resolver.waiters.length, 0);
+  assert.strictEqual(await short, await direct);
+  assert.equal(calls, 1);
+});
+
+test('三群冷抓取同一短链只计一次 2 秒，失败后重试重新等待', { timeout: 2000 }, async t => {
+  let calls = 0;
+  const { resolver, sleeps } = await setup(t, {
+    ...qqMediaStartDelayOptions({}),
+    providerResolver: async () => {
+      if (++calls === 1) throw Error('temporary failure');
+      return gallery('123');
+    },
+  });
+  const share = suffix => resolver.resolve({ provider: 'douyin', url: 'https://v.douyin.com/aBC/' + suffix });
+  const first = Promise.allSettled([share('?share_source=qq'), share('?utm_source=chat'), share('')]);
+  assert.deepEqual(sleeps.calls.map(x => x.ms), [2000]);
+  sleeps.calls[0].resolve();
+  assert.ok((await first).every(x => x.status === 'rejected'));
+  assert.equal(calls, 1);
+  const retry = share('');
+  assert.deepEqual(sleeps.calls.map(x => x.ms), [2000, 2000]);
+  sleeps.calls[1].resolve();
+  const result = await retry;
+  assert.strictEqual(await share('?share_source=other'), result);
+  assert.equal(calls, 2);
+});
+
 test('三群冷缓存独立打散，最短延迟先抓，另外两群分别共用任务和命中缓存', { timeout: 2000 }, async t => {
   const samples = [0.9, 0, 0.4];
   const started = Promise.withResolvers();

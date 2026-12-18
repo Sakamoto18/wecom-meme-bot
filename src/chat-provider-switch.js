@@ -55,7 +55,42 @@ export function httpIneligibilityReason(history, input, options = {}) {
     ? '' : 'message-capability';
 }
 
+// The first entry owns the slot. Wait here, before accounting or starting the
+// per-image HTTP timeout, so a batch cannot occupy both Go adapter slots.
+function acquireMultiImage(queue, signal, deadlineAt) {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    let timer;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    };
+    const cancel = error => {
+      cleanup();
+      queue.delete(start);
+      reject(error);
+    };
+    const abort = () => cancel(signal.reason);
+    const start = () => {
+      cleanup();
+      resolve(() => {
+        queue.delete(start);
+        queue.values().next().value?.();
+      });
+    };
+    queue.add(start);
+    if (queue.size === 1) return start();
+    signal?.addEventListener('abort', abort, { once: true });
+    const remaining = Number(deadlineAt) - Date.now();
+    if (deadlineAt > 0 && remaining <= 2_147_483_647) {
+      timer = setTimeout(() => cancel(new ChatProviderError('多图识别等待超时')), remaining);
+    }
+  });
+}
+
 export class SwitchableChatClient {
+  #multiImageQueue = new Set();
+
   constructor({ official, trial, httpTrial, routeFile = '', systemPrompt, logger = console }) {
     Object.assign(this, { official, trial, httpTrial, routeFile, systemPrompt, logger });
     this.logger = safeLogger(logger);
@@ -73,9 +108,10 @@ export class SwitchableChatClient {
       return ['commandcode-trial', 'commandcode-http-trial'].includes(value.mode) && approved ? value.mode : 'official';
     } catch { return 'official'; }
   }
-  async complete(history, input, options = {}) {
+  async complete(history, input, { qqMultiImage, ...options } = {}) {
     await waitForReplyPriority();
-    currentReplySignal()?.throwIfAborted();
+    const signal = currentReplySignal();
+    signal?.throwIfAborted();
     options = budgetQqCall(options);
     if (this.route === 'commandcode-http-trial') {
       const source = /^[a-z0-9_-]{1,80}$/i.test(options.usageSource || '') ? options.usageSource : 'unspecified';
@@ -89,14 +125,22 @@ export class SwitchableChatClient {
         this.logger.log?.(`[chat-provider] official source=${source} reason=${bypass}; at=${new Date().toISOString()}`);
         return this.official.complete(history, input, options);
       }
+      const release = qqMultiImage === true && source === 'image-understanding'
+        ? await acquireMultiImage(this.#multiImageQueue, signal, options.deadlineAt) : undefined;
       const started = Date.now();
       const deadlineAt = Math.min(Number(options.deadlineAt) || Infinity, started + Number(options.timeoutMs ?? 60_000));
       const available = deadlineAt - started;
       let toolExecuted = false, callerHookFailed = false;
       try {
-        // Give Go the caller's full budget. The adapter owns concurrency and
-        // queues recovery requests too; another in-flight request is not a
-        // reason to send this one straight to official.
+        signal?.throwIfAborted();
+        if (available <= 0) throw new ChatProviderError('大模型请求已过截止时间');
+        // A previous image may have triggered an account cooldown while we
+        // waited. Recheck the route without holding the slot for official.
+        if (release && (started < this.httpCooldownUntil || this.route !== 'commandcode-http-trial')) {
+          return this.complete(history, input, { ...options, qqMultiImage, deadlineAt, timeoutMs: available });
+        }
+        // The adapter owns overall concurrency and queues recovery requests
+        // too. Contention alone never authorizes an official retry.
         const answer = await this.httpTrial.complete(history, input, { ...options, deadlineAt,
           timeoutMs: available,
           onBeforeUpstreamRequest: async info => {
@@ -114,7 +158,7 @@ export class SwitchableChatClient {
         }
         return answer;
       } catch (error) {
-        currentReplySignal()?.throwIfAborted();
+        signal?.throwIfAborted();
         if (callerHookFailed || !(error instanceof ChatProviderError)) throw error;
         // Resume from the failed HTTP turn, preserving completed tools and
         // remaining budgets. Never replay a turn when no continuation exists.
@@ -126,7 +170,7 @@ export class SwitchableChatClient {
         this.logger.warn?.(`[chat-provider] Go request failed (${error.code || error.status || 'transport'}); official fallback; source=${source}; limit=${error.limitKind || 'none'}; cooldown=${Math.ceil(cooldownMs / 1000)}s; at=${new Date().toISOString()}`);
         return this.official.complete(history, input, { ...options, deadlineAt, timeoutMs: remaining,
           ...(continuation ? { [CHAT_CONTINUATION]: continuation } : {}) });
-      }
+      } finally { release?.(); }
     }
     if (this.route !== 'commandcode-trial' || !cliEligible(history, input,
       { ...options, systemPrompt: options.systemPrompt ?? this.systemPrompt })) return this.official.complete(history, input, options);

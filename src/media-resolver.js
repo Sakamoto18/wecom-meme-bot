@@ -81,6 +81,9 @@ function providerName(candidate) {
 function douyinWorkId(value) {
   let url;
   try { url = new URL(String(value || '')); } catch { return ''; }
+  // An opaque redirect has to be resolved first. Its query string is not
+  // proof that it points at a particular work.
+  if (!/(^|\.)(?:douyin|iesdouyin)\.com$/u.test(url.hostname) || url.hostname === 'v.douyin.com') return '';
   const match = url.pathname.match(/\/(?:note|video)\/(\d+)(?:\/|$)/u);
   if (match) return match[1];
   const modalId = url.searchParams.get('modal_id') || '';
@@ -98,6 +101,43 @@ function douyinPathKind(value) {
 function mediaCacheKey(provider, source, sourceId = '') {
   const suffix = sourceId ? `work:${sourceId}` : `source:${source}`;
   return `media:${MEDIA_CACHE_SCHEMA}:${provider}:${suffix}`;
+}
+
+const SHARE_TRACKING_PARAMS = new Set(['share_source', 'share_medium', 'share_from', 'share_session_id',
+  'vd_source', 'spm_id_from', 'utm_source', 'utm_medium', 'utm_campaign']);
+
+// Normalize lookup keys only. Providers still receive the original URL with
+// all tokens, signatures and query ordering intact. Never infer the target of
+// an opaque short URL from a title, cover or another link's redirect.
+function shareCacheSource(provider, source, requestedId) {
+  const url = URL.parse(source);
+  if (!url || url.username || url.password || url.port) return source;
+  const host = url.hostname;
+  const douyin = provider === 'douyin' && /(^|\.)(?:douyin|iesdouyin)\.com$/u.test(host);
+  const xhs = provider === 'xiaohongshu' && /(^|\.)(?:xiaohongshu\.com|xhslink\.(?:com|cn))$/u.test(host);
+  const bili = provider === 'bilibili' && ['b23.tv', 'bili2233.cn'].includes(host);
+  if (!douyin && !xhs && !bili) return source;
+  if (douyin && requestedId && douyinPathKind(source)) {
+    const kind = douyinPathKind(source) === 'video' ? 'video' : 'note';
+    return `https://www.douyin.com/${kind}/${requestedId}`;
+  }
+  if (xhs && ['xiaohongshu.com', 'www.xiaohongshu.com'].includes(host)) {
+    const id = url.pathname.match(/^\/(?:explore|discovery\/item|search_result)\/([a-zA-Z0-9]+)\/?$/u)?.[1];
+    if (id) { url.hostname = 'www.xiaohongshu.com'; url.pathname = `/explore/${id}`; }
+  }
+  // Avoid URLSearchParams re-encoding unrelated signature fields.
+  url.search = url.search.slice(1).split('&')
+    .filter(pair => !SHARE_TRACKING_PARAMS.has(pair.split('=', 1)[0])).join('&');
+  return url.href;
+}
+
+function bilibiliAliases(value) {
+  if (!value?.cid || !Number.isSafeInteger(value.page) || value.page <= 0) return [];
+  const ids = [];
+  if (/^BV[0-9A-Za-z]{10,}$/u.test(value.bvid)) ids.push(value.bvid);
+  if (Number.isSafeInteger(value.aid) && value.aid > 0) ids.push(`av${value.aid}`);
+  const part = value.page > 1 ? `?p=${value.page}` : '';
+  return ids.map(id => mediaCacheKey('bilibili', `https://www.bilibili.com/video/${id}${part}`));
 }
 
 function validateDouyinCachedValue(value, source, requestedId = '') {
@@ -505,10 +545,14 @@ export class MediaResolver {
     this.cache = new Map();
     this.mediaFiles = new Map();
     this.inflight = new Map();
+    this.verifiedInflight = new Map();
     this.active = 0;
     this.waiters = [];
-    mkdir(this.cacheDirectory, { recursive: true })
-      .then(() => this.cleanupExpired())
+    this.cacheReady = mkdir(this.cacheDirectory, { recursive: true }).catch(error => {
+      // Direct URLs, static galleries and streaming still work without disk.
+      this.logger.warn?.(`媒体缓存目录不可用：${error.message}`);
+    });
+    this.cacheReady.then(() => this.cleanupExpired())
       .catch(() => {});
     const cleanupIntervalMs = Math.max(30_000, Math.min(this.cacheTtlMs || 60_000, 60_000));
     this.cleanupTimer = setInterval(() => {
@@ -550,18 +594,22 @@ export class MediaResolver {
 
   async cleanupExpired() {
     const now = Date.now();
+    for (const [key, item] of this.cache) {
+      if (item.expiresAt <= now) this.cache.delete(key);
+    }
     for (const [id, item] of this.mediaFiles) {
       if (item.expiresAt > now) continue;
       this.mediaFiles.delete(id);
       if (item.filePath) await unlink(item.filePath).catch(() => {});
     }
+    const protectedPaths = new Set([...this.mediaFiles.values()].map(item => item.filePath).filter(Boolean));
     const entries = await readdir(this.cacheDirectory).catch(() => []);
     const files = [];
     for (const entry of entries) {
       const filePath = path.join(this.cacheDirectory, entry);
       const info = await stat(filePath).catch(() => null);
       if (!info?.isFile()) continue;
-      if (now - info.mtimeMs > this.cacheTtlMs) {
+      if (now - info.mtimeMs > this.cacheTtlMs && !protectedPaths.has(filePath)) {
         await unlink(filePath).catch(() => {});
       } else {
         files.push({ filePath, size: info.size, mtimeMs: info.mtimeMs });
@@ -569,11 +617,6 @@ export class MediaResolver {
     }
     if (this.maxCacheBytes > 0) {
       let totalBytes = files.reduce((sum, item) => sum + item.size, 0);
-      const protectedPaths = new Set(
-        [...this.mediaFiles.values()]
-          .filter((item) => item.expiresAt > now)
-          .map((item) => item.filePath),
-      );
       for (const item of files.sort((left, right) => left.mtimeMs - right.mtimeMs)) {
         if (totalBytes <= this.maxCacheBytes) break;
         if (protectedPaths.has(item.filePath)) continue;
@@ -779,18 +822,23 @@ export class MediaResolver {
     if (!sourceUrl) throw new Error('媒体地址为空');
     const provider = providerName(candidate);
     const requestedId = provider === 'douyin' ? douyinWorkId(sourceUrl) : '';
-    const sourceCacheKey = mediaCacheKey(provider, sourceUrl);
+    const sourceCacheKey = mediaCacheKey(provider, shareCacheSource(provider, sourceUrl, requestedId));
     const workCacheKey = requestedId ? mediaCacheKey(provider, '', requestedId) : '';
     const lookupKeys = [workCacheKey, sourceCacheKey].filter(Boolean);
-    await this.cleanupExpired();
-    const readCached = () => {
-      for (const cacheKey of lookupKeys) {
+    // Directory sweeping runs at startup and on the cleanup timer. Checking
+    // an individual cached result must not stat every file in the directory.
+    let expiresBy = Infinity;
+    const readCached = (keys = lookupKeys, matches = () => true) => {
+      for (const cacheKey of keys) {
         const cached = this.cache.get(cacheKey);
         if (!cached) continue;
-        if (cached.expiresAt <= Date.now()) {
+        const now = Date.now();
+        if (cached.expiresAt <= now || !cached.value || [cached.value, ...(cached.value.mediaItems ?? [])]
+          .some(item => item.mediaId && !(this.mediaFiles.get(item.mediaId)?.expiresAt > now))) {
           this.cache.delete(cacheKey);
           continue;
         }
+        if (!matches(cached.value)) continue;
         const invalidReason = provider === 'douyin'
           ? validateDouyinCachedValue(cached.value, sourceUrl, requestedId) : '';
         if (invalidReason) {
@@ -801,26 +849,59 @@ export class MediaResolver {
         this.logger.info?.(`媒体解析缓存命中：provider=${provider}`
           + ` sourceId=${cached.value?.sourceId || 'unknown'}`
           + ` contentKind=${cached.value?.contentKind || 'unknown'}`);
+        expiresBy = cached.expiresAt;
         return cached.value;
       }
       return null;
     };
-    const cached = readCached();
+    // A verified short link may already be preparing this exact work.
+    // Only a typed direct URL can join without another redirect lookup.
+    const requestedKind = requestedId && douyinPathKind(sourceUrl);
+    const readyWork = () => readCached() || (requestedKind
+      && this.verifiedInflight.get(`${workCacheKey}:${requestedKind}`));
+    const cached = readyWork();
     if (cached) return cached;
-    if (!skipStartDelay && this.startDelayMaxMs > 0 && !this.inflight.has(sourceCacheKey)) {
-      // Reuse one wait across a share's URLs, outside the scarce media slots.
-      // An already running fetch can be joined immediately.
+    const paced = !skipStartDelay && this.startDelayMaxMs > 0;
+    const fixed = this.startDelayMinMs === this.startDelayMaxMs;
+    if (paced && !fixed && !this.inflight.has(sourceCacheKey)) {
+      // Explicit jitter callers retain their independent start windows.
       startDelayGroup.wait ??= this.waitBeforeResolve(provider);
       await startDelayGroup.wait;
-      const ready = readCached();
+      const ready = readyWork();
       if (ready) return ready;
     }
-    if (this.inflight.has(sourceCacheKey)) {
+    const running = this.inflight.get(sourceCacheKey);
+    if (running) {
       this.logger.info?.(`媒体解析共用任务：provider=${provider}`);
-      return this.inflight.get(sourceCacheKey);
+      // Official QQ must never wait behind a NapCat pacing timer.
+      if (skipStartDelay) running.startNow?.();
+      else if (running.delay) startDelayGroup.wait ??= running.delay;
+      return running.task;
     }
 
+    const wake = paced && fixed ? Promise.withResolvers() : null;
+    if (wake) startDelayGroup.wait ??= this.waitBeforeResolve(provider);
+    // Different opaque URLs may only share a media proxy / GIF conversion
+    // after the provider has identified the work and its media type or CID.
+    let verifiedKey;
+    let aliases = [];
+    const reuseVerified = (key, keys, matches) => {
+      aliases = keys;
+      const hit = readCached(keys, matches);
+      if (hit) return hit;
+      const other = this.verifiedInflight.get(key);
+      if (other) return other;
+      verifiedKey = key;
+      this.verifiedInflight.set(key, task);
+      return null;
+    };
     const task = (async () => {
+      if (wake) {
+        await Promise.race([startDelayGroup.wait, wake.promise]);
+        const ready = readyWork();
+        if (ready) return ready;
+      }
+      await this.cacheReady;
       await this.acquireSlot();
       const deadline = Date.now() + this.maxExtractionMs;
       const remainingTimeout = () => {
@@ -829,6 +910,10 @@ export class MediaResolver {
         return Math.min(this.timeoutMs, remaining);
       };
       try {
+        // A short-link job could have published this exact part while we
+        // were queued. Check before paying for another provider call.
+        const ready = readyWork();
+        if (ready) return ready;
         let sourceKey = sourceUrl;
         let publicMetadata = {};
         if (this.providerResolver) {
@@ -837,6 +922,14 @@ export class MediaResolver {
               url: sourceUrl,
               platform: provider,
             }), remainingTimeout());
+            if (provider === 'douyin' && provided?.sourceId) {
+              const reason = validateDouyinCachedValue({ ...provided, url: provided.mediaUrl }, sourceUrl, requestedId);
+              if (reason) throw new Error(`抖音作品身份或媒体类型不符：${reason}`);
+              const key = mediaCacheKey(provider, '', String(provided.sourceId));
+              const shared = reuseVerified(`${key}:${provided.contentKind}`, [key],
+                value => String(value.sourceId) === String(provided.sourceId) && value.contentKind === provided.contentKind);
+              if (shared) return shared;
+            }
             if (Array.isArray(provided?.mediaItems) && provided.mediaItems.length > 1) {
               const registeredItems = [];
               for (const item of provided.mediaItems.slice(0, 4)) {
@@ -997,6 +1090,10 @@ export class MediaResolver {
               }),
             });
             if (bilibili?.mediaUrl) {
+              const identity = [bilibili.bvid || bilibili.aid, bilibili.page, bilibili.cid, bilibili.quality].join(':');
+              const shared = reuseVerified(`bilibili:${identity}`, bilibiliAliases(bilibili),
+                value => value.cid === bilibili.cid && value.quality === bilibili.quality);
+              if (shared) return shared;
               await this.rejectIfTooLarge(bilibili);
               return this.registerRemoteMedia(bilibili);
             }
@@ -1104,25 +1201,21 @@ export class MediaResolver {
         : this.cacheTtlMs;
       if (this.cacheTtlMs > 0 && (provider !== 'douyin'
         || (value.sourceId && ['gallery', 'video'].includes(value.contentKind)))) {
-        const entries = [[sourceCacheKey, sourceTtlMs]];
-        if (provider === 'douyin' && value.sourceId) {
-          entries.push([mediaCacheKey(provider, '', String(value.sourceId)), this.cacheTtlMs]);
-        }
+        const entries = [[sourceCacheKey, sourceTtlMs], ...aliases.map(key => [key, this.cacheTtlMs])];
+        const now = Date.now();
         for (const [cacheKey, ttlMs] of entries) {
-          if (ttlMs > 0) this.cache.set(cacheKey, { value, expiresAt: Date.now() + ttlMs });
+          if (ttlMs > 0) this.cache.set(cacheKey, { value, expiresAt: Math.min(now + ttlMs, expiresBy) });
         }
-        if (this.cache.size > 500) {
-          const oldest = this.cache.keys().next().value;
-          if (oldest) this.cache.delete(oldest);
-        }
+        while (this.cache.size > 500) this.cache.delete(this.cache.keys().next().value);
       }
       return value;
     }).finally(() => {
       // Publish success before removing the shared task so a racing waiter
       // always sees either the task or its cache entry, never an empty gap.
       this.inflight.delete(sourceCacheKey);
+      if (verifiedKey) this.verifiedInflight.delete(verifiedKey);
     });
-    this.inflight.set(sourceCacheKey, task);
+    this.inflight.set(sourceCacheKey, { task, startNow: wake?.resolve, delay: wake ? startDelayGroup.wait : null });
     return task;
   }
 }
