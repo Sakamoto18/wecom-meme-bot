@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { MediaResolver } from '../src/media-resolver.js';
+import { qqMediaStartDelayOptions } from '../src/qq-api.js';
+import { QqBotService } from '../src/qq-service.js';
 
 function controlledSleeps() {
   const calls = [];
@@ -40,6 +42,62 @@ async function setup(t, options = {}) {
   });
   return { resolver, sleeps };
 }
+
+test('NapCat 单条分享冷抓取固定等 2 秒，多链接不叠加，旧随机配置不生效，缓存和官方免等', async t => {
+  const delays = [];
+  const settings = qqMediaStartDelayOptions({
+    QQ_MEDIA_START_DELAY_MIN_SECONDS: '1', QQ_MEDIA_START_DELAY_MAX_SECONDS: '10',
+  });
+  assert.deepEqual(settings, { startDelayMinMs: 2000, startDelayMaxMs: 2000 });
+  assert.deepEqual(qqMediaStartDelayOptions({}), settings);
+  const { resolver } = await setup(t, {
+    ...settings, random: () => assert.fail('fixed delay must not sample jitter'),
+    sleep: async ms => { assert.equal(resolver.active, 0); delays.push(ms); },
+    providerResolver: async ({ url }) => {
+      const sourceId = new URL(url).pathname.split('/').at(-1);
+      return { sourceId, contentKind: 'video', size: 1024, mediaUrl: `https://cdn.example/${sourceId}.mp4` };
+    },
+  });
+  t.mock.method(resolver, 'registerRemoteMedia', item => ({ ...item, url: item.mediaUrl }));
+  const service = new QqBotService({ mediaResolver: resolver, logger: { info() {}, warn() {} } });
+  const share = async (ids, official = false) => {
+    const result = await service.handleMessage({
+      message_type: 'group', group_id: 'g', user_id: 'member', media_share: true,
+      bot_user_id: official ? 'qqofficial:123:user:bot' : 'bot',
+      text: ids.map(id => `https://www.douyin.com/video/${id}`).join(' '),
+    });
+    assert.equal(result.mode, 'media');
+    assert.deepEqual(result.messages.map(row => row.url), ids.map(id => `https://cdn.example/${id}.mp4`));
+  };
+  await share(['111']);
+  await share(['111']);
+  await share(['222', '333'], true);
+  assert.deepEqual(delays, [2000]);
+  await share(['111', '444', '555']);
+  assert.deepEqual(delays, [2000, 2000]);
+  await share(['444', '555']);
+  assert.deepEqual(delays, [2000, 2000]);
+});
+
+test('其他群已开始抓取相同链接时直接共用，不额外等待 2 秒', { timeout: 2000 }, async t => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const joined = Promise.withResolvers();
+  const { resolver, sleeps } = await setup(t, {
+    ...qqMediaStartDelayOptions({}),
+    providerResolver: async () => { started.resolve(); await finish.promise; return gallery('123'); },
+    logger: { info(message) { if (message.includes('共用任务')) joined.resolve(); }, warn() {} },
+  });
+  const first = resolver.resolve(candidate('123'));
+  await sleeps.reached(1);
+  sleeps.calls[0].resolve();
+  await started.promise;
+  const second = resolver.resolve(candidate('123'));
+  await joined.promise;
+  finish.resolve();
+  assert.strictEqual(await first, await second);
+  assert.deepEqual(sleeps.calls.map(row => row.ms), [2000]);
+});
 
 test('三群冷缓存独立打散，最短延迟先抓，另外两群分别共用任务和命中缓存', { timeout: 2000 }, async t => {
   const samples = [0.9, 0, 0.4];

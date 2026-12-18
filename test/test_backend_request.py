@@ -3,6 +3,7 @@ import asyncio
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 from aiohttp import web
@@ -11,6 +12,108 @@ spec = importlib.util.spec_from_file_location('backend_request', Path(__file__).
                                              / 'astrbot_plugin_longtu_bridge/backend_request.py')
 backend = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(backend)
+
+
+class FollowupRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.session = MagicMock()
+        self.base = dict(message_type='group', group_id='g', user_id='user',
+                         bot_user_id='bot', text='补充条件', observe_only=True)
+        self.direct = dict(mentions=[{'user_id': 'bot'}], observe_only=False)
+        self.recover = AsyncMock(return_value={'mode': 'awaiting-followup', 'messages': []})
+        self.observe = AsyncMock(return_value={'mode': 'observed', 'messages': []})
+        for name, mock in [('request_reply', self.recover), ('read_response', self.observe)]:
+            target = patch.object(backend, name, mock)
+            target.start()
+            self.addCleanup(target.stop)
+
+    async def send(self, message_id, *, session=None, **fields):
+        payload = dict(self.base, message_id=message_id, **fields)
+        return await backend.request_backend(session or self.session, 'url', 'token', payload)
+
+    async def test_bare_mention_window_keeps_observation_flag_and_is_scoped(self):
+        await self.send('at', **self.direct, pure_bot_mention=True)
+        for patch_fields in [{'bot_user_id': 'other'}, {'group_id': 'other'}, {'user_id': 'other'},
+                             {'session': MagicMock()}, {'mentions': [{'user_id': 'other'}]},
+                             {'quoted_user_id': 'other'}, {'forwarded_text': '群聊记录'}, {'text': '/stop'}]:
+            self.assertEqual((await self.send('unrelated', **patch_fields))['mode'], 'observed')
+        self.recover.return_value = {'mode': 'model', 'messages': [{'type': 'text'}]}
+        self.assertEqual((await self.send('question'))['mode'], 'model')
+        self.assertIs(self.recover.await_args.args[2]['observe_only'], True)
+        self.assertEqual((await self.send('after'))['mode'], 'observed')
+        self.assertEqual(self.recover.await_count, 2)
+
+    async def test_superseded_and_duplicate_returns_cannot_close_newer_request(self):
+        started = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+
+        async def answer(_session, _url, payload, _headers):
+            mid = payload['message_id']
+            if mid in ('0', '1'):
+                started[int(mid)].set()
+                await release[int(mid)].wait()
+                return {'mode': 'superseded', 'messages': []}
+            return {'mode': 'model', 'messages': [{'type': 'text'}]}
+
+        self.recover.side_effect = answer
+        original = asyncio.create_task(self.send('0', **self.direct))
+        await asyncio.wait_for(started[0].wait(), 1)
+        next_request = asyncio.create_task(self.send('1'))
+        await asyncio.wait_for(started[1].wait(), 1)
+        release[0].set()
+        await original
+        self.assertEqual((await self.send('1'))['mode'], 'observed')
+        self.assertEqual((await self.send('2'))['mode'], 'model')
+        release[1].set()
+        await next_request
+        self.assertEqual((await self.send('after'))['mode'], 'observed')
+
+    async def test_bare_timeout_limits_replay_and_ordinary_observations_bypass_cache(self):
+        with patch.object(backend, 'time') as clock:
+            clock.monotonic.return_value = 1
+            await self.send('at', **self.direct, pure_bot_mention=True)
+            clock.monotonic.return_value = 32
+            self.assertEqual((await self.send('late'))['mode'], 'observed')
+        for index in range(300):
+            await self.send(str(index))
+        self.assertEqual(self.recover.await_count, 1)
+        self.assertEqual(self.observe.await_count, 301)
+
+    async def test_independent_repeat_and_management_leave_original_request_protected(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def answer(_session, _url, payload, _headers):
+            mid = payload['message_id']
+            if mid == 'original':
+                started.set()
+                await release.wait()
+                return {'mode': 'superseded', 'messages': []}
+            return {'mode': mid, 'messages': []}
+
+        self.recover.side_effect = answer
+        original = asyncio.create_task(self.send('original', **self.direct))
+        await asyncio.wait_for(started.wait(), 1)
+        try:
+            for mode in ['repeat-reply', 'web-meme-learning-report', 'model']:
+                self.assertEqual((await self.send(mode))['mode'], mode)
+        finally:
+            release.set()
+            await original
+        self.assertEqual((await self.send('after'))['mode'], 'observed')
+
+    async def test_pending_window_is_bounded_and_ignores_bare_nudges(self):
+        with patch.object(backend, 'time') as clock:
+            clock.monotonic.return_value = 1
+            await self.send('question', **self.direct)
+            await self.send('nudge', **self.direct, pure_bot_mention=True)
+            clock.monotonic.return_value = 65
+            for index in range(4):
+                self.assertEqual((await self.send(str(index)))['mode'], 'awaiting-followup')
+            self.assertEqual((await self.send('overflow'))['mode'], 'observed')
+            clock.monotonic.return_value = 186
+            await self.send('second', quoted_user_id='bot', observe_only=False)
+            clock.monotonic.return_value = 307
+            self.assertEqual((await self.send('expired'))['mode'], 'observed')
 
 
 class BackendRequestTests(unittest.IsolatedAsyncioTestCase):
@@ -112,6 +215,30 @@ class ReplyRecoveryTests(unittest.IsolatedAsyncioTestCase):
         site = web.TCPSite(self.runner, '127.0.0.1', 0)
         await site.start()
         return f'http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/v1/qq/message'
+
+    async def test_followup_polls_the_same_job_past_ordinary_observation_timeout(self):
+        base = dict(self.payload, message_type='group', bot_user_id='bot', user_id='user')
+        followup = dict(base, message_id='part2', observe_only=True)
+
+        async def action(request):
+            if request.method == 'POST':
+                self.posts += 1
+                self.ids.append(request.headers['X-Longtu-Reply-Request'])
+                if self.posts == 1:
+                    return web.json_response({'ok': True, 'mode': 'awaiting-followup', 'messages': []})
+                self.assertEqual(await request.json(), followup)
+                await asyncio.sleep(.06)
+                return web.json_response({'ok': True, 'mode': 'reply-pending',
+                                          'request_id': self.ids[-1], 'messages': []}, status=202)
+            self.polls += 1
+            self.assertEqual(request.query['request_id'], self.ids[-1])
+            return web.json_response({'ok': True, 'mode': 'model', 'messages': [{'type': 'text'}]})
+
+        url = await self.serve(action)
+        await backend.request_backend(self.session, url, 'test', dict(base, pure_bot_mention=True))
+        result = await backend.request_backend(self.session, url, 'test', followup)
+        self.assertEqual(result['messages'], [{'type': 'text'}])
+        self.assertEqual((self.posts, self.polls, len(set(self.ids))), (2, 1, 2))
 
     async def test_pending_result_outlives_original_session_and_poll_disconnect_without_resubmission(self):
         request_id = None

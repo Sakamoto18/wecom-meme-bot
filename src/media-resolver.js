@@ -492,7 +492,7 @@ export class MediaResolver {
       .replace(/\/+$/u, '');
     this.maxConcurrent = Math.max(1, Number(options.maxConcurrent ?? 2));
     // Pacing belongs to cache misses, before acquiring a scarce media slot.
-    // Non-QQ callers remain unpaced unless they opt in (QQ defaults to 1–10s).
+    // Non-QQ callers remain unpaced unless they opt in (NapCat defaults to 2s).
     this.startDelayMaxMs = Math.min(10_000, positive(options.startDelayMaxMs));
     this.startDelayMinMs = Math.min(this.startDelayMaxMs, positive(options.startDelayMinMs));
     this.random = options.random ?? Math.random;
@@ -540,10 +540,11 @@ export class MediaResolver {
   }
 
   async waitBeforeResolve(provider) {
-    const delayMs = Math.round(this.startDelayMinMs
-      + this.random() * (this.startDelayMaxMs - this.startDelayMinMs));
+    const delayMs = this.startDelayMinMs === this.startDelayMaxMs
+      ? this.startDelayMinMs
+      : Math.round(this.startDelayMinMs + this.random() * (this.startDelayMaxMs - this.startDelayMinMs));
     if (delayMs <= 0) return;
-    this.logger.info?.(`媒体抓取打散：provider=${provider} delay_ms=${delayMs}`);
+    this.logger.info?.(`媒体抓取等待：provider=${provider} delay_ms=${delayMs}`);
     await this.sleep(delayMs);
   }
 
@@ -769,7 +770,7 @@ export class MediaResolver {
     warmRemoteMedia(item, { logger: this.logger }).catch(() => {});
   }
 
-  async resolve(candidate, { skipStartDelay = false } = {}) {
+  async resolve(candidate, { skipStartDelay = false, startDelayGroup = {} } = {}) {
     if (!this.enabled) throw new Error('媒体解析未启用');
     // Share links carry per-user tracking parameters; normalize before cache
     // lookup so the same media is not resolved once per group/share URL.
@@ -806,10 +807,11 @@ export class MediaResolver {
     };
     const cached = readCached();
     if (cached) return cached;
-    if (!skipStartDelay && this.startDelayMaxMs > 0) {
-      // Each cold request draws independently: a later group with a shorter
-      // delay may start first. Sleep outside both the slot and shared task.
-      await this.waitBeforeResolve(provider);
+    if (!skipStartDelay && this.startDelayMaxMs > 0 && !this.inflight.has(sourceCacheKey)) {
+      // Reuse one wait across a share's URLs, outside the scarce media slots.
+      // An already running fetch can be joined immediately.
+      startDelayGroup.wait ??= this.waitBeforeResolve(provider);
+      await startDelayGroup.wait;
       const ready = readCached();
       if (ready) return ready;
     }

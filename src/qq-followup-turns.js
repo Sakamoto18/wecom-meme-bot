@@ -17,8 +17,8 @@ export class QqFollowupTurns {
     // merging deduplicates/caps images and would corrupt that correspondence.
     if (payload.forwardedText || payload.quotedForwardedText
       || payload.forwardImageBase64s?.length || payload.quotedForwardImageBase64s?.length) {
-      if (turn) {
-        turn.revision++;
+      if (turn && direct) {
+        turn.controller?.abort();
         this.turns.delete(key);
       }
       return null;
@@ -29,19 +29,22 @@ export class QqFollowupTurns {
     }
     if (!turn && !direct) return null;
     if (payload.messageId && turn?.ids.has(payload.messageId)) return { duplicate: true };
+    // A nudge or a non-text event with no usable attachment cannot own
+    // delivery of an existing answer. Leave that answer in flight.
+    if (turn?.base && payload.pureBotMention) return { waiting: true };
+    if (turn && !payload.pureBotMention && !payload.text
+      && !payload.imageBase64s?.length && !payload.quotedImageBase64s?.length) return null;
     if (turn?.count >= 5) return null;
     if (!turn) {
-      turn = { revision: 0, count: 0, ids: new Set(), parts: [], base: null, updatedAt: this.now() };
+      turn = { count: 0, ids: new Set(), parts: [], base: null, updatedAt: this.now() };
       if (this.turns.size >= 1000) this.turns.delete(this.turns.keys().next().value);
       this.turns.set(key, turn);
     }
-    turn.revision++; turn.count++; turn.updatedAt = this.now();
+    turn.count++; turn.updatedAt = this.now();
     if (payload.messageId) turn.ids.add(payload.messageId);
-    const revision = turn.revision;
-    const stale = () => turn.revision !== revision;
     if (payload.pureBotMention) {
       turn.context = payload.recentGroupContext;
-      return { waiting: true, stale };
+      return { waiting: true };
     }
     if (payload.text) turn.parts.push(payload.text);
     const previous = turn.base;
@@ -61,8 +64,15 @@ export class QqFollowupTurns {
     payload.pureBotMention = false;
     payload.observeOnly = false;
     if (!payload.mentions.some(p => p.userId === payload.botUserId)) payload.mentions.push({ userId: payload.botUserId, name: '' });
+    // Abort only after a replacement has been fully assembled. In particular
+    // a bare mention must never steal the only request that can send a reply.
+    const previousController = turn.controller;
+    const controller = turn.controller = new AbortController();
+    const stale = () => controller.signal.aborted;
     payload.followupStale = stale;
     turn.base = { ...payload };
-    return { stale, finish: () => { if (!stale() && this.turns.get(key) === turn) this.turns.delete(key); } };
+    previousController?.abort();
+    return { signal: controller.signal, stale,
+      finish: () => { if (!stale() && this.turns.get(key) === turn) this.turns.delete(key); } };
   }
 }

@@ -145,6 +145,7 @@ class OfficialTrialTests(unittest.IsolatedAsyncioTestCase):
         payload = bridge._request_backend.call_args.args[0]
         self.assertEqual(payload['user_id'], 'qqofficial:1903660238:user:user-openid')
         self.assertEqual(payload['group_id'], '')
+        self.assertFalse(payload['media_share'])
         self.assertEqual(event.send.await_count, 2)
         self.assertIs(type(event.send.call_args.args[0].chain[0]), Comp.Image)
         self.assertFalse(event.send.call_args.args[0].use_markdown_)
@@ -206,6 +207,14 @@ class OfficialTrialTests(unittest.IsolatedAsyncioTestCase):
             else:
                 bridge._request_backend.assert_not_awaited()
 
+    async def test_plain_group_mention_uses_reply_recovery_instead_of_media_transport(self):
+        bridge, event = self.fixture(private=False)
+        event.get_messages = lambda: [Comp.At(qq='bot'), Comp.Plain('看下这个问题')]
+        await handle_official_message(bridge, event)
+        payload = bridge._request_backend.call_args.args[0]
+        self.assertFalse(payload['media_share'])
+        self.assertFalse(payload['observe_only'])
+
     async def test_unmentioned_chatter_uses_passive_decider_and_silent_failures(self):
         for result in ('observe', 'reply', 'error'):
             bridge, event = self.fixture(private=False)
@@ -215,6 +224,7 @@ class OfficialTrialTests(unittest.IsolatedAsyncioTestCase):
             if result == 'error': bridge._request_backend.side_effect = RuntimeError('backend failed')
             await handle_official_message(bridge, event)
             self.assertTrue(bridge._request_backend.call_args.args[0]['observe_only'])
+            self.assertFalse(bridge._request_backend.call_args.args[0]['media_share'])
             self.assertEqual(event.send.await_count, 1 if result == 'reply' else 0)
 
     async def test_bot_messages_are_filtered_even_when_mentioning_us(self):

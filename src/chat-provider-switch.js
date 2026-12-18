@@ -1,5 +1,6 @@
+import { budgetQqCall } from './qq-reply-budget.js';
 import { readFileSync } from 'node:fs';
-import { waitForReplyPriority } from './reply-priority.js';
+import { currentReplySignal, waitForReplyPriority } from './reply-priority.js';
 import { safeLogger } from './reply-resilience.js';
 import { OpenAICompatibleChatClient, ChatProviderError, CHAT_CONTINUATION, buildMessages } from './chat-client.js';
 import { MAX_TRANSCRIPT_BYTES, MAX_BODY_BYTES, supportedMessageContent, transcriptBytes } from '../services/commandcode-http-adapter/protocol.mjs';
@@ -74,6 +75,8 @@ export class SwitchableChatClient {
   }
   async complete(history, input, options = {}) {
     await waitForReplyPriority();
+    currentReplySignal()?.throwIfAborted();
+    options = budgetQqCall(options);
     if (this.route === 'commandcode-http-trial') {
       const source = /^[a-z0-9_-]{1,80}$/i.test(options.usageSource || '') ? options.usageSource : 'unspecified';
       const unsupported = httpIneligibilityReason(history, input, { ...options, systemPrompt: options.systemPrompt ?? this.systemPrompt });
@@ -111,6 +114,7 @@ export class SwitchableChatClient {
         }
         return answer;
       } catch (error) {
+        currentReplySignal()?.throwIfAborted();
         if (callerHookFailed || !(error instanceof ChatProviderError)) throw error;
         // Resume from the failed HTTP turn, preserving completed tools and
         // remaining budgets. Never replay a turn when no continuation exists.

@@ -29,7 +29,7 @@ import {
   isExplicitEngagementEnd,
 } from './active-reply.js';
 import { RepeatDetector } from './repeat-detector.js';
-import { normalizeRecentGroupContext, recentGroupHistory, selectReplyImages, MAX_RECENT_CONTEXT_IMAGES, RECENT_GROUP_CONTEXT_PROMPT } from './recent-group-context.js';
+import { normalizeRecentGroupContext, recentGroupHistory, selectReplyImages, imagesFromSources, MAX_RECENT_CONTEXT_IMAGES, RECENT_GROUP_CONTEXT_PROMPT } from './recent-group-context.js';
 import { Jimp } from 'jimp';
 import { recognizeImageText } from './image-ocr.js';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -39,7 +39,9 @@ import { createHash } from 'node:crypto';
 import { mediaCandidates } from './media-link-extractor.js';
 import { retrieveVideoReply, videoMessagesFor } from './video-retrieval.js';
 import { buildVideoLearningLinkRequest } from './video-learning-request.js';
+import { withQqReplyBudget, markQqReplyStarted, qqReplyTiming, setQqReplyKnowledge } from './qq-reply-budget.js';
 import { QqFollowupTurns } from './qq-followup-turns.js';
+import { currentReplySignal, withReplyPriority } from './reply-priority.js';
 import { parseCurriculumRetry, isCurriculumRetryIntent, resolveCurriculumRetry } from './video-curriculum-retry.js';
 import { parseDailyReportCommand, dailyReportResponse } from './daily-report-request.js';
 import { WebMemeConfirmation, parseWebMemeManagement } from './web-meme-confirmation.js';
@@ -762,6 +764,20 @@ async function prepareSingleImage(base64, label, maxImages) {
     ? `${label}已切成 ${totalTiles} 张，当前请求保留前 ${images.length} 张`
     : `${label}${reason}已切成 ${images.length} 张图片发送给模型`;
   return { images, notice };
+}
+
+async function prepareRecentImageBlocks(selectedRecallImages, recall, speakerUserId, logger) {
+  const recentImages = selectedRecallImages.length
+    ? await prepareImageBlocks({ imageBase64s: selectedRecallImages.map(image => image.base64) }, logger)
+    : { blocks: [] };
+  return recentImages.blocks.map(block => block.type !== 'text' ? block : {
+    ...block,
+    text: block.text.replace(/当前消息图片 (\d+)/gu, (_match, index) => {
+      const image = selectedRecallImages[Number(index) - 1];
+      const source = recall.messages.find(row => row.messageId === image?.messageId);
+      return `群聊历史图片 ${index}（${source?.userId === speakerUserId ? '当前提问人自己的图片，优先回答' : '其他成员的相关参考图片，不替换提问对象'}；之前由${source?.senderName || '群友'}发送）`;
+    }),
+  });
 }
 
 export async function prepareImageBlocks(payload, logger = console) {
@@ -2404,6 +2420,7 @@ export class QqBotService {
     this.adminStoppedPeerGroups = new Map();
     this.groupStopRevisions = new Map();
     this.groupProcessingQueues = new Map();
+    this.lastQueuedGroupReply = new Map();
     this.followupTurns = new QqFollowupTurns({ now: () => this.now() });
     this.lastGroupPassiveDecisionAt = new Map();
   }
@@ -2859,14 +2876,18 @@ export class QqBotService {
     return true;
   }
 
-  async runGroupExclusive(groupId, task) {
+  async runGroupExclusive(groupId, task, { foreground = false } = {}) {
     const previous = this.groupProcessingQueues.get(groupId) ?? Promise.resolve();
     let release;
     const current = new Promise((resolve) => {
       release = resolve;
     });
     this.groupProcessingQueues.set(groupId, current);
+    // Keep FIFO ordering for history, administrative stops and media. Earlier
+    // observations can yield optional work until the last waiting reply starts.
+    if (foreground) this.lastQueuedGroupReply.set(groupId, current);
     await previous.catch(() => {});
+    if (this.lastQueuedGroupReply.get(groupId) === current) this.lastQueuedGroupReply.delete(groupId);
     try {
       return await task();
     } finally {
@@ -3292,6 +3313,7 @@ export class QqBotService {
         return;
       }
       const ocrLines = await this.ocrImageBlock(entry.block);
+      currentReplySignal()?.throwIfAborted();
       const recordIndex = entry.label.match(/合并转发图片 (\d+)/u)?.[1];
       const contextPosition = recordIndex ? recordContext.indexOf(`[图片#${recordIndex}]`) : -1;
       const surroundingText = contextPosition >= 0
@@ -3369,6 +3391,7 @@ export class QqBotService {
           this.rememberImageAnalysis(entry.block, recordContext, analysisItem, options);
         }
       } catch (error) {
+        currentReplySignal()?.throwIfAborted();
         // 单张失败不应让同一条转发中的其他图片全部丢失。
         this.logger.warn(`QQ 第 ${index} 张图片理解失败，已跳过：${error.message}`);
         analyses.push({
@@ -3387,6 +3410,7 @@ export class QqBotService {
     let nextIndex = 0;
     await Promise.all(Array.from({ length: Math.min(3, entries.length) }, async () => {
       while (nextIndex < entries.length) {
+        currentReplySignal()?.throwIfAborted();
         const index = nextIndex++;
         await analyzeEntry(entries[index], index);
       }
@@ -3516,6 +3540,7 @@ export class QqBotService {
 
     const replyStartedAt = performance.now();
     const result = await this.conversationStore.runExclusive(conversationId, async () => {
+      currentReplySignal()?.throwIfAborted();
       if (resetPrivateHistory) {
         this.conversationStore.clear(conversationId);
         this.contextImageHistory?.delete(conversationId);
@@ -3562,11 +3587,15 @@ export class QqBotService {
           quotedUserId: String(message?.quote?.from?.userid || ''),
         },
       );
+      const recordContext = options.forwardedContext ?? '';
+      const recordSummary = Boolean(recordContext
+        && /总结|概括|梳理|提炼|汇总|说(?:了)?(?:什么|啥)|什么内容|读一下|念一下/u.test(options.imageQuestion ?? content));
+      // The planner already sees the quote, the record and source-labelled
+      // images. Select history there too, instead of a second reasoning pass.
       const combinedHistories = message.chattype === 'group' && options.directBotMention === true
         && this.replyTurnPlanner?.enabled && this.replyTurnPlanner.combinesTextHistory === true
-        && !options.pureBotMention && !options.forwardedContext && String(content ?? '').trim()
-        && !imageBlocks.length && !options.imageAnalysis && !options.recentGroupImageBlocks?.length
-        && !historicalContextImageCandidates.length
+        && !options.pureBotMention && !recordSummary && String(content ?? '').trim()
+        && !imageBlocks.length && !options.imageAnalysis && !historicalContextImageCandidates.length
         ? [this.conversationStore.get(conversationId),
           hasTopicContext ? options.topicContext.history : [], recalledHistory] : null;
       // The shared planner below will return confirmed history. Candidate
@@ -3613,9 +3642,6 @@ export class QqBotService {
           this.conversationStore.getSummary?.(conversationId) ?? '',
           forbiddenHistoryRoleTerms,
         );
-      const recordContext = options.forwardedContext ?? '';
-      const recordSummary = Boolean(recordContext
-        && /总结|概括|梳理|提炼|汇总|说(?:了)?(?:什么|啥)|什么内容|读一下|念一下/u.test(options.imageQuestion ?? content));
       const imageQuestion = buildQuestionEvidence({ message, question: options.imageQuestion ?? content }).userText;
       // A quoted screenshot often contains the title or the original question
       // that the user wants us to verify. Keep that text as search context,
@@ -3626,6 +3652,7 @@ export class QqBotService {
         .filter(Boolean)
         .join('\n');
       const artAppraisal = false; // Image tasks share the normal conversational answer.
+      currentReplySignal()?.throwIfAborted();
       const imageAnalysis = options.imageAnalysis
         ?? await this.analyzeImages(
           imageBlocks,
@@ -3636,6 +3663,7 @@ export class QqBotService {
             contextHint: [quotedQuestionContext, ...history.slice(-8).map((entry) => `${entry.role}: ${entry.content}`)].filter(Boolean).join('\n'),
           },
         );
+      currentReplySignal()?.throwIfAborted();
       if (recordContext) {
         const results = imageAnalysis?.items ?? [];
         this.logger.log(`QQ 转发图片理解：conversation=${conversationId} received=${imageBlocks.filter(b => b.type === 'image_url').length} analyzed=${results.filter(item => !item.failed).length} failed=${results.filter(item => item.failed).length}`);
@@ -3671,7 +3699,7 @@ export class QqBotService {
       ]);
       // Images were selected by source identity and image relevance before
       // preparation. Never gate the entire batch on a shared “[图片]” string.
-      const recalledImageBlocks = readGroupContext ? options.recentGroupImageBlocks ?? [] : [];
+      let recalledImageBlocks = readGroupContext ? options.recentGroupImageBlocks ?? [] : [];
       if (historicalContextImageBlocks.length > 0 || recalledImageBlocks.length > 0) hasImageContext = true;
       // A follow-up may contain no new pixels but still explicitly refer to a
       // recently selected image. Reuse its short visual summary as search
@@ -3693,15 +3721,17 @@ export class QqBotService {
       const searchImageInformationPolicy = imageAnalysis
         ? imageInformationPolicy
         : classifyImageAnalysis(historicalImageAnalysis);
+      currentReplySignal()?.throwIfAborted();
       this.rememberContextImages(conversationId, imageBlocks, imageAnalysis, message);
       // One tactical card per actual model-generation turn. Deterministic
       // branches (commands, repeats, pure character art, record summaries and
       // pure mentions) have already returned above or are explicitly skipped.
-      const questionEvidence = buildQuestionEvidence({ message, question: options.imageQuestion ?? content,
+      const getQuestionEvidence = () => buildQuestionEvidence({ message, question: options.imageQuestion ?? content,
         quotedText: quotedQuestionContext, recordContext,
         imageAnalysis: { items: [...(historicalImageAnalysis?.items || []), ...(imageAnalysis?.items || (imageAnalysis ? [imageAnalysis] : []))] },
         imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
       });
+      let questionEvidence = getQuestionEvidence();
       let turnPlan = null;
       const localLanguageEntries = message.chattype === 'group'
         ? this.conversationStore.getLocalLanguage?.(message.chatid) || [] : [];
@@ -3711,7 +3741,7 @@ export class QqBotService {
         && String(content ?? '').trim()) {
         turnPlan = await this.replyTurnPlanner.plan({
           content: imageQuestion, questionEvidence, localLanguageEntries, personaReferences,
-          histories: combinedHistories, speakerUserId,
+          histories: combinedHistories, speakerUserId, recentImageContext: options.recentImageContext,
           currentQuestion: imageQuestion,
           now: Date.now(),
           history,
@@ -3725,6 +3755,15 @@ export class QqBotService {
           imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
           imageInformationPolicy: searchImageInformationPolicy,
         });
+        currentReplySignal()?.throwIfAborted();
+        if (combinedHistories && options.recentImageContext) {
+          const context = options.recentImageContext;
+          const selected = imagesFromSources(context, turnPlan?.selectedImageSources ?? []);
+          recalledImageBlocks = await prepareRecentImageBlocks(selected, context, speakerUserId, this.logger);
+          hasImageContext ||= recalledImageBlocks.length > 0;
+          questionEvidence = getQuestionEvidence();
+          this.logger.log?.(`QQ 合并历史图片选择：group=${message.chatid} candidates=${context.images.length} selected=${selected.length}`);
+        }
         if (combinedHistories) {
           history = sanitizeConversationHistory(turnPlan?.historySelection?.history || [], forbiddenHistoryRoleTerms);
           this.logger.log?.(`QQ 合并上下文规划：group=${message.chatid} selected=${turnPlan?.historySelection?.selected ?? 0} valid=${Boolean(turnPlan?.historySelection)}`);
@@ -3860,6 +3899,7 @@ export class QqBotService {
         }
         : null;
       const localAnswer = canAnswerFromLocalLanguage(turnPlan);
+      setQqReplyKnowledge(turnPlan);
       const lookupGameKnowledge = !localAnswer && !recordSummary && !options.videoLearningRequest
         && needsTurnRetrieval(turnPlan, 'game');
       if (!localAnswer && !recordSummary && !options.videoLearningRequest && !needsTurnRetrieval(turnPlan, 'game')) {
@@ -3867,6 +3907,7 @@ export class QqBotService {
         // unrelated turn. Preserve that boundary when the shared plan skips it.
         this.rocoKnowledge?.forgetSession?.(`${conversationId}:${message.from?.userid ?? ''}`);
       }
+      currentReplySignal()?.throwIfAborted();
       const gameKnowledge = lookupGameKnowledge
         ? await this.rocoKnowledge?.retrieve(content, {
           sessionKey: `${conversationId}:${message.from?.userid ?? ''}`,
@@ -3875,6 +3916,7 @@ export class QqBotService {
       this.logger.log(`QQ 知识路由：local_understood=${turnPlan?.localLanguage?.understood ? 'yes' : 'no'}`
         + `，local_answer=${localAnswer ? 'yes' : 'no'}，game_lookup=${lookupGameKnowledge && this.rocoKnowledge ? 'attempted' : 'skipped'}`
         + `，selected=${gameKnowledge?.ids?.length ?? 0}，records=${gameKnowledge?.records?.length ?? 0}`);
+      currentReplySignal()?.throwIfAborted();
       const generateReply = (input, blocks) => generateConversationReply({
         gameKnowledge, personaReferences,
         content,
@@ -4282,8 +4324,9 @@ export class QqBotService {
       };
     });
     if (!result?.messages?.length) return result;
-    const backendMs = Math.round(performance.now() - replyStartedAt);
-    try { this.logger.info?.(`QQ 回复处理耗时：group=${message.chatid || 'private'} message=${message.msgid || '-'} mode=${result.mode} elapsed_ms=${backendMs} target_ms=20000`); } catch { /* diagnostics only */ }
+    const timing = qqReplyTiming();
+    const backendMs = timing?.elapsedMs ?? Math.round(performance.now() - replyStartedAt);
+    try { this.logger.info?.(`QQ 回复处理耗时：group=${message.chatid || 'private'} message=${message.msgid || '-'} mode=${result.mode} elapsed_ms=${backendMs} target_ms=20000 queue_ms=${timing?.queueMs ?? 0} skipped=${timing?.skipped.join(',') || '-'}`); } catch { /* diagnostics only */ }
     return { ...result, reply_timing: { backend_ms: backendMs, min_ms: 3100, target_ms: 20000 } };
   }
 
@@ -4650,7 +4693,7 @@ export class QqBotService {
     return { mode: 'observed', messages: [] };
   }
 
-  async handleObservedMessage(payload, message, conversationContent) {
+  async handleObservedMessage(payload, message, conversationContent, { allowModelWork = true } = {}) {
     const conversationId = getConversationId(message);
     const historicalContextImageCandidates = this.contextImageCandidates(conversationId);
     // 先把当前消息放入短期图片池，但把本轮判定前的候选快照传下去，
@@ -4659,6 +4702,10 @@ export class QqBotService {
     const peerBotMessage = this.isPeerBotMessage(payload);
     if (!peerBotMessage && payload.userId !== payload.botUserId) {
       this.consumeAbstractAssociationFeedback(conversationId, conversationContent);
+    }
+    if (!allowModelWork) {
+      this.logActiveDecision(payload, { reply: false, reason: 'direct-reply-pending' });
+      return this.observeMessage(payload, message, { allowModelWork: false });
     }
     const task = () => this.handleProactiveMessage(payload, message, conversationContent,
       { historicalContextImageCandidates, peerBotMessage });
@@ -5404,16 +5451,18 @@ export class QqBotService {
     if (followup?.waiting) return { mode: 'awaiting-followup', messages: [] };
     const handle = async () => {
       try {
-        const result = await this.handleUsageTrackedMessage(payload, repeatRun);
+        const result = await withQqReplyBudget(() => this.handleUsageTrackedMessage(payload, repeatRun));
         if (dedupeKey && result?.mode === 'usage-limited') this.processedMessageIds.delete(dedupeKey);
         return result;
       }
       catch (error) {
+        if (followup?.stale()) return { mode: 'superseded', messages: [] };
         if (dedupeKey) this.processedMessageIds.delete(dedupeKey);
         throw error;
       }
       finally { followup?.finish?.(); }
     };
+    const runRequest = followup ? () => withReplyPriority(true, handle, { signal: followup.signal }) : handle;
     const largeGroup = payload.messageType === 'group'
       && this.isLargeGroup(payload.groupId, payload);
     if (this.usageTracker) {
@@ -5426,10 +5475,10 @@ export class QqBotService {
       };
       return this.usageTracker.runWithContext(
         usageContext,
-        handle,
+        runRequest,
       );
     }
-    return handle();
+    return runRequest();
   }
 
   dailyReport(request, scope) {
@@ -5505,6 +5554,7 @@ export class QqBotService {
 
     try {
       const processMessage = async () => {
+        markQqReplyStarted();
         if (payload.followupStale?.()) return { mode: 'superseded', messages: [] };
         const startedAtStopRevision = payload.messageType === 'group'
           ? this.groupStopRevision(payload.groupId)
@@ -5545,7 +5595,9 @@ export class QqBotService {
       };
       if (repeatRun) return await processMessage();
       return payload.messageType === 'group'
-        ? await this.runGroupExclusive(payload.groupId, processMessage)
+        ? await this.runGroupExclusive(payload.groupId, processMessage, {
+          foreground: !payload.observeOnly || this.isDirectHumanEngagementTrigger(payload),
+        })
         : (this.getRelationImport(payload) || parseLongtuManagementCommand(payload.text)?.action?.startsWith('relation-import-'))
           ? await this.runGroupExclusive(`relation-import:${this.relationImportKey(payload)}`, processMessage)
         : await processMessage();
@@ -5726,6 +5778,8 @@ export class QqBotService {
     // Skip artificial pacing per request; keep shared provider limits/cache intact.
     const mediaResolveOptions = {
       skipStartDelay: /^qqofficial:[^:]+:user:/.test(payload.botUserId || ''),
+      // All URLs on one share card pay the cold-fetch delay at most once.
+      startDelayGroup: {},
     };
     // 按群的平台白名单比整群开关更精确，因此优先：命中的群只放行白名单里的
     // 平台，其余平台的链接当普通文本处理，和整群关闭时的表现一致。
@@ -5994,7 +6048,9 @@ export class QqBotService {
         messages: personaResult.messages ?? [],
       };
     }
-    this.recordMessageContext(payload, message, conversationContent);
+    const yieldObservation = payload.observeOnly && this.lastQueuedGroupReply.has(payload.groupId)
+      && !this.isDirectHumanEngagementTrigger(payload) && !this.isPeerBotMessage(payload);
+    this.recordMessageContext(payload, message, conversationContent, { allowModelWork: !yieldObservation });
     const adminStopCommand = payload.messageType === 'group'
       && isAdminStopCommand(payload.text);
     if (adminStopCommand) {
@@ -6074,7 +6130,7 @@ export class QqBotService {
       }
     }
     if (payload.observeOnly) {
-      return this.handleObservedMessage(payload, message, conversationContent);
+      return this.handleObservedMessage(payload, message, conversationContent, { allowModelWork: !yieldObservation });
     }
 
     const managementCommand = parseLongtuManagementCommand(payload.text);
@@ -6114,6 +6170,7 @@ export class QqBotService {
     }
 
     const preparedImages = await prepareImageBlocks(payload, this.logger);
+    currentReplySignal()?.throwIfAborted();
     let recall = !message.quote
       ? payload.recentGroupContext : { messages: [], images: [] };
     // Official adapters may have no history API. Also guard against an older
@@ -6146,23 +6203,19 @@ export class QqBotService {
         images: [...recall.images, ...images].slice(0, MAX_RECENT_CONTEXT_IMAGES) };
       }
     }
-    const selectedRecallImages = preparedImages.blocks.length === 0 && recall.images.length
+    const combineImageHistory = !message.quote && !payload.hasImage && !payload.forwardedText && !payload.quotedForwardedText
+      && !payload.pureBotMention && this.isDirectHumanMentionTrigger(payload) && Boolean(payload.text)
+      && !preparedImages.blocks.length && recall.images.length > 0
+      && this.replyTurnPlanner?.enabled && this.replyTurnPlanner.combinesTextHistory === true
+      && this.replyTurnPlanner.combinesImageHistory === true;
+    const selectedRecallImages = !combineImageHistory && preparedImages.blocks.length === 0 && recall.images.length
       ? await selectReplyImages({ context: recall, speakerUserId: payload.userId,
         content: payload.text, chatClient: this.chatClient, history }) : [];
-    if (recall.images.length && preparedImages.blocks.length === 0) {
+    currentReplySignal()?.throwIfAborted();
+    if (!combineImageHistory && recall.images.length && preparedImages.blocks.length === 0) {
       this.logger.log?.(`QQ 历史图片语义选择：group=${payload.groupId || ''} candidates=${recall.images.length} selected=${selectedRecallImages.length}`);
     }
-    const recentImages = selectedRecallImages.length
-      ? await prepareImageBlocks({ imageBase64s: selectedRecallImages.map(image => image.base64) }, this.logger)
-      : { blocks: [] };
-    const recentGroupImageBlocks = recentImages.blocks.map(block => block.type !== 'text' ? block : {
-      ...block,
-      text: block.text.replace(/当前消息图片 (\d+)/gu, (_match, index) => {
-        const image = selectedRecallImages[Number(index) - 1];
-        const source = recall.messages.find(row => row.messageId === image?.messageId);
-        return `群聊历史图片 ${index}（${source?.userId === payload.userId ? '当前提问人自己的图片，优先回答' : '其他成员的相关参考图片，不替换提问对象'}；之前由${source?.senderName || '群友'}发送）`;
-      }),
-    });
+    const recentGroupImageBlocks = await prepareRecentImageBlocks(selectedRecallImages, recall, payload.userId, this.logger);
     return this.replyConversation(
       message,
       conversationContent,
@@ -6179,6 +6232,7 @@ export class QqBotService {
         directBotMention: this.isDirectHumanMentionTrigger(payload),
         recentGroupContext: recall,
         recentGroupImageBlocks,
+        recentImageContext: combineImageHistory ? recall : null,
         recentImageSelectionDone: !message.quote && preparedImages.blocks.length === 0,
         topicContext,
         videoLearningRequest: directLearningRequest,

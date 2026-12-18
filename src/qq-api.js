@@ -70,6 +70,12 @@ function parseNonnegativeInteger(value, defaultValue = 0) {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : defaultValue;
 }
 
+export function qqMediaStartDelayOptions(env = process.env) {
+  // Older Windows overrides still contain the previous 1–10 s jitter range.
+  const delayMs = Math.min(10, parseNonnegativeInteger(env.QQ_MEDIA_START_DELAY_SECONDS, 2)) * 1000;
+  return { startDelayMinMs: delayMs, startDelayMaxMs: delayMs };
+}
+
 function parsePositiveNumber(value) {
   const parsed = Number.parseFloat(value ?? '');
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
@@ -1093,8 +1099,7 @@ export async function createQqRuntime() {
     publicBaseUrl: process.env.QQ_MEDIA_PUBLIC_BASE_URL?.trim() || 'http://qq-bot:8787',
     officialPublicBaseUrl: process.env.QQ_OFFICIAL_MEDIA_PUBLIC_BASE_URL?.trim() || '',
     maxConcurrent: parsePositiveInteger(process.env.QQ_MEDIA_MAX_CONCURRENT) ?? 2,
-    startDelayMinMs: parseNonnegativeInteger(process.env.QQ_MEDIA_START_DELAY_MIN_SECONDS, 1) * 1000,
-    startDelayMaxMs: parseNonnegativeInteger(process.env.QQ_MEDIA_START_DELAY_MAX_SECONDS, 10) * 1000,
+    ...qqMediaStartDelayOptions(),
     providerResolver: mediaProvider,
     logger: console,
   });

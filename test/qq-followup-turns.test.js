@@ -56,3 +56,21 @@ test('原图和引用随补充保留，多段有界，重复消息不抢占', ()
   second.finish();
   assert.equal(turns.turns.size, 0);
 });
+
+test('空消息、纯艾特催促和旁观转发不抢占已有答案，真实补充才会中止旧轮', () => {
+  const turns = new QqFollowupTurns();
+  const first = turns.accept(payload({ text: '原问题', messageId: '1' }), { direct: true });
+  assert.equal(turns.accept(payload({ pureBotMention: true, messageId: '2' }), { direct: true }).waiting, true);
+  assert.equal(turns.accept(payload({ messageId: '3', observeOnly: true })), null);
+  assert.equal(turns.accept(payload({ messageId: '4', observeOnly: true, forwardedText: '旁观转发' })), null);
+  assert.equal(turns.accept(payload({ messageId: '5', userId: 'other', text: '其他人的问题' })), null);
+  assert.equal(first.signal.aborted, false);
+  const next = payload({ text: '补充条件', messageId: '6', observeOnly: true });
+  const second = turns.accept(next);
+  assert.equal(first.signal.aborted, true);
+  assert.equal(second.signal.aborted, false);
+  assert.equal(next.text, '原问题\n补充条件');
+  first.finish();
+  second.finish();
+  assert.equal(turns.turns.size, 0);
+});

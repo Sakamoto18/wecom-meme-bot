@@ -10,6 +10,8 @@ import path from 'node:path';
 import { Jimp } from 'jimp';
 import { createQqApiServer } from '../src/qq-api.js';
 import { ConversationStore } from '../src/conversation-store.js';
+import { OpenAICompatibleChatClient } from '../src/chat-client.js';
+import { currentReplyPriority, replyPriorityState, withReplyPriority } from '../src/reply-priority.js';
 import { QqMemoryStore } from '../src/qq-memory-store.js';
 import { QqGroupMemory } from '../src/group-memory.js';
 import { LongtuLibrary } from '../src/longtu-library.js';
@@ -5438,6 +5440,83 @@ test('官方和 NapCat 先 @ 后发问题无需再次 @，生成中补充会抑�
     const history = service.conversationStore.get(`group:${base.group_id}`);
     assert.equal(history.filter(row => row.role === 'assistant').length, 1, '未发出的旧回答不能写入记忆');
   }
+});
+
+test('普通旁观在同群问答排队时按原顺序留存，合并追问优先，其他群仍可主动判断', async () => {
+  const { service } = createService();
+  const gate = Promise.withResolvers();
+  const locked = service.runGroupExclusive('queue', () => gate.promise);
+  const order = [], decisions = [];
+  service.conversationStore.appendObservation = (id, text) => {
+    if (id === 'group:queue') order.push(text.includes('第一条') ? 'first' : 'second');
+  };
+  service.handleProactiveMessage = async (payload, message) => {
+    decisions.push(payload.messageId);
+    return service.observeMessage(payload, message);
+  };
+  service.replyConversation = async message => {
+    order.push(message.msgid);
+    return { mode: 'model', messages: [{ type: 'text', text: '收到' }] };
+  };
+  const base = { group_id: 'queue', bot_user_id: 'bot', observe_only: true };
+  const ask = { ...base, user_id: 'asker', message_id: 'at', observe_only: false,
+    pure_bot_mention: true, mentions: [{ user_id: 'bot' }] };
+  assert.equal((await service.handleMessage(ask)).mode, 'awaiting-followup');
+  const queued = [
+    service.handleMessage({ ...base, user_id: 'a', message_id: 'o1', text: '第一条' }),
+    service.runGroupExclusive('queue', () => order.push('sync')),
+    service.handleMessage({ ...base, user_id: 'b', message_id: 'o2', text: '第二条' }),
+    service.handleMessage({ ...base, user_id: 'asker', message_id: 'question', text: '前面两句是什么意思' }),
+  ];
+  try {
+    await service.handleMessage({ ...base, group_id: 'other', user_id: 'u', message_id: 'other', text: '另一个群' });
+    assert.deepEqual(order, []);
+  } finally {
+    gate.resolve();
+    await Promise.all([locked, ...queued]);
+  }
+  assert.deepEqual(order, ['first', 'sync', 'second', 'question']);
+  assert.deepEqual(decisions, ['other']);
+  assert.equal(service.lastQueuedGroupReply.size, 0);
+  await service.handleMessage({ ...base, user_id: 'c', message_id: 'next', text: '下一条' });
+  assert.deepEqual(decisions, ['other', 'next']);
+});
+
+test('连续补充立即中止旧模型请求，队列最后一条继承前台优先级且只回一次', { timeout: 5000 }, async () => {
+  let started;
+  const entered = new Promise(resolve => { started = resolve; });
+  const calls = [];
+  const chatClient = new OpenAICompatibleChatClient({ apiKey: 'fake', model: 'commandcode-http/fake',
+    baseUrl: 'http://fake', fetchImpl: async (_url, request) => {
+      calls.push(request);
+      if (calls.length === 1) {
+        started();
+        return new Promise((_, reject) => request.signal.addEventListener('abort',
+          () => reject(request.signal.reason), { once: true }));
+      }
+      return Response.json({ choices: [{ message: { content: '条件都收到，答案只有一份。' }, finish_reason: 'stop' }] });
+    } });
+  const { service } = createService({ chatClient });
+  const base = { message_type: 'group', group_id: 'g', user_id: 'u', bot_user_id: 'bot' };
+  const send = (id, text, direct) => withReplyPriority(direct, () => service.handleMessage({
+    ...base, text, message_id: id, observe_only: !direct, mentions: direct ? [{ user_id: 'bot' }] : [],
+  }));
+  const first = send('1', '我想请教一个问题', true);
+  await entered;
+  assert.equal(replyPriorityState().activeReplies, 1);
+  const rest = [send('2', '补充第一个条件', false), send('3', '补充第二个条件', false),
+    send('4', '再考虑一下', true), send('5', '这是最后一个条件', false)];
+  assert.equal(calls[0].signal.aborted, true);
+  const results = await Promise.all([first, ...rest]);
+  assert.deepEqual(results.slice(0, 4).map(row => row.mode), Array(4).fill('superseded'));
+  assert.ok(results.at(-1).messages.length > 0);
+  assert.ok(calls.length > 1);
+  assert.ok(calls.every(request => request.headers['X-Longtu-Priority'] === 'foreground'));
+  assert.match(calls.at(-1).body, /我想请教一个问题/);
+  assert.match(calls.at(-1).body, /这是最后一个条件/);
+  assert.equal(service.conversationStore.get('group:g').filter(row => row.role === 'assistant').length, 1);
+  assert.equal(replyPriorityState().activeReplies, 0);
+  assert.equal(currentReplyPriority(), 'background');
 });
 
 test('自然补学句子走受限分类和真实任务入口，不交给人格闲聊，双端权限一致', async () => {

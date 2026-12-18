@@ -8,15 +8,19 @@ const idleWaiters = new Set();
 export const replyPriorityState = () => ({ activeReplies, waitingBackground: idleWaiters.size });
 export const currentReplyPriority = () => context.getStore()?.active && context.getStore().foreground
   ? 'foreground' : 'background';
+export const currentReplySignal = () => context.getStore()?.active ? context.getStore().signal : undefined;
 export const runInBackground = task => context.run(undefined, task);
 
-export async function withReplyPriority(foreground, task) {
-  const lease = { active: true, foreground };
-  if (foreground) activeReplies++;
+export async function withReplyPriority(foreground, task, { signal } = {}) {
+  // The API already holds a lease for an explicit @. A plain follow-up is
+  // promoted here once merging has established that it owns the answer.
+  const acquire = foreground && !(signal && currentReplyPriority() === 'foreground');
+  const lease = { active: true, foreground, signal };
+  if (acquire) activeReplies++;
   try { return await context.run(lease, task); }
   finally {
     lease.active = false;
-    if (foreground && --activeReplies === 0) {
+    if (acquire && --activeReplies === 0) {
       for (const resolve of idleWaiters) resolve();
       idleWaiters.clear();
     }
@@ -24,6 +28,7 @@ export async function withReplyPriority(foreground, task) {
 }
 
 export async function waitForReplyPriority() {
+  currentReplySignal()?.throwIfAborted();
   // Observations may hold the same group's lock as a waiting direct request.
   // Let that handler finish; only independent/detached jobs wait here.
   while (!context.getStore()?.active && activeReplies > 0) {

@@ -1,4 +1,4 @@
-import { currentReplyPriority, waitForReplyPriority } from './reply-priority.js';
+import { currentReplyPriority, currentReplySignal, waitForReplyPriority } from './reply-priority.js';
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 
@@ -103,6 +103,8 @@ export class OpenAICompatibleChatClient {
 
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     const controller = new AbortController();
+    const replySignal = currentReplySignal();
+    const signal = replySignal ? AbortSignal.any([controller.signal, replySignal]) : controller.signal;
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
     const resume = options[CHAT_CONTINUATION];
@@ -135,7 +137,9 @@ export class OpenAICompatibleChatClient {
       }
       // Every HTTP attempt (including tool rounds and compatibility retries)
       // must pass accounting/limits before the provider can charge it.
+      replySignal?.throwIfAborted();
       await options.onBeforeUpstreamRequest?.({ model: this.model });
+      replySignal?.throwIfAborted();
       let response;
       try { response = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
         method: 'POST',
@@ -159,7 +163,7 @@ export class OpenAICompatibleChatClient {
             }
             : {}),
         }),
-        signal: controller.signal,
+        signal,
       }); } catch (error) {
         throw Object.assign(new ChatProviderError(controller.signal.aborted ? `大模型请求超时（${timeoutMs}ms）` : '大模型连接失败', { cause: error }),
           { code: controller.signal.aborted ? 'request_timeout' : 'connection_failed' });
@@ -247,6 +251,7 @@ export class OpenAICompatibleChatClient {
           ...(typeof message.reasoning_content === 'string' ? { reasoning_content: message.reasoning_content } : {}),
         });
         for (const call of parsedCalls) {
+          replySignal?.throwIfAborted();
           let toolResult;
           if (toolCallsUsed >= maxToolCalls || toolRounds >= maxToolRounds) {
             toolResult = '工具调用预算已用完，请直接使用已有信息回答。';
@@ -278,6 +283,8 @@ export class OpenAICompatibleChatClient {
       }
       throw invalidResponse('大模型工具调用轮次超限');
     } catch (error) {
+      // A superseded turn is neither a provider failure nor a timeout.
+      replySignal?.throwIfAborted();
       // Internal, non-enumerable continuation keeps completed tool results and
       // budgets without logging prompts or replaying tool handlers on fallback.
       if (error instanceof ChatProviderError) Object.defineProperty(error, CHAT_CONTINUATION, {

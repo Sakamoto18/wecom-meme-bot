@@ -316,7 +316,8 @@ for (const official of [false, true]) for (const source of ['current', 'quote'])
 
 for (const owner of ['speaker', 'other']) {
   test(`无引用追问按来源选中整组三张图片：${owner}`, async t => {
-    const h = await setup(t, { provider: stage => events(stage === 'reply-image-relevance' ? '{"ids":[0]}' : answer(stage)) });
+    const h = await setup(t, { provider: stage => events(stage === 'reply-turn-plan'
+      ? JSON.stringify({ ...plan, history_ids: [], image_ids: [0] }) : answer(stage)) });
     const send = await api(t, h);
     const pictures = await Promise.all([0xff0000ff, 0x00ff00ff, 0x0000ffff].map(async color =>
       (await new Jimp({ width: 36, height: 36, color }).getBuffer('image/png')).toString('base64')));
@@ -324,8 +325,10 @@ for (const owner of ['speaker', 'other']) {
     await send({ ...base, message_id: 'three-previous', user_id: owner, text: '如何评价？', image_base64s: pictures });
     h.trace.length = 0;
     await send({ ...base, message_id: 'followup', user_id: 'speaker', text: '看完再回答呢？' });
-    const selection = h.trace.find(r => r.source === 'reply-image-relevance');
-    assert.ok(selection);
+    const plans = h.trace.filter(r => r.source === 'reply-turn-plan');
+    assert.equal(plans.length, 1);
+    assert.ok(!h.trace.some(r => ['reply-image-relevance', 'reply-context-relevance'].includes(r.source)));
+    const [selection] = plans;
     assert.equal(selection.wire.params.messages.flatMap(m => m.content).filter(p => p.type === 'image').length, 3);
     const generation = h.trace.find(r => r.source === 'conversation-reply');
     assert.deepEqual(generation.wire.params.messages.flatMap(m => m.content).filter(p => p.type === 'image').map(p => p.image), pictures.map(p => 'data:image/png;base64,' + p));

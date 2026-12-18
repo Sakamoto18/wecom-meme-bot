@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { SwitchableChatClient, httpCooldownMs } from '../src/chat-provider-switch.js';
 import { ChatProviderError, OpenAICompatibleChatClient } from '../src/chat-client.js';
+import { withReplyPriority } from '../src/reply-priority.js';
 import { requestUpstream } from '../services/commandcode-http-adapter/upstream.mjs';
 import { readSettings } from '../services/commandcode-http-adapter/server.mjs';
 
@@ -46,6 +47,20 @@ for (const [code, status] of [
     assert.equal(client.httpCooldownUntil, 0);
   });
 }
+
+test('a superseded turn cannot launch another request or fail over to the official provider', async t => {
+  const controller = new AbortController();
+  const { client, seen } = setup(t, async () => {
+    controller.abort();
+    throw failure('client_cancelled', 499);
+  });
+  await withReplyPriority(true, async () => {
+    await assert.rejects(client.complete([], 'old', { usageSource: 'reply-turn-plan' }), { name: 'AbortError' });
+    await assert.rejects(client.complete([], 'retry', { usageSource: 'conversation-reply' }), { name: 'AbortError' });
+  }, { signal: controller.signal });
+  assert.deepEqual(seen, [['go', 'reply-turn-plan']]);
+  assert.equal(client.httpCooldownUntil, 0);
+});
 
 test('Go receives the entire caller budget without reserving paid fallback time', async t => {
   const now = 1_800_000_000_000;
