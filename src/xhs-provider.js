@@ -87,12 +87,12 @@ export function createXhsProvider(options = {}) {
   const headersJson = String(options.headersJson || '').trim();
   const userAgent = String(options.userAgent || '').trim();
   const cookie = String(options.cookie || '').trim();
-  return async ({ url, platform }) => {
+  return async ({ url, platform, retrieval }) => {
     if (platform !== 'xiaohongshu') return null;
     if (providerUrl) {
       const response = await fetch(providerUrl, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({ url, ...(retrieval ? { retrieval: true } : {}) }),
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!response.ok) throw new Error(`Spider_XHS Provider HTTP ${response.status}`);

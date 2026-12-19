@@ -13,6 +13,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
+from browser_work import browser_pool, sample_cpu, while_connected, metadata_assets, VIDEO, LIVE
+from video_search import manual_check, douyin_state
 from learning_report import render_report
 from tieba_public import read_public as read_tieba_public
 from bilibili_watch import watch_page, watch_url, WatchBusyError, WatchSetupError
@@ -312,7 +314,7 @@ async def read_xhs_page(ctx, url):
     return None
 
 
-async def resolve_xhs_request(url):
+async def resolve_xhs_request(url, retrieval=False):
     """Resolve a note in the logged-in browser, preserving author metadata."""
     ctx = await get_xhs_context()
     data = await read_xhs_page(ctx, url)
@@ -346,84 +348,80 @@ async def resolve_xhs_request(url):
         response_tasks.add(task)
         task.add_done_callback(response_tasks.discard)
 
-    try:
-        page = await ctx.new_page()
-        page.on('response', capture)
+    async with browser_pool.load('xhs-resolve', VIDEO if retrieval else LIVE):
         try:
-            response = await page.goto(
-                url, wait_until='commit', timeout=XHS_NAVIGATION_TIMEOUT_MS,
-            )
-        except PlaywrightTimeoutError:
-            logger.warning('XHS navigation deadline reached; inspecting rendered page')
-            response = None
-        await page.wait_for_timeout(800)
-        deadline = time.monotonic() + XHS_DATA_WAIT_MS / 1000
-        html_text = ''
-        canonical = page.url
-        target_id = urlsplit(canonical).path.rstrip('/').rsplit('/', 1)[-1]
-        author_data = {'author': '', 'avatarUrl': ''}
-        author_checked_at = 0.0
-        while time.monotonic() < deadline:
-            # Captures finish independently; a slow analytics/API body must not
-            # block already available note state or consume the whole deadline.
+            page = await ctx.new_page()
+            await page.route('**/*', metadata_assets)
+            page.on('response', capture)
+            try:
+                response = await page.goto(
+                    url, wait_until='commit', timeout=XHS_NAVIGATION_TIMEOUT_MS,
+                )
+            except PlaywrightTimeoutError:
+                logger.warning('XHS navigation deadline reached; inspecting rendered page')
+                response = None
+            await page.wait_for_timeout(800)
+            deadline = time.monotonic() + XHS_DATA_WAIT_MS / 1000
+            html_text = ''
             canonical = page.url
             target_id = urlsplit(canonical).path.rstrip('/').rsplit('/', 1)[-1]
-            if time.monotonic() - author_checked_at >= 1.0:
-                author_checked_at = time.monotonic()
+            author_data = {'author': '', 'avatarUrl': ''}
+            author_checked_at = 0.0
+            while time.monotonic() < deadline:
+                # Captures finish independently; a slow analytics/API body must not
+                # block already available note state or consume the whole deadline.
+                canonical = page.url
+                target_id = urlsplit(canonical).path.rstrip('/').rsplit('/', 1)[-1]
+                if time.monotonic() - author_checked_at >= 1.0:
+                    author_checked_at = time.monotonic()
+                    with suppress(Exception):
+                        rendered = await asyncio.wait_for(rendered_xhs_author(page), 1)
+                        author_data = {
+                            'author': author_data.get('author') or rendered.get('author') or '',
+                            'avatarUrl': author_data.get('avatarUrl') or rendered.get('avatarUrl') or '',
+                        }
+                # Prefer structured note/API data over OG metadata so a video
+                # cover is never returned as a gallery before its stream arrives.
                 with suppress(Exception):
-                    rendered = await asyncio.wait_for(rendered_xhs_author(page), 1)
-                    author_data = {
-                        'author': author_data.get('author') or rendered.get('author') or '',
-                        'avatarUrl': author_data.get('avatarUrl') or rendered.get('avatarUrl') or '',
-                    }
-            # Prefer structured note/API data over OG metadata so a video
-            # cover is never returned as a gallery before its stream arrives.
-            with suppress(Exception):
-                state = await asyncio.wait_for(page.evaluate('() => window.__INITIAL_STATE__ || null'), 1)
-                parsed = _find_xhs_note(state, target_id=target_id)
-                if parsed:
-                    return merge_xhs_author(parsed, author_data)
-            with suppress(Exception):
-                for script in await asyncio.wait_for(page.locator('script').all_text_contents(), 1):
-                    source = script.strip()
-                    if not source or not source.startswith(('{', '[')):
-                        continue
-                    parsed = _find_xhs_note(json.loads(source), target_id=target_id)
+                    state = await asyncio.wait_for(page.evaluate('() => window.__INITIAL_STATE__ || null'), 1)
+                    parsed = _find_xhs_note(state, target_id=target_id)
                     if parsed:
                         return merge_xhs_author(parsed, author_data)
-            for payload in payloads:
-                parsed = _find_xhs_note(payload, target_id=target_id)
-                if parsed:
-                    return merge_xhs_author(parsed, author_data)
-            await page.wait_for_timeout(250)
-        html_text = await page.content()
-        if is_note_url(canonical):
-            with suppress(Exception):
-                parsed = parse_public_note(html_text, canonical)
-                if parsed:
-                    return merge_xhs_author(parsed, author_data)
-        marker = xhs_removed_marker(await page.locator('body').inner_text())
-        if marker:
-            raise ValueError(f'content_removed: 小红书提示「{marker}」')
-        status = await xhs_login_state()
-        if not status['logged_in']:
-            raise ValueError('小红书登录态无效，请访问 /xhs-login.png 扫码登录')
-        safe_url = urlsplit(canonical)
-        logger.warning(
-            'XHS page no data url=%s title=%s final_path=%s payloads=%d body=%s',
-            f'{safe_url.netloc}{safe_url.path}',
-            (await page.title())[:120], safe_url.path, len(payloads),
-            ' '.join((await page.locator('body').inner_text())[:240].split()),
-        )
-        raise ValueError('小红书页面未返回可用笔记数据')
-    finally:
-        if page is not None:
-            page.remove_listener('response', capture)
-            with suppress(Exception):
-                await asyncio.wait_for(page.close(), 2)
-        for task in response_tasks:
-            task.cancel()
-        await asyncio.gather(*response_tasks, return_exceptions=True)
+                with suppress(Exception):
+                    for script in await asyncio.wait_for(page.locator('script').all_text_contents(), 1):
+                        source = script.strip()
+                        if not source or not source.startswith(('{', '[')):
+                            continue
+                        parsed = _find_xhs_note(json.loads(source), target_id=target_id)
+                        if parsed:
+                            return merge_xhs_author(parsed, author_data)
+                for payload in payloads:
+                    parsed = _find_xhs_note(payload, target_id=target_id)
+                    if parsed:
+                        return merge_xhs_author(parsed, author_data)
+                await page.wait_for_timeout(250)
+            html_text = await page.content()
+            if is_note_url(canonical):
+                with suppress(Exception):
+                    parsed = parse_public_note(html_text, canonical)
+                    if parsed:
+                        return merge_xhs_author(parsed, author_data)
+            marker = xhs_removed_marker(await page.locator('body').inner_text())
+            if marker:
+                raise ValueError(f'content_removed: 小红书提示「{marker}」')
+            status = await xhs_login_state()
+            if not status['logged_in']:
+                raise ValueError('小红书登录态无效，请访问 /xhs-login.png 扫码登录')
+            logger.warning('XHS page no data payloads=%d', len(payloads))
+            raise ValueError('小红书页面未返回可用笔记数据')
+        finally:
+            if page is not None:
+                page.remove_listener('response', capture)
+                with suppress(Exception):
+                    await asyncio.wait_for(page.close(), 2)
+            for task in response_tasks:
+                task.cancel()
+            await asyncio.gather(*response_tasks, return_exceptions=True)
 
 
 async def get_bilibili_context():
@@ -545,12 +543,16 @@ async def lifespan(app):
     # This lock is held for the entire process lifetime, including browser startup.
     profile_guard = acquire_profile(douyin_profile_path())
     xhs_profile_guard = None
+    monitor = asyncio.create_task(sample_cpu(browser_pool))
     try:
         xhs_profile_guard = acquire_profile(xhs_profile_path())
         await get_context()
         logger.info('Douyin browser ready; persistent login profile preserved')
         yield
     finally:
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
+        await manual_check.close()
         await asr_worker.close()
         if bilibili_context is not None:
             with suppress(Exception):
@@ -594,6 +596,7 @@ async def tieba_read(body: TiebaReadRequest):
 
 class Req(BaseModel):
     url: str
+    retrieval: bool = False
 
 
 @app.get('/healthz')
@@ -608,19 +611,39 @@ async def health():
 @app.get('/login.png')
 async def login_png():
     global login_page
+    page = manual_check.current()
+    if page:
+        return Response(await page.screenshot(type='png', full_page=False), media_type='image/png')
     ctx = await get_context()
     if login_page is None or login_page.is_closed():
         login_page = await ctx.new_page()
+        expire_login_page(login_page)
         await login_page.goto('https://www.douyin.com/', wait_until='domcontentloaded', timeout=20000)
     return Response(await login_page.screenshot(type='png', full_page=False), media_type='image/png')
 
 
+_login_timers = set()
+
+
+def expire_login_page(page):
+    async def expire():
+        await asyncio.sleep(300)
+        with suppress(Exception):
+            await asyncio.wait_for(page.close(), 2)
+    task = asyncio.create_task(expire())
+    _login_timers.add(task)
+    task.add_done_callback(_login_timers.discard)
+
+
 @app.get('/login-status')
 async def login_status():
-    if login_page is None or login_page.is_closed():
-        return {'logged_in': False, 'browser_ready': context is not None}
-    text = (await login_page.locator('body').inner_text())[:5000]
-    return {'logged_in': bool('登录' not in text or '我的' in text or '退出登录' in text)}
+    page = manual_check.current() or login_page
+    try:
+        state = await asyncio.wait_for(douyin_state(page), 2)
+    except Exception:
+        state = 'unknown'
+    return {'logged_in': {'logged_in': True, 'login_required': False}.get(state),
+            'state': state, 'manual_check': bool(manual_check.current()), 'browser_ready': context is not None}
 
 
 @app.get('/bilibili-login.png')
@@ -629,6 +652,7 @@ async def bilibili_login_png():
     ctx = await get_bilibili_context()
     if bilibili_login_page is None or bilibili_login_page.is_closed():
         bilibili_login_page = await ctx.new_page()
+        expire_login_page(bilibili_login_page)
         await bilibili_login_page.goto('https://www.bilibili.com/', wait_until='domcontentloaded', timeout=20000)
     return Response(await bilibili_login_page.screenshot(type='png', full_page=False), media_type='image/png')
 
@@ -723,6 +747,7 @@ async def xhs_login_png():
     ctx = await get_xhs_context()
     if xhs_login_page is None or xhs_login_page.is_closed():
         xhs_login_page = await ctx.new_page()
+        expire_login_page(xhs_login_page)
         await xhs_login_page.goto(
             'https://www.xiaohongshu.com/',
             wait_until='domcontentloaded', timeout=XHS_NAVIGATION_TIMEOUT_MS,
@@ -754,7 +779,10 @@ async def xhs_resolve(req: Req):
             logger.info('XHS resolve start queue_ms=%d', (time.monotonic() - started) * 1000)
             stage = 'resolve'
             async with asyncio.timeout(RESOLVE_TIMEOUT):
-                data = await resolve_xhs_request(req.url)
+                if getattr(req, 'retrieval', False):
+                    data = await resolve_xhs_request(req.url, retrieval=True)
+                else:
+                    data = await resolve_xhs_request(req.url)
             logger.info('XHS resolve ok duration_ms=%d kind=%s images=%d author=%s',
                         (time.monotonic() - started) * 1000,
                         data.get('media_type', ''), len(data.get('images') or []),
@@ -780,11 +808,26 @@ class VideoLookup(BaseModel):
 
 
 _video_slots = {'bilibili': asyncio.Semaphore(1), 'douyin': asyncio.Semaphore(1),
-                'xiaohongshu': xhs_search_slots}
+                'xiaohongshu': asyncio.Semaphore(1)}
 
 
 @app.post('/video/search')
-async def video_lookup(req: VideoLookup):
+async def video_lookup(req: VideoLookup, request: Request):
+    return await while_connected(request, run_video_lookup(req))
+
+
+async def search_context(factory):
+    # Browser startup owns a persistent profile. Finish that shared startup
+    # even if its first search disconnects, without opening the search tab.
+    task = asyncio.create_task(factory())
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+async def run_video_lookup(req: VideoLookup):
     from video_search import search_videos, sample_video
     site = req.provider
     context_for = {'bilibili': get_bilibili_context, 'douyin': get_context,
@@ -792,14 +835,15 @@ async def video_lookup(req: VideoLookup):
     if site not in context_for or not (req.query.strip() or req.sample_id):
         return {'status': 'failed', 'code': 'invalid'}
     slot = _video_slots[site]
-    if slot.locked():
-        return {'status': 'failed', 'code': 'busy'}
+    if site == 'douyin' and not req.sample_id and manual_check.current():
+        return {'status': 'failed', 'code': 'challenge'}
     try:
-        async with slot, asyncio.timeout(36 if req.sample_id else 32):
+        async with asyncio.timeout(36 if req.sample_id else 32), slot, browser_pool.load('video-' + site, VIDEO):
             if req.sample_id:
                 frames = await sample_video(context_for[site], site, req.sample_id)
                 return {'status': 'success', 'frames': frames}
-            rows = await search_videos(await context_for[site](), site, req.query.strip(), req.visual)
+            ctx = await search_context(context_for[site])
+            rows = await search_videos(ctx, site, req.query.strip(), req.visual)
             return {'status': 'success', 'results': rows}
     except SearchUnavailable as error:
         return {'status': 'failed', 'code': error.code}
@@ -815,20 +859,24 @@ class XhsSearchRequest(BaseModel):
     limit: int = Field(default=3, ge=1, le=3)
     include_comments: bool = False
     read_images: bool = False
+    priority: int = Field(default=1, ge=1, le=4)
 
 
 @app.post('/xhs/search')
-async def xhs_search(req: XhsSearchRequest):
-    # A saturated background search must not queue ahead of group replies.
+async def xhs_search(req: XhsSearchRequest, request: Request):
+    return await while_connected(request, run_xhs_search(req))
+
+
+async def run_xhs_search(req: XhsSearchRequest):
     try:
-        await asyncio.wait_for(xhs_search_slots.acquire(), 0.2)
-    except TimeoutError:
-        return {'status': 'failed', 'code': 'busy'}
-    try:
-        async with asyncio.timeout(35):
-            ctx = await get_xhs_context()
+        async with asyncio.timeout(35), xhs_search_slots:
+            if xhs_context is None:
+                async with browser_pool.load('xhs-start', req.priority):
+                    ctx = await search_context(get_xhs_context)
+            else:
+                ctx = xhs_context
             return await search_notes(ctx, req.query.strip(), limit=req.limit,
-                                      include_comments=req.include_comments, read_images=req.read_images)
+                                      include_comments=req.include_comments, read_images=req.read_images, priority=req.priority)
     except SearchUnavailable as error:
         return {'status': 'failed', 'code': error.code}
     except TimeoutError:
@@ -837,8 +885,6 @@ async def xhs_search(req: XhsSearchRequest):
         # Do not log browser exceptions: they can contain signed URLs/session data.
         logger.warning('XHS search unavailable')
         return {'status': 'failed', 'code': 'unavailable'}
-    finally:
-        xhs_search_slots.release()
 
 
 # 作品被删或下架时，抖音整页只给一句提示。把这种情况和"我们没抓到"分开，
@@ -1001,51 +1047,45 @@ async def resolve(req: Req):
             result = await read_public_page(ctx, req.url)
             state['method'] = 'public_html' if result else 'browser'
             if result is None:
-                page = await ctx.new_page()
-                # Metadata contains the original asset URLs. Downloading/displaying
-                # those assets here only competes with QQ downloads and hydration.
-                async def metadata_resources(route):
-                    if route.request.resource_type in {'image', 'media', 'font'}:
-                        await route.abort()
-                    else:
-                        await route.continue_()
-                await page.route('**/*', metadata_resources)
-                payloads = []
-                capture_tasks = set()
-                capture_event = asyncio.Event()
+                async with browser_pool.load('douyin-resolve', VIDEO if getattr(req, 'retrieval', False) else LIVE):
+                    page = await ctx.new_page()
+                    await page.route('**/*', metadata_assets)
+                    payloads = []
+                    capture_tasks = set()
+                    capture_event = asyncio.Event()
 
-                async def capture_detail(response):
-                    parsed = urlsplit(response.url)
-                    host = (parsed.hostname or '').lower().rstrip('.')
-                    if not (host == 'douyin.com' or host.endswith('.douyin.com')):
-                        return
-                    if parsed.path.rstrip('/') != globals().get(
-                        'DOUYIN_DETAIL_PATH', '/aweme/v1/web/aweme/detail',
-                    ):
-                        return
-                    if response.status != 200:
-                        return
-                    with suppress(Exception):
-                        payload = await response.json()
-                        if len(payloads) < 20:
-                            payloads.append(payload)
-                            capture_event.set()
+                    async def capture_detail(response):
+                        parsed = urlsplit(response.url)
+                        host = (parsed.hostname or '').lower().rstrip('.')
+                        if not (host == 'douyin.com' or host.endswith('.douyin.com')):
+                            return
+                        if parsed.path.rstrip('/') != globals().get(
+                            'DOUYIN_DETAIL_PATH', '/aweme/v1/web/aweme/detail',
+                        ):
+                            return
+                        if response.status != 200:
+                            return
+                        with suppress(Exception):
+                            payload = await response.json()
+                            if len(payloads) < 20:
+                                payloads.append(payload)
+                                capture_event.set()
 
-                def capture(response):
-                    task = asyncio.create_task(capture_detail(response))
-                    capture_tasks.add(task)
-                    task.add_done_callback(capture_tasks.discard)
+                    def capture(response):
+                        task = asyncio.create_task(capture_detail(response))
+                        capture_tasks.add(task)
+                        task.add_done_callback(capture_tasks.discard)
 
-                state['payloads'] = payloads
-                state['capture_event'] = capture_event
-                page.on('response', capture)
-                try:
-                    result = await read_page(page, req.url, payloads, state)
-                finally:
-                    page.remove_listener('response', capture)
-                    for task in capture_tasks:
-                        task.cancel()
-                    await asyncio.gather(*capture_tasks, return_exceptions=True)
+                    state['payloads'] = payloads
+                    state['capture_event'] = capture_event
+                    page.on('response', capture)
+                    try:
+                        result = await read_page(page, req.url, payloads, state)
+                    finally:
+                        page.remove_listener('response', capture)
+                        for task in capture_tasks:
+                            task.cancel()
+                        await asyncio.gather(*capture_tasks, return_exceptions=True)
         logger.info('Douyin resolve ok source=%s duration_ms=%d kind=%s cover=%s images=%d method=%s',
                     label, (time.monotonic()-started)*1000,
                     result['data'].get('media_type', ''), bool(result['data']['cover']),

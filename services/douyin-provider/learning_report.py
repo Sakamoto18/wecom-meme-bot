@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import html
+from browser_work import browser_pool, SCHEDULED, metadata_assets
 import re
 from contextlib import suppress
 from urllib.parse import urlsplit
@@ -41,15 +42,17 @@ async def load_cover(context, bvid):
                 if payload.get('code') == 0:
                     url = payload.get('data', {}).get('pic', '')
             if not url:
-                page = await context.new_page()
-                await page.goto(f'https://www.bilibili.com/video/{bvid}', wait_until='domcontentloaded', timeout=20000)
-                try:
-                    await page.wait_for_function("""() => window.__INITIAL_STATE__?.videoData?.pic ||
-                      document.querySelector('meta[property="og:image"]')?.content""", timeout=8000)
-                except Exception as error:
-                    raise ValueError(f'{bvid} 网页未返回封面：{(await page.title())[:80]}') from error
-                url = await page.evaluate("""() => window.__INITIAL_STATE__?.videoData?.pic ||
-                  document.querySelector('meta[property="og:image"]').content""")
+                async with browser_pool.load('report-cover', SCHEDULED):
+                    page = await context.new_page()
+                    await page.route('**/*', metadata_assets)
+                    await page.goto(f'https://www.bilibili.com/video/{bvid}', wait_until='domcontentloaded', timeout=20000)
+                    try:
+                        await page.wait_for_function("""() => window.__INITIAL_STATE__?.videoData?.pic ||
+                          document.querySelector('meta[property="og:image"]')?.content""", timeout=8000)
+                    except Exception as error:
+                        raise ValueError(f'{bvid} 网页未返回封面：{(await page.title())[:80]}') from error
+                    url = await page.evaluate("""() => window.__INITIAL_STATE__?.videoData?.pic ||
+                      document.querySelector('meta[property="og:image"]').content""")
             # Only a static cover image is read. No media URL/video is fetched.
             response = await context.request.get(cover_url(url), timeout=10000, max_redirects=0)
             mime = response.headers.get('content-type', '').split(';')[0]
@@ -135,7 +138,7 @@ async def render_report(browser, text, items=None, source_context=None):
     await asyncio.gather(*(get_cover(item) for item in items))
     context = await browser.new_context(viewport={'width': 1600, 'height': 1000}, device_scale_factor=1)
     try:
-        async with asyncio.timeout(20):
+        async with browser_pool.load('report-image', SCHEDULED), asyncio.timeout(20):
             await context.route('**/*', lambda route: route.abort())
             page = await context.new_page()
             await page.set_content(report_html(text, items, covers), wait_until='load')

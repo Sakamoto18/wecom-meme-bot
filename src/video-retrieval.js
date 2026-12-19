@@ -154,7 +154,7 @@ async function selectVideo(rows, context) {
   }
   if (visual && nativeSearch?.cover) {
     const targets = rows.filter(row => row.cover).slice(0, 5);
-    const covers = await Promise.allSettled(targets.map(r => nativeSearch.cover(r.provider, r.cover)));
+    const covers = await Promise.allSettled(targets.map(r => nativeSearch.cover(r.provider, r.cover, context.signal)));
     covers.forEach((out, i) => { if (out.value) attach(targets[i].id, '封面', out.value); });
   }
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -181,10 +181,29 @@ async function selectVideo(rows, context) {
   }
 }
 
-export async function retrieveVideoReply({ request, questionEvidence, imageBlocks = [], history = [],
+export async function retrieveVideoReply(options) {
+  const owner = new AbortController();
+  const signal = options.signal ? AbortSignal.any([owner.signal, options.signal]) : owner.signal;
+  const monitor = options.stopped && setInterval(() => {
+    if (options.stopped()) owner.abort();
+  }, 250);
+  monitor?.unref();
+  try {
+    return await retrieve({ ...options, signal });
+  } catch (error) {
+    if (options.stopped?.()) return { mode: 'admin-stop-preempted', messages: [] };
+    throw error;
+  } finally {
+    clearInterval(monitor);
+    owner.abort();
+  }
+}
+
+async function retrieve({ request, questionEvidence, imageBlocks = [], history = [],
   chatClient, webSearch, nativeSearch, searchEnabled = true, mediaResolver, allowProvider = () => true,
   resolveOptions = {}, recordUsage = () => {}, rejected = [], signal, stopped, trace = () => {}, matchCache,
 }) {
+  resolveOptions = { ...resolveOptions, retrieval: true };
   const check = () => {
     signal?.throwIfAborted();
     if (stopped?.()) throw new Error('video-request-stopped');
@@ -193,9 +212,11 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
   const strict = request.strict === true;
   const seen = new Set(rejected);
   let failed = false, incomplete = false;
-  const accessFailures = new Set();
+  const accessFailures = new Map();
+  const forceRefresh = Boolean(request.refresh || request.excludePrevious);
+  let staleSource = false;
   const prepared = new Map();
-  const context = { chatClient, request, questionEvidence, imageBlocks, history, nativeSearch, check,
+  const context = { chatClient, request, questionEvidence, imageBlocks, history, nativeSearch, check, signal,
     localSample: mediaResolver?.enabled && Boolean(mediaResolver.getMediaFile),
     async framesFor(target) {
       if (mediaResolver?.enabled && mediaResolver.getMediaFile && allowProvider(target.provider)) {
@@ -208,7 +229,7 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
         } catch { check(); }
       }
       check();
-      return target.sampleId && nativeSearch?.sample ? nativeSearch.sample(target.provider, target.sampleId) : [];
+      return target.sampleId && nativeSearch?.sample ? nativeSearch.sample(target.provider, target.sampleId, signal) : [];
     } };
   const queries = [...new Set((request.queries || []).map(q => clean(q, 240)).filter(Boolean))].slice(0, 2);
   // A named title is a useful standalone site query, even if the planner
@@ -231,34 +252,44 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
     site, title || allowed[0], request.author || '',
   ])).digest('hex');
   let reused = false;
+  async function verify(rows) {
+    const started = Date.now();
+    let hit;
+    try {
+      hit = await selectVideo(rows, context);
+      return hit;
+    } finally {
+      trace({ stage: 'verify', ms: Date.now() - started, count: rows.length, matched: Boolean(hit) });
+    }
+  }
+
   async function cachedMatch(sites) {
-    if (!cacheable) return null;
+    if (!cacheable || forceRefresh) return null;
     const rows = [];
-    const available = new Map();
     for (const site of sites) {
       const key = matchKey(site);
       const entry = matchCache.get(key);
       if (!entry) continue;
-      check();
-      const { url, provider } = entry.row;
-      const media = entry.expires > Date.now()
-        ? await mediaResolver.resolve({ url, provider }, { cacheOnly: true }).catch(() => null) : null;
-      if (!media) {
+      if (entry.expires <= Date.now()) {
         matchCache.delete(key);
         continue;
       }
       rows.push({ ...entry.row, id: String(rows.length + 1) });
-      available.set(url, media);
     }
     if (!rows.length) return null;
-    // Do not consume the normal search's seen set on an inconclusive hint.
+    // A new request must agree with the public metadata before reusing anything.
     let hit;
-    try { hit = await selectVideo(rows, context); }
+    try { hit = await verify(rows); }
     catch { check(); }
     if (!hit) return null;
-    prepared.set(hit.url, available.get(hit.url));
-    reused = true;
-    trace({ stage: 'cache', provider: hit.provider, count: 1 });
+    const { url, provider } = hit;
+    const media = await mediaResolver.resolve({ url, provider }, { cacheOnly: true }).catch(() => null);
+    check();
+    if (media) {
+      prepared.set(url, media);
+      reused = true;
+    }
+    trace({ stage: media ? 'cache' : 'source-cache', provider, count: 1 });
     return hit;
   }
 
@@ -286,7 +317,7 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
     }
     trace({ stage, count: rows.length });
     if (!rows.length) return null;
-    try { return await selectVideo(rows, context); }
+    try { return await verify(rows); }
     catch {
       check();
       incomplete = true;
@@ -294,20 +325,26 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
     }
   }
 
-  async function searchProviders(sites, query, unavailable) {
+  async function* searchProviders(sites, query, unavailable) {
     const started = Date.now();
     const remaining = new Map();
     for (const site of sites) {
       const search = async () => {
         try {
           if (!nativeSearch) throw Error('unconfigured');
-          const results = await nativeSearch.search(site, query, Boolean(request.visual));
+          const results = await nativeSearch.search(site, query, Boolean(request.visual), {
+            signal, forceRefresh: forceRefresh || staleSource, trace,
+          });
           if (!Array.isArray(results)) throw Error('unavailable');
           const items = results.slice(0, 5);
           trace({ stage: 'provider', provider: site, count: items.length, ms: Date.now() - started,
             method: items[0]?.source === 'site-api' ? 'site-api' : 'browser' });
           return { site, items };
         } catch (error) {
+          if (signal.aborted) {
+            trace({ stage: 'cancelled', provider: site, ms: Date.now() - started });
+            return { site, items: [] };
+          }
           const message = error?.name === 'TimeoutError' ? 'timeout' : error?.message;
           const reason = ['busy', 'timeout', 'login_required', 'challenge'].includes(message) ? message : 'unavailable';
           trace({ stage: 'unavailable', provider: site, ms: Date.now() - started, reason });
@@ -329,24 +366,24 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
         if (!reason) continue;
         failed = true;
         unavailable.add(site);
-        if (reason === 'login_required' || reason === 'challenge') accessFailures.add(site);
+        if (['login_required', 'challenge', 'timeout', 'busy'].includes(reason)) accessFailures.set(site, reason);
       }
       const rows = Array.from({ length: 5 }, (_, i) => results.flatMap(({ site, items }) =>
         items[i] ? [{ item: items[i], origin: site, rank: i + 1 }] : [])).flat();
       if (!rows.length) continue;
       const hit = await choose(rows, results.map(r => r.site).join('+'));
-      if (hit) return hit;
-      selectedOnce = true;
+      if (hit) yield hit;
+      else selectedOnce = true;
     }
     return null;
   }
 
-  async function find() {
+  async function* find() {
     const supplied = ['userText', 'quotedText'].flatMap(field =>
       extractMediaUrls({ text: questionEvidence?.[field] || '' }).map(url => ({ item: { url }, origin: field })));
     if (supplied.length) {
       const hit = await choose(supplied, 'supplied');
-      if (hit) return hit;
+      if (hit) { yield hit; return; }
     }
     if (!searchEnabled || !allowed.length) return null;
     if (nativeSearch || preferred) {
@@ -357,25 +394,34 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
       const unavailable = new Set();
       for (const group of groups) {
         const cached = await cachedMatch(group);
-        if (cached) return cached;
+        if (cached) {
+          yield cached;
+          // A stale signed link must not pin either cache to a dead source.
+          const key = matchKey(cached.provider);
+          if (matchCache.get(key)?.row.url === cached.url) matchCache.delete(key);
+          staleSource = true;
+          reused = false;
+          prepared.delete(cached.url);
+        }
         for (const query of allowed) {
           check();
           const sites = group.filter(site => !unavailable.has(site));
           if (!sites.length) break;
-          const hit = await searchProviders(sites, query, unavailable);
-          if (hit) return hit;
+          yield* searchProviders(sites, query, unavailable);
+          if (fallback) return;
         }
         // A busy browser or login wall does not establish an empty result.
         // Try the public index restricted to these same sites before widening.
         const blocked = group.filter(site => unavailable.has(site));
         if (blocked.length && webSearch?.search) {
           const hit = await searchIndex(allowed.slice(0, 1), blocked);
-          if (hit) return hit;
+          if (hit) { yield hit; return; }
         }
       }
     }
     if (!webSearch?.search || strict) return null;
-    return searchIndex(allowed);
+    const hit = await searchIndex(allowed);
+    if (hit) yield hit;
   }
 
   async function searchIndex(words, sites = []) {
@@ -383,7 +429,7 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
     const search = evidenceScopedSearch(webSearch, questionEvidence);
     const web = await Promise.allSettled(words.map(query => search.search(query, {
       ...(sites.length ? { includeDomains: sites.map(site => site + '.com') } : {}),
-      query, mode: 'general', sources: ['web'], semanticCandidates: true, usageSource: 'video-retrieval-search',
+      query, forceRefresh: forceRefresh || staleSource, mode: 'general', sources: ['web'], semanticCandidates: true, usageSource: 'video-retrieval-search',
     })));
     failed ||= web.every(out => out.status === 'rejected');
     const items = web.flatMap(out => (out.value?.results || []).map(item => ({ item, origin: 'web' })));
@@ -394,60 +440,66 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
     }), 'index-' + sites.join('+'));
   }
 
-  let selected;
-  try {
+  let fallback;
+  for await (const selected of find()) {
     check();
-    selected = await find();
+    const result = await capture(selected);
     check();
-  } catch (error) {
-    if (stopped?.()) return { mode: 'admin-stop-preempted', messages: [] };
-    throw error;
+    if (!['capture-failed', 'not-video'].includes(result.status)) return result;
+    fallback ||= result;
   }
-  if (!selected) {
+  check();
+  if (fallback) return fallback;
+  {
     if (!searchEnabled || (!nativeSearch && !webSearch?.search)) return textReply('search-disabled', '这轮没有联网搜索，也没有可用的视频链接。');
     if (strict && !preferred) return textReply('clarify', '要限定在哪个平台找这条视频？');
     if (strict && !allowProvider(preferred)) return textReply('provider-disabled', '本群没有开启指定平台的检索和抓取。');
     if (accessFailures.size) {
       const names = { bilibili: 'B站', douyin: '抖音', xiaohongshu: '小红书' };
-      const denied = [...accessFailures].map(site => names[site]).join('、');
-      return textReply('search-failed', denied + '需要登录或验证，暂时没法确认视频来源。');
+      const reason = { challenge: '需要完成验证', login_required: '需要登录', timeout: '搜索超时', busy: '搜索繁忙' };
+      const denied = [...accessFailures].map(([site, code]) => names[site] + reason[code]).join('，');
+      return textReply('search-failed', denied + '，暂时没法确认视频来源。');
     }
     if (failed) return textReply('search-failed', '这次有搜索渠道未能完成，暂时没法确认视频来源。');
     if (!allowed.length) return textReply('clarify', '能再给个视频标题、作者或画面截图吗？');
     if (incomplete) return textReply(nativeSearch ? 'verification-failed' : 'not-found', '有候选视频，但这次没核对成功。');
     return textReply('not-found', '没找到能确认是这条的视频链接。');
   }
-  const url = selected.url, provider = captureProvider(url);
-  const link = (status, reason = '') => textReply(status, [reason, url].filter(Boolean).join('\n'), url);
-  if (!provider) return link('link');
-  if (!allowProvider(provider)) return link('provider-disabled', '本群未开启这个平台的视频抓取，链接在这：');
-  if (!mediaResolver?.enabled) return link('media-disabled', '视频抓取暂未开启，先给你链接：');
-  const candidate = { url, provider };
-  const startedAt = Date.now();
-  let resolved;
-  try { resolved = prepared.get(url) || await mediaResolver.resolve(candidate, resolveOptions); }
-  catch {
-    // A verified source survives extraction failure; never lose it or claim delivery.
-    try { recordUsage({ provider, operation: 'resolve', status: 'failed', errorStage: 'resolve',
-      sourceUrlHash: createHash('sha256').update(url).digest('hex'), durationMs: Date.now() - startedAt }); } catch { /* telemetry */ }
-    return link('capture-failed', '链接找到了，但视频没抓下来：');
+  async function capture(selected) {
+    const url = selected.url, provider = captureProvider(url);
+    const link = (status, reason = '') => textReply(status, [reason, url].filter(Boolean).join('\n'), url);
+    if (!provider) return link('link');
+    if (!allowProvider(provider)) return link('provider-disabled', '本群未开启这个平台的视频抓取，链接在这：');
+    if (!mediaResolver?.enabled) return link('media-disabled', '视频抓取暂未开启，先给你链接：');
+    const candidate = { url, provider };
+    const startedAt = Date.now();
+    let resolved;
+    try { resolved = prepared.get(url) || await mediaResolver.resolve(candidate, resolveOptions); }
+    catch {
+      // A verified source survives extraction failure; never lose it or claim delivery.
+      try { recordUsage({ provider, operation: 'resolve', status: 'failed', errorStage: 'resolve',
+        sourceUrlHash: createHash('sha256').update(url).digest('hex'), durationMs: Date.now() - startedAt }); } catch { /* telemetry */ }
+      trace({ stage: 'resolve', provider, ms: Date.now() - startedAt, success: false });
+      return link('capture-failed', '链接找到了，但视频没抓下来：');
+    }
+    trace({ stage: 'resolve', provider, ms: Date.now() - startedAt, success: Boolean(resolved?.url || resolved?.mediaItems?.length) });
+    signal?.throwIfAborted();
+    if (stopped?.()) return { mode: 'admin-stop-preempted', messages: [] };
+    try { recordUsage({ provider, operation: reused ? 'cache' : 'resolve', sourceUrlHash: createHash('sha256').update(url).digest('hex'),
+      durationMs: Date.now() - startedAt, downloadBytes: reused ? 0 : resolved?.downloadBytes,
+      outputBytes: reused ? 0 : resolved?.outputBytes }); } catch { /* telemetry */ }
+    if (!resolved || typeof resolved !== 'object') return link('capture-failed', '链接找到了，但视频没抓下来：');
+    if (resolved.contentKind === 'gallery') return link('not-video', '这个链接解析出来是图文，没有可发送的视频：');
+    const messages = videoMessagesFor(candidate, resolved).map(item => ({ ...item, sourceUrl: url }));
+    if (!messages.length) return link('capture-failed', '链接找到了，但视频没抓下来：');
+    if (cacheable && !reused && selected.origin === provider) {
+      // Never cache user/quote URLs, outside links, history, or sampling handles.
+      const { cover, sampleId, ...row } = selected;
+      const key = matchKey(provider);
+      matchCache.delete(key);
+      if (matchCache.size >= 128) matchCache.delete(matchCache.keys().next().value);
+      matchCache.set(key, { row, expires: Date.now() + 30 * 60_000 });
+    }
+    return { mode: 'media', status: 'resolved', sourceUrl: url, messages };
   }
-  signal?.throwIfAborted();
-  if (stopped?.()) return { mode: 'admin-stop-preempted', messages: [] };
-  try { recordUsage({ provider, operation: reused ? 'cache' : 'resolve', sourceUrlHash: createHash('sha256').update(url).digest('hex'),
-    durationMs: Date.now() - startedAt, downloadBytes: reused ? 0 : resolved?.downloadBytes,
-    outputBytes: reused ? 0 : resolved?.outputBytes }); } catch { /* telemetry */ }
-  if (!resolved || typeof resolved !== 'object') return link('capture-failed', '链接找到了，但视频没抓下来：');
-  if (resolved.contentKind === 'gallery') return link('not-video', '这个链接解析出来是图文，没有可发送的视频：');
-  const messages = videoMessagesFor(candidate, resolved).map(item => ({ ...item, sourceUrl: url }));
-  if (!messages.length) return link('capture-failed', '链接找到了，但视频没抓下来：');
-  if (cacheable && !reused && selected.origin === provider) {
-    // Never cache user/quote URLs, outside links, history, or sampling handles.
-    const { cover, sampleId, ...row } = selected;
-    const key = matchKey(provider);
-    matchCache.delete(key);
-    if (matchCache.size >= 128) matchCache.delete(matchCache.keys().next().value);
-    matchCache.set(key, { row, expires: Date.now() + mediaResolver.cacheTtlMs });
-  }
-  return { mode: 'media', status: 'resolved', sourceUrl: url, messages };
 }

@@ -1,3 +1,5 @@
+import { waitForReplyPriority } from './reply-priority.js';
+
 // Full web-learning reports use the same image renderer as daily reports.
 // Short progress/help responses stay text; never retry a QQ send here.
 export async function renderWebLearningResponse(result, render) {
@@ -37,6 +39,7 @@ export function createLearningReportRenderer(providerUrl, fetchImpl = fetch) {
   let cachedImage;
   const root = String(providerUrl || '').replace(/\/(?:resolve)?$/u, '');
   return async (text, items = []) => {
+    await waitForReplyPriority();
     const key = JSON.stringify({ text, items });
     if (!root) throw new Error('学习报告图片未配置网页 provider');
     if (key !== cachedText || !cachedImage) {

@@ -821,7 +821,7 @@ export async function createQqRuntime() {
     ) ?? 6 * 60 * 60 * 1000,
     memeCacheTtlMs: parsePositiveInteger(
       process.env.WEB_SEARCH_MEME_CACHE_TTL_MS,
-    ) ?? 12 * 60 * 60 * 1000,
+    ) ?? 24 * 60 * 60 * 1000,
     longtuCacheTtlMs: parsePositiveInteger(
       process.env.WEB_SEARCH_LONGTU_CACHE_TTL_MS,
     ) ?? 24 * 60 * 60 * 1000,
@@ -1073,9 +1073,9 @@ export async function createQqRuntime() {
     providerUrl: process.env.BILIBILI_PROVIDER_URL || process.env.DOUYIN_PROVIDER_URL,
     timeoutMs: (parsePositiveNumber(process.env.QQ_BILIBILI_SESSION_TIMEOUT_MS) ?? 8000),
   });
-  const mediaProvider = async ({ url, platform }) => {
-    if (platform === 'xiaohongshu') return xhsProvider?.({ url, platform });
-    if (platform === 'douyin') return douyinProvider?.({ url, platform });
+  const mediaProvider = async ({ url, platform, retrieval }) => {
+    if (platform === 'xiaohongshu') return xhsProvider?.({ url, platform, retrieval });
+    if (platform === 'douyin') return douyinProvider?.({ url, platform, retrieval });
     return null;
   };
   const mediaResolver = new MediaResolver({

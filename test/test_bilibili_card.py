@@ -9,7 +9,7 @@ module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 
 class AnonymousCardTests(unittest.IsolatedAsyncioTestCase):
     def fixture(self):
-        page=SimpleNamespace(goto=AsyncMock(),wait_for_selector=AsyncMock(),close=AsyncMock())
+        page=SimpleNamespace(route=AsyncMock(),goto=AsyncMock(),wait_for_selector=AsyncMock(),close=AsyncMock())
         async def get(url, **kwargs):
             data=({'numPages':1,'result':[{'bvid':'BV1VbyxzsEpo','title':'<em>训练</em>!'}]}
                   if '/search/type?' in url else {'bvid':'BV1VbyxzsEpo','title':'训练!',

@@ -6,6 +6,7 @@ Search cards, note text, sampled comments and local OCR stay separate evidence.
 import asyncio
 import csv
 import io
+import logging
 import json
 import os
 import re
@@ -15,7 +16,19 @@ from contextlib import suppress
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
+from browser_work import browser_pool, LIVE, metadata_assets, search_page
 from xhs_content import clean_author_name, initial_note
+
+log = logging.getLogger('uvicorn.error')
+
+
+async def note_assets(page, read_images):
+    async def with_images(route):
+        if route.request.resource_type in {'media', 'font'}:
+            await route.abort()
+        else:
+            await route.continue_()
+    await page.route('**/*', with_images if read_images else metadata_assets)
 
 ORIGIN = 'https://www.xiaohongshu.com'
 
@@ -326,75 +339,84 @@ async def read_note_html(ctx, row):
     return None
 
 
-async def read_note(ctx, row, *, include_comments=False, read_images=False, page=None):
+async def read_note(ctx, row, *, include_comments=False, read_images=False, page=None, priority=LIVE):
     owned_page, capture = page is None, None
     try:
+        start = time.monotonic()
         note = await read_note_html(ctx, row)
+        log.info('XHS note html_ms=%d hit=%s', (time.monotonic()-start)*1000, bool(note))
         if note is not None:
             apply_note(row, note)
             if not include_comments and not read_images:
                 return row
-        if owned_page:
-            page = await ctx.new_page()
-        capture = PageCapture(page, identity=row['noteId'], comments=include_comments)
-        capture.start()
-        if owned_page:
-            await page.goto(row['url'], wait_until='commit', timeout=5000)
-        else:
-            # Open this result using the site's own link and detail overlay.
-            # Keeping the loaded search tab avoids reinitializing the whole
-            # application for every note and preserves the website's signature.
-            identity = row['noteId']
-            try:
-                await page.locator(f'a[href*="/search_result/{identity}?"], a[href*="/explore/{identity}?"]').first.click(
-                    timeout=3000, no_wait_after=True)
-            except Exception:
-                # Navigation may commit before Playwright's action finishes.
-                # Read that exact note instead of discarding it or clicking twice.
-                if note_id(page.url) != identity:
-                    raise
-            for _ in range(10):
-                if note_id(page.url) == identity:
-                    break
-                await asyncio.sleep(0.1)
-        # A redirect cannot silently replace the requested note with another.
-        if note_id(page.url) != row['noteId']:
-            return row
-        deadline = time.monotonic() + 2
-        while note is None and time.monotonic() < deadline:
-            await page_gate(page)
-            state = await page.evaluate('() => window.__INITIAL_STATE__?.note || null')
-            for source in [state, *capture.payloads]:
-                note = find_note(source, row['noteId'])
+        async with browser_pool.load('xhs-note', priority):
+            if owned_page:
+                page = await search_page(ctx)
+                await note_assets(page, read_images)
+            capture = PageCapture(page, identity=row['noteId'], comments=include_comments)
+            capture.start()
+            if owned_page:
+                await page.goto(row['url'], wait_until='commit', timeout=5000)
+            else:
+                # Open this result using the site's own link and detail overlay.
+                # Keeping the loaded search tab avoids reinitializing the whole
+                # application for every note and preserves the website's signature.
+                identity = row['noteId']
+                try:
+                    await page.locator(f'a[href*="/search_result/{identity}?"], a[href*="/explore/{identity}?"]').first.click(
+                        timeout=3000, no_wait_after=True)
+                except Exception:
+                    # Navigation may commit before Playwright's action finishes.
+                    # Read that exact note instead of discarding it or clicking twice.
+                    if note_id(page.url) != identity:
+                        raise
+                for _ in range(10):
+                    if note_id(page.url) == identity:
+                        break
+                    await asyncio.sleep(0.1)
+            # A redirect cannot silently replace the requested note with another.
+            if note_id(page.url) != row['noteId']:
+                return row
+            deadline = time.monotonic() + 2
+            while note is None and time.monotonic() < deadline:
+                await page_gate(page)
+                state = await page.evaluate('() => window.__INITIAL_STATE__?.note || null')
+                for source in [state, *capture.payloads]:
+                    note = find_note(source, row['noteId'])
+                    if note is not None:
+                        break
                 if note is not None:
                     break
-            if note is not None:
-                break
-            await page.wait_for_timeout(150)
-        if note is None:
-            return row
+                await page.wait_for_timeout(150)
+            if note is None:
+                return row
         apply_note(row, note)
         if include_comments:
             # Only comments actually loaded by this page are used; no pagination
             # crawl or clicks on expand/reply/post controls.
+            start = time.monotonic()
             await page.wait_for_timeout(250)
+            log.info('XHS comments_ms=%d sampled=%s', (time.monotonic()-start)*1000, bool(capture.comment_payloads))
             row['comments'] = comment_samples(capture.comment_payloads)
             row['readStatus']['comments'] = 'sampled' if capture.comment_payloads else 'unread'
         if read_images:
+            start = time.monotonic()
             row['imageText'], row['readStatus']['images'] = await read_image(page, note)
+            log.info('XHS ocr_ms=%d status=%s', (time.monotonic()-start)*1000, row['readStatus']['images'])
         return row
     finally:
         await close_page(page if owned_page else None, capture)
 
 
-async def search_notes(ctx, query, *, limit=3, include_comments=False, read_images=False):
+async def search_notes(ctx, query, *, limit=3, include_comments=False, read_images=False, priority=LIVE):
     page, capture = None, None
     rows = []
     partial = False
     operation_deadline = time.monotonic() + 33
     try:
-        async with asyncio.timeout(24):
-            page = await ctx.new_page()
+        async with asyncio.timeout(24), browser_pool.load('xhs-notes', priority):
+            page = await search_page(ctx)
+            await note_assets(page, read_images)
             capture = PageCapture(page, query=query)
             capture.start()
             # Open the site's ordinary search page in a fresh tab. Loading the
@@ -429,9 +451,10 @@ async def search_notes(ctx, query, *, limit=3, include_comments=False, read_imag
             try:
                 async with asyncio.timeout(min(7, remaining)):
                     await read_note(ctx, row, include_comments=include_comments,
-                                    read_images=read_images and index < 2, page=page)
+                                    read_images=read_images and index < 2, page=page, priority=priority)
                     if index + 1 < len(rows) and note_id(page.url):
-                        await page.go_back(wait_until='commit', timeout=1500)
+                        async with browser_pool.load('xhs-back', priority):
+                            await page.go_back(wait_until='commit', timeout=1500)
             except Exception:
                 partial = True
                 # A failed overlay transition must not turn unrelated links

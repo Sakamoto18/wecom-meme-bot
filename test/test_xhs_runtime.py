@@ -21,7 +21,8 @@ def runtime():
     names = {'read_xhs_page', 'resolve_xhs_request', 'is_xhs_host',
              '_looks_like_xhs_note', '_find_xhs_note', 'merge_xhs_author'}
     tree = ast.parse((ROOT / 'app.py').read_text(encoding='utf8'))
-    ns = dict(asyncio=asyncio, json=json, time=time, urlsplit=urlsplit, suppress=suppress,
+    from browser_work import BrowserPool, metadata_assets
+    ns = dict(browser_pool=BrowserPool(2), VIDEO=0, LIVE=1, metadata_assets=metadata_assets, asyncio=asyncio, json=json, time=time, urlsplit=urlsplit, suppress=suppress,
               logger=logging.getLogger('test'), PlaywrightError=RuntimeError,
               PlaywrightTimeoutError=TimeoutError, XHS_NAVIGATION_TIMEOUT_MS=100,
               XHS_DATA_WAIT_MS=500, clean_author_name=clean_author_name,
@@ -76,7 +77,7 @@ class XhsRuntimeTests(unittest.IsolatedAsyncioTestCase):
         async def goto(*args, **kwargs):
             listeners['response'](response)
             await asyncio.sleep(0)
-        page = SimpleNamespace(url=URL, goto=goto, wait_for_timeout=AsyncMock(),
+        page = SimpleNamespace(url=URL, route=AsyncMock(), goto=goto, wait_for_timeout=AsyncMock(),
             evaluate=AsyncMock(return_value={'note': NOTE}), close=AsyncMock(),
             on=lambda event, fn: listeners.update({event: fn}), remove_listener=lambda *a: None)
         ns['get_xhs_context'] = AsyncMock(return_value=SimpleNamespace(new_page=AsyncMock(return_value=page)))

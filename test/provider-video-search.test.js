@@ -173,7 +173,7 @@ test('指定站点被验证拦截时先限定同站公开索引，外站返回�
   assert.equal((await f.run()).sourceUrl, video.url);
   assert.deepEqual(f.calls, [video.url]);
   const g = setup({ request: strict, nativeSearch: { async search() { throw Error('challenge'); } } });
-  assert.match((await g.run()).messages[0].text, /B站需要登录或验证/);
+  assert.match((await g.run()).messages[0].text, /B站需要完成验证/);
 });
 
 test('首轮规划损坏时仅恢复有效动作，不放宽禁搜且不取未选择历史图', async () => {
@@ -200,7 +200,7 @@ test('站内缓存到期后刷新，验证页短暂冷却，正常空结果可�
   await client.search('douyin', '1');
   await client.search('douyin', '1');
   assert.equal(calls, 1);
-  t.mock.timers.tick(10001);
+  t.mock.timers.tick(30001);
   await assert.rejects(client.search('douyin', '1'), /challenge/);
   await assert.rejects(client.search('douyin', '2'), /challenge/);
   assert.equal(calls, 2);
@@ -368,7 +368,7 @@ test('239375116 只在直接找片时放行三站，普通分享和别的群不�
   assert.deepEqual(f.calls, []);
 });
 
-test('相同视频跨群复用有效媒体，核对新请求，失效后重新搜索，不缓存引用链接', async t => {
+test('相同视频跨群复用有效媒体，核对新请求，来源失效后重新搜索，不缓存引用链接', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 10000 });
   const calls = [];
   const usage = [];
@@ -396,10 +396,11 @@ test('相同视频跨群复用有效媒体，核对新请求，失效后重新�
   assert.equal(usage.at(-1).outputBytes, 0);
   ready = false;
   await f.run();
-  assert.equal(f.calls.length, 4);
-  t.mock.timers.tick(60001);
+  assert.equal(f.calls.length, 1);
+  assert.equal(calls.at(-1), 'capture');
+  t.mock.timers.tick(1_800_001);
   await f.run();
-  assert.equal(f.calls.length, 7);
+  assert.equal(f.calls.length, 4);
   f.opts.matchCache.clear();
   f.opts.questionEvidence = { userText: '发这个', quotedText: video.url };
   await f.run();
@@ -427,7 +428,111 @@ test('缓存尊重平台、作者、换片、图搜、原作和禁搜，模型�
   let rounds = 0;
   const result = await retrieveVideoReply({ ...base, chatClient: { async complete() { return ++rounds === 1 ? miss : hit; } } });
   assert.equal(result.mode, 'media');
-  assert.equal(probes, 1);
+  assert.equal(probes, 0);
   assert.equal(rounds, 2);
   assert.deepEqual(f.calls, ['bilibili' + exact]);
+});
+
+test('最后一个订阅者离开才取消搜索，中途退出不会污染下轮候选缓存', async () => {
+  let attempts = 0;
+  const gates = [];
+  const client = createProviderVideoSearch({ DOUYIN_PROVIDER_URL: 'http://localhost:9001' }, (_, { signal }) => {
+    attempts++;
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      gates.push({ signal, resolve });
+    });
+  }, { browserSlots: 1 });
+  const a = new AbortController(), b = new AbortController();
+  const one = client.search('douyin', exact, false, { signal: a.signal });
+  const two = client.search('douyin', exact, false, { signal: b.signal });
+  a.abort();
+  await assert.rejects(one, { name: 'AbortError' });
+  assert.equal(gates[0].signal.aborted, false);
+  gates[0].resolve(Response.json({ status: 'success', results: [clip] }));
+  assert.deepEqual(await two, [clip]);
+  const three = client.search('douyin', 'other', false, { signal: b.signal });
+  b.abort();
+  await assert.rejects(three, { name: 'AbortError' });
+  assert.equal(gates[1].signal.aborted, true);
+  const later = client.search('douyin', 'other');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 3);
+  gates[2].resolve(Response.json({ status: 'success', results: [] }));
+  assert.deepEqual(await later, []);
+});
+
+test('三站启动，拿到可发媒体后关掉运行中的搜索并撤回排队页', async () => {
+  const started = [], aborted = [], traces = [];
+  const env = { BILIBILI_PROVIDER_URL: 'http://localhost', DOUYIN_PROVIDER_URL: 'http://localhost', XHS_PROVIDER_URL: 'http://localhost' };
+  const nativeSearch = createProviderVideoSearch(env, async (_, { body, signal }) => {
+    const { provider } = JSON.parse(body);
+    started.push(provider);
+    if (provider === 'bilibili') return Response.json({ status: 'success', results: [video] });
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => {
+      aborted.push(provider);
+      reject(signal.reason);
+    }, { once: true }));
+  }, { bilibiliSession: null, browserSlots: 1 });
+  const f = setup({ request: { ...task, preferredPlatform: '' }, nativeSearch, trace: t => traces.push(t),
+    mediaResolver: { enabled: true, async resolve() {
+      assert.deepEqual(aborted, []);
+      return { url: 'https://example.org/video.mp4' };
+    } } });
+  assert.equal((await f.run()).mode, 'media');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(started, ['bilibili', 'douyin']);
+  assert.deepEqual(aborted, ['douyin']);
+  assert.equal(traces.filter(t => t.stage === 'cancelled').length, 2);
+  assert.equal(traces.some(t => t.stage === 'unavailable'), false);
+});
+
+test('首站核对通过但解析失败，继续核对其余站，全部失败保留首条链接', async () => {
+  for (const succeed of [true, false]) {
+    const attempts = [];
+    const f = setup({ request: { ...task, preferredPlatform: '' },
+      nativeSearch: { async search(site) { return site === 'bilibili' ? [video] : site === 'douyin' ? [clip] : []; } },
+      mediaResolver: { enabled: true, async resolve({ url }) {
+        attempts.push(url);
+        if (!succeed || url === video.url) throw Error('gone');
+        return { url: 'https://example.org/clip.mp4' };
+      } } });
+    const result = await f.run();
+    assert.deepEqual(attempts, [video.url, clip.url]);
+    assert.equal(result.sourceUrl, succeed ? clip.url : video.url);
+    assert.equal(result.status, succeed ? 'resolved' : 'capture-failed');
+  }
+});
+
+test('过期签名重搜同站，模型明确刷新绕过来源和候选缓存', async () => {
+  let signed = note.url;
+  const refresh = [];
+  const f = setup({ request: { ...task, preferredPlatform: 'xiaohongshu', strict: true }, matchCache: new Map(),
+    nativeSearch: { async search(_, q, visual, options) {
+      refresh.push(options.forceRefresh);
+      return [{ ...note, url: signed }];
+    } },
+    mediaResolver: { enabled: true, cacheTtlMs: 600_000, async resolve({ url }, { cacheOnly }) {
+      if (cacheOnly) return null;
+      if (url !== signed) throw Error('expired');
+      return { url: 'https://example.org/video.mp4' };
+    } } });
+  assert.equal((await f.run()).sourceUrl, signed);
+  signed = signed.replace('xy', 'new');
+  assert.equal((await f.run()).sourceUrl, signed);
+  f.opts.request.refresh = true;
+  assert.equal((await f.run()).sourceUrl, signed);
+  assert.deepEqual(refresh, [false, true, true]);
+  assert.equal(normalizeTurnPlan({ video_request: { ...task, refresh: true } }).videoRequest.refresh, true);
+});
+
+test('管理员停止后及时退出仍在等待的站内请求', async () => {
+  let stop = false;
+  const f = setup({ stopped: () => stop, nativeSearch: { async search(p, q, v, { signal }) {
+    stop = true;
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  } } });
+  const timer = setTimeout(() => {}, 1200);
+  try { assert.equal((await f.run()).mode, 'admin-stop-preempted'); }
+  finally { clearTimeout(timer); }
 });

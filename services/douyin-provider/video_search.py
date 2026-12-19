@@ -2,11 +2,13 @@
 import asyncio
 import base64
 import json
+import logging
 import re
 import time
 from contextlib import suppress
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
+from browser_work import metadata_assets as search_assets, search_page
 from xhs_search import PageCapture, SearchUnavailable, close_page, page_gate, search_cards, text
 
 SITES = {'bilibili': 'www.bilibili.com', 'douyin': 'www.douyin.com',
@@ -85,12 +87,78 @@ _CARDS = """links => links.slice(0,60).map(a => {
 })"""
 
 
-async def search_assets(route):
-    # Read card metadata only. Fetch selected covers separately, on demand.
-    if route.request.resource_type in {'image', 'media', 'font'}:
-        await route.abort()
-    else:
-        await route.continue_()
+log = logging.getLogger('uvicorn.error')
+
+
+async def douyin_state(page):
+    if page is None or page.is_closed():
+        return 'unknown'
+    # A hidden or empty captcha container and the generic "我的" sidebar
+    # are not evidence of a challenge or an authenticated account.
+    return await page.evaluate("""() => {
+      const visible = el => el && el.getClientRects().length && el.offsetWidth && el.offsetHeight
+        && getComputedStyle(el).visibility === 'visible';
+      const shown = s => [...document.querySelectorAll(s)].some(visible);
+      if (shown('iframe[src*="captcha"],iframe[src*="verifycenter"],.geetest_panel,'
+        + '#captcha_container canvas,#captcha_container img,#captcha_container iframe,'
+        + '#captcha_container [role="slider"],#captcha_container button')) return 'challenge';
+      if (shown('[data-e2e="login-modal"],.login-panel-popover,[class*="login-modal"],'
+        + 'input[placeholder*="手机号"]') ||
+        [...document.querySelectorAll('button,[role="dialog"],[role="tab"],[class*="login"]')]
+        .some(el => visible(el) && /^(扫码登录|验证码登录|密码登录|登录注册)$/.test(el.innerText?.trim())))
+        return 'login_required';
+      if (shown('[data-e2e="user-info"] a[href^="/user/"],[data-e2e="user-avatar"] a[href^="/user/"]')
+        || [...document.querySelectorAll('button,[role="menuitem"],li,a')].some(
+          el => visible(el) && el.innerText?.trim() === '退出登录')) return 'logged_in';
+      return 'unknown';
+    }""")
+
+
+class ManualCheck:
+    """One visible site challenge, no automated clicks, refresh or retries."""
+    def __init__(self, ttl=180, interval=3):
+        self.page = self.task = None
+        self.ttl, self.interval = ttl, interval
+
+    def current(self):
+        return self.page if self.page and not self.page.is_closed() else None
+
+    async def offer(self, page):
+        if self.current():
+            return False
+        await page.unroute('**/*', search_assets)
+        if self.current() or page.is_closed():
+            return False
+        self.page = page
+        self.task = asyncio.create_task(self.watch(page))
+        return True
+
+    async def watch(self, page):
+        try:
+            async with asyncio.timeout(self.ttl):
+                clear = 0
+                while not page.is_closed():
+                    await asyncio.sleep(self.interval)
+                    clear = 0 if await douyin_state(page) == 'challenge' else clear + 1
+                    if clear >= 2:
+                        break
+        except Exception:
+            pass
+        finally:
+            if self.page is page:
+                self.page = None
+            await close_page(page, None)
+
+    async def close(self):
+        if self.task:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+        if self.page:
+            await close_page(self.page, None)
+            self.page = None
+
+
+manual_check = ManualCheck()
 
 
 async def player_assets(route):
@@ -155,7 +223,10 @@ class DouyinSearchCapture:
 
 
 async def search_videos(ctx, site, query, visual=False):
-    page = await ctx.new_page()
+    if site == 'douyin' and manual_check.current():
+        raise SearchUnavailable('challenge')
+    started = time.monotonic()
+    page = await search_page(ctx)
     capture = None
     try:
         await page.route('**/*', search_assets)
@@ -164,6 +235,8 @@ async def search_videos(ctx, site, query, visual=False):
             capture.start()
         target = search_url(site, query)
         await page.goto(target, wait_until='commit', timeout=14000)
+        opened = time.monotonic()
+        log.info('Video page site=%s open_ms=%d', site, (opened-started)*1000)
         for _ in range(48):
             await asyncio.sleep(.3)
             addr = urlsplit(page.url)
@@ -179,10 +252,21 @@ async def search_videos(ctx, site, query, visual=False):
             if unquote(addr.path.rstrip('/')) != unquote(urlsplit(target).path.rstrip('/')) \
                     or (site == 'bilibili' and parse_qs(addr.query).get('keyword') != [query]):
                 raise SearchUnavailable('unavailable')
-            if await page.locator('iframe[src*="captcha"], .geetest_panel, #captcha_container').first.is_visible():
-                raise SearchUnavailable('challenge')
-            if await page.locator('[data-e2e="login-modal"],.login-panel-popover').first.is_visible():
-                raise SearchUnavailable('login_required')
+            if site == 'douyin':
+                state = await douyin_state(page)
+                if state == 'challenge':
+                    await capture.close()
+                    capture = None
+                    if await manual_check.offer(page):
+                        page = None
+                    raise SearchUnavailable('challenge')
+                if state == 'login_required':
+                    raise SearchUnavailable(state)
+            else:
+                if await page.locator('iframe[src*="captcha"], .geetest_panel, #captcha_container').first.is_visible():
+                    raise SearchUnavailable('challenge')
+                if await page.locator('[data-e2e="login-modal"],.login-panel-popover').first.is_visible():
+                    raise SearchUnavailable('login_required')
             if site == 'douyin' and capture.rows is not None:
                 rows = capture.rows
                 break
@@ -192,9 +276,11 @@ async def search_videos(ctx, site, query, visual=False):
             if rows:
                 break
             if await page.locator('.search-empty, .empty-state, [data-e2e="search-empty"]').first.is_visible():
-                return []
+                rows = []
+                break
         else:
-            raise SearchUnavailable('unavailable')
+            raise SearchUnavailable('timeout')
+        log.info('Video results site=%s ready_ms=%d count=%d', site, (time.monotonic()-opened)*1000, len(rows))
         if visual:
             import secrets
             now = time.monotonic()
@@ -217,7 +303,7 @@ async def sample_video(get_context, site, sample_id):
         return []
     async with _sample_slot:
         ctx = await get_context()
-        p = await ctx.new_page()
+        p = await search_page(ctx)
         try:
             await p.route('**/*', player_assets)
             await p.set_viewport_size({'width': 960, 'height': 720})

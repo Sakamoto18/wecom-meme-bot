@@ -1,6 +1,7 @@
 """Learn from rendered, normally playing web pages; never resolve media URLs."""
 import asyncio
 import math
+from browser_work import browser_pool, LEARN
 import re
 import time
 from contextlib import suppress
@@ -157,20 +158,21 @@ async def _watch_page(context, url, seconds, disconnected):
     stage = '打开网页'
     try:
         async with asyncio.timeout(seconds + 180):
-            page = await setup_command(context.new_page(), '新建页面')
-            page._learning_capture_method = 'page-screenshot'
-            await setup_command(page.set_viewport_size({'width': 960, 'height': 720}), '设置页面尺寸')
-            async def resources(route):
-                # Video pixels arrive as media, not page images. Decorative
-                # avatars, recommendations and webfonts waste renderer CPU.
-                if route.request.resource_type in {'image', 'font'}:
-                    await route.abort()
-                else:
-                    await route.continue_()
-            await setup_command(page.route('**/*', resources), '设置页面资源')
-            await page.goto(url, wait_until='domcontentloaded', timeout=30000)
-            watch_url(page.url)
-            await page.locator(VIDEO).first.wait_for(state='attached', timeout=25000)
+            async with browser_pool.load('learning-watch', LEARN):
+                page = await setup_command(context.new_page(), '新建页面')
+                page._learning_capture_method = 'page-screenshot'
+                await setup_command(page.set_viewport_size({'width': 960, 'height': 720}), '设置页面尺寸')
+                async def resources(route):
+                    # Video pixels arrive as media, not page images. Decorative
+                    # avatars, recommendations and webfonts waste renderer CPU.
+                    if route.request.resource_type in {'image', 'font'}:
+                        await route.abort()
+                    else:
+                        await route.continue_()
+                await setup_command(page.route('**/*', resources), '设置页面资源')
+                await page.goto(url, wait_until='domcontentloaded', timeout=30000)
+                watch_url(page.url)
+                await page.locator(VIDEO).first.wait_for(state='attached', timeout=25000)
             await setup_command(page.bring_to_front(), '激活播放页面')
             # The website owns playback and streaming. Muting permits autoplay;
             # rendered pixels and optional tab audio are used for learning.

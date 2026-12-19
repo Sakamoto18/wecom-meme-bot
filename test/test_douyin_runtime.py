@@ -66,7 +66,8 @@ def runtime():
         for t in n.targets))]
     for node in nodes:
         node.decorator_list = []
-    ns = dict(asyncio=asyncio, html=html, logger=logging.getLogger('test'), time=time,
+    from browser_work import BrowserPool, metadata_assets
+    ns = dict(browser_pool=BrowserPool(2), VIDEO=0, LIVE=1, metadata_assets=metadata_assets, asyncio=asyncio, html=html, logger=logging.getLogger('test'), time=time,
               urlsplit=urlsplit, suppress=suppress, Req=object, PlaywrightTimeoutError=TimeoutError, PlaywrightError=RuntimeError,
               QUEUE_TIMEOUT=.05, RESOLVE_TIMEOUT=.02, NAVIGATION_TIMEOUT_MS=10,
               PAGE_DATA_SCRIPT=PAGE_DATA_SCRIPT, work_id=work_id, page_payloads=page_payloads,

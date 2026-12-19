@@ -309,12 +309,12 @@ QQ_USAGE_PASSIVE_SEARCH_DISABLED_GROUPS=298818522
 
 每日 Token 限额使用“折算配额 Token”：未缓存输入和输出按 100% 计算，供应商明确返回的缓存命中输入默认按 10% 计算；日报仍同时展示完整原始 Token 和缓存率。后台摘要、读空气判定、主动插话最多使用动态日配额的 50%，工作日峰时所有群再降到 25%，剩余额度留给明确请求。达到联网搜索日上限时只跳过新的上游检索，模型仍可在没有新搜索结果的情况下回答；达到后台预留线时后台调用静默停止；只有触及总 LLM 上限时明确请求才会收到限额提示。
 
-搜索结果按公开查询内容跨群安全复用。时效查询默认缓存 15 分钟，通用查询 6 小时，网络梗 12 小时，龙图资料 24 小时：
+搜索结果按公开查询内容跨群安全复用。时效查询默认缓存 5 分钟，通用查询 6 小时，网络梗和龙图资料各 24 小时。
 
 ```dotenv
-WEB_SEARCH_CURRENT_CACHE_TTL_MS=900000
+WEB_SEARCH_CURRENT_CACHE_TTL_MS=300000
 WEB_SEARCH_GENERAL_CACHE_TTL_MS=21600000
-WEB_SEARCH_MEME_CACHE_TTL_MS=43200000
+WEB_SEARCH_MEME_CACHE_TTL_MS=86400000
 WEB_SEARCH_LONGTU_CACHE_TTL_MS=86400000
 QQ_CULTURE_CACHE_DATABASE_FILE=data/qq-culture.sqlite
 QQ_CULTURE_CACHE_TTL_DAYS=30
