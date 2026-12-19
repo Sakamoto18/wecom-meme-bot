@@ -186,10 +186,15 @@ test('缓存不会返回已经失效的本地视频代理', async t => {
   });
   t.after(async () => { resolver.close(); await rm(cacheDirectory, { recursive: true, force: true }); });
   t.mock.method(resolver, 'registerRemoteMedia', item => resolver.registerMedia(item));
-  const share = () => resolver.resolve({ provider: 'douyin', url: 'https://www.douyin.com/video/123' });
+  const share = options => resolver.resolve({ provider: 'douyin', url: 'https://www.douyin.com/video/123' }, options);
+  assert.equal(await share({ cacheOnly: true }), null);
+  assert.equal(calls, 0);
   const first = await share();
   assert.strictEqual(await share(), first);
+  assert.strictEqual(await share({ cacheOnly: true }), first);
   resolver.mediaFiles.delete(first.mediaId);
+  assert.equal(await share({ cacheOnly: true }), null);
+  assert.equal(calls, 1);
   assert.notEqual((await share()).mediaId, first.mediaId);
   assert.equal(calls, 2);
 });

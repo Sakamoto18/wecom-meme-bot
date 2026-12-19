@@ -1192,6 +1192,7 @@ export async function createQqRuntime() {
     mediaGroupAllowedProviders: parseGroupProviderMap(
       process.env.QQ_MEDIA_GROUP_ALLOWED_PROVIDERS,
     ),
+    videoRetrievalExtraGroups: parseIdentifierSet(process.env.QQ_VIDEO_RETRIEVAL_EXTRA_GROUPS),
     passiveSearchDisabledGroups: parseIdentifierSet(
       process.env.QQ_USAGE_PASSIVE_SEARCH_DISABLED_GROUPS,
     ),

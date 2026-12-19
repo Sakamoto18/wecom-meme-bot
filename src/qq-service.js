@@ -2153,6 +2153,8 @@ export class QqBotService {
     this.webSearch = options.webSearch;
     this.providerVideoSearch = options.providerVideoSearch ?? createProviderVideoSearch();
     this.videoTasks = new Map();
+    this.videoMatches = new Map();
+    this.videoRetrievalExtraGroups = new Set(options.videoRetrievalExtraGroups ?? []);
     this.webSearchEnabled = options.webSearchEnabled ?? true;
     this.cultureCache = options.cultureCache ?? null;
     this.memeKnowledge = options.memeKnowledge ?? null;
@@ -3835,8 +3837,13 @@ export class QqBotService {
       }
       if (turnPlan?.videoRequest && directRequest) {
         const task = continueVideoTask(turnPlan.videoRequest, previous);
+        // Only an addressed retrieval plan may opt into the extra platforms.
+        // The normal share path and video learning keep their own restrictions.
+        const group = String(message.chatid || '');
+        const extraAccess = message.chattype === 'group' && this.videoRetrievalExtraGroups.has(group)
+          && (options.directBotMention === true || options.directHumanEngagement === true);
         const response = await retrieveVideoReply({
-          request: task.request, rejected: task.rejected, questionEvidence, history,
+          request: task.request, rejected: task.rejected, questionEvidence, history, matchCache: this.videoMatches,
           nativeSearch: this.providerVideoSearch, signal: currentReplySignal(),
           stopped: () => options.stopRequested?.() || options.followupStale?.(),
           trace: event => this.logger.log?.('QQ 视频检索 ' + JSON.stringify(event)),
@@ -3846,8 +3853,9 @@ export class QqBotService {
             && this.searchEnabledForMessage(message, { directBotMention: options.directBotMention }),
           mediaResolver: this.mediaResolver,
           allowProvider: provider => {
-            const allowed = this.mediaGroupAllowedProviders.get(String(message.chatid || ''));
-            return allowed ? allowed.has(provider) : !this.mediaExcludedGroups.has(String(message.chatid || ''));
+            if (extraAccess) return true;
+            const allowed = this.mediaGroupAllowedProviders.get(group);
+            return allowed ? allowed.has(provider) : !this.mediaExcludedGroups.has(group);
           },
           resolveOptions: { skipStartDelay: /^qqofficial:[^:]+:user:/.test(message.bot_user_id || '') },
           recordUsage: row => this.mediaUsageTracker?.record({ ...row,
@@ -5848,16 +5856,20 @@ export class QqBotService {
       // 长度判断，自然落回普通文本。
       mediaExcluded = false;
     }
+    // Some bridges label even a directed question containing a link as a share.
+    // Let the planner decide the request, without enabling automatic extraction.
+    const addressedInExcludedGroup = mediaExcluded && this.videoRetrievalExtraGroups.has(groupId)
+      && this.isDirectHumanEngagementTrigger(payload) && !payload.observeOnly && !payload.pureBotMention;
     if (
       payload.mediaShare
       && supportedCandidates.length > 0
       && !payload.observeOnly
-      && mediaExcluded
+      && mediaExcluded && !addressedInExcludedGroup
     ) {
       return { mode: 'media-excluded', messages: [] };
     }
     if (payload.mediaShare && payload.bilibiliCard && !payload.observeOnly
-      && supportedCandidates.length === 0) {
+      && !addressedInExcludedGroup && supportedCandidates.length === 0) {
       if (mediaExcluded || allowedProviders && !allowedProviders.has('bilibili')) {
         return { mode: 'media-excluded', messages: [] };
       }
@@ -6304,6 +6316,7 @@ export class QqBotService {
         contextImageCandidates,
         pureBotMention: payload.pureBotMention,
         directBotMention: this.isDirectHumanMentionTrigger(payload),
+        directHumanEngagement: this.isDirectHumanEngagementTrigger(payload),
         recentGroupContext: recall,
         recentGroupImageBlocks,
         recentImageContext: combineImageHistory ? recall : null,

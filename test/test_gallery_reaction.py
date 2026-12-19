@@ -122,6 +122,31 @@ async def drive(bridge, event):
 
 
 class GalleryReactionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_excluded_share_only_passes_as_addressed_conversation_in_opted_in_group(self):
+        with patch.dict(os.environ, {'QQ_VIDEO_RETRIEVAL_EXTRA_GROUPS': '239375116',
+                                     'QQ_MEDIA_EXCLUDED_GROUPS': '239375116,999'}):
+            for group, addressed, pure, passed in [
+                ('239375116', False, False, False), ('999', True, False, False),
+                ('239375116', True, True, False), ('239375116', True, False, True),
+            ]:
+                bridge, event, reactions, actions = build({})
+                del bridge._media_group_enabled
+                event.get_group_id = lambda: group
+                bridge._is_explicitly_at_bot = lambda event: addressed
+                bridge._is_pure_bot_mention = lambda event: pure
+                bridge._request_backend = AsyncMock(return_value={'mode': 'ignored', 'messages': []})
+                bridge._react_media_share = AsyncMock()
+                await drive(bridge, event)
+                self.assertEqual(bridge._request_backend.await_count, int(passed))
+                if passed:
+                    self.assertFalse(bridge._request_backend.call_args.args[0]['media_share'])
+                bridge._react_media_share.assert_not_awaited()
+                self.assertFalse(reactions)
+                if passed:
+                    self.assertLessEqual(set(actions), {'get_group_msg_history'})
+                else:
+                    self.assertEqual(actions, [])
+
     async def test_gallery_forward_success_reacts_success(self):
         bridge, event, reactions, actions = build(GALLERY)
         await drive(bridge, event)

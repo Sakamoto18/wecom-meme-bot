@@ -183,7 +183,7 @@ async function selectVideo(rows, context) {
 
 export async function retrieveVideoReply({ request, questionEvidence, imageBlocks = [], history = [],
   chatClient, webSearch, nativeSearch, searchEnabled = true, mediaResolver, allowProvider = () => true,
-  resolveOptions = {}, recordUsage = () => {}, rejected = [], signal, stopped, trace = () => {},
+  resolveOptions = {}, recordUsage = () => {}, rejected = [], signal, stopped, trace = () => {}, matchCache,
 }) {
   const check = () => {
     signal?.throwIfAborted();
@@ -220,6 +220,47 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
   }
   const allowed = [...new Set(queries.filter(q => isEvidenceQueryAllowed(q, questionEvidence)))].slice(0, 2);
   if (queries.length && !allowed.length) failed = true;
+
+  // Index only public native results. A title is a lookup hint, never a
+  // decision. The resolver owns the bytes, identity checks and expiry.
+  const cacheable = matchCache && mediaResolver?.enabled && mediaResolver.cacheTtlMs > 0
+    && searchEnabled && allowed.length && !request.visual && !request.original
+    && !request.excludePrevious && !rejected.length && !questionEvidence?.images?.length
+    && !imageBlocks.some(block => block.type === 'image_url');
+  const matchKey = site => createHash('sha256').update(JSON.stringify([
+    site, title || allowed[0], request.author || '',
+  ])).digest('hex');
+  let reused = false;
+  async function cachedMatch(sites) {
+    if (!cacheable) return null;
+    const rows = [];
+    const available = new Map();
+    for (const site of sites) {
+      const key = matchKey(site);
+      const entry = matchCache.get(key);
+      if (!entry) continue;
+      check();
+      const { url, provider } = entry.row;
+      const media = entry.expires > Date.now()
+        ? await mediaResolver.resolve({ url, provider }, { cacheOnly: true }).catch(() => null) : null;
+      if (!media) {
+        matchCache.delete(key);
+        continue;
+      }
+      rows.push({ ...entry.row, id: String(rows.length + 1) });
+      available.set(url, media);
+    }
+    if (!rows.length) return null;
+    // Do not consume the normal search's seen set on an inconclusive hint.
+    let hit;
+    try { hit = await selectVideo(rows, context); }
+    catch { check(); }
+    if (!hit) return null;
+    prepared.set(hit.url, available.get(hit.url));
+    reused = true;
+    trace({ stage: 'cache', provider: hit.provider, count: 1 });
+    return hit;
+  }
 
   async function choose(items, stage) {
     check();
@@ -315,6 +356,8 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
       if (strict && !preferred) return null;
       const unavailable = new Set();
       for (const group of groups) {
+        const cached = await cachedMatch(group);
+        if (cached) return cached;
         for (const query of allowed) {
           check();
           const sites = group.filter(site => !unavailable.has(site));
@@ -391,11 +434,20 @@ export async function retrieveVideoReply({ request, questionEvidence, imageBlock
   }
   signal?.throwIfAborted();
   if (stopped?.()) return { mode: 'admin-stop-preempted', messages: [] };
-  try { recordUsage({ provider, operation: 'resolve', sourceUrlHash: createHash('sha256').update(url).digest('hex'),
-    durationMs: Date.now() - startedAt, downloadBytes: resolved?.downloadBytes, outputBytes: resolved?.outputBytes }); } catch { /* telemetry */ }
+  try { recordUsage({ provider, operation: reused ? 'cache' : 'resolve', sourceUrlHash: createHash('sha256').update(url).digest('hex'),
+    durationMs: Date.now() - startedAt, downloadBytes: reused ? 0 : resolved?.downloadBytes,
+    outputBytes: reused ? 0 : resolved?.outputBytes }); } catch { /* telemetry */ }
   if (!resolved || typeof resolved !== 'object') return link('capture-failed', '链接找到了，但视频没抓下来：');
   if (resolved.contentKind === 'gallery') return link('not-video', '这个链接解析出来是图文，没有可发送的视频：');
   const messages = videoMessagesFor(candidate, resolved).map(item => ({ ...item, sourceUrl: url }));
   if (!messages.length) return link('capture-failed', '链接找到了，但视频没抓下来：');
+  if (cacheable && !reused && selected.origin === provider) {
+    // Never cache user/quote URLs, outside links, history, or sampling handles.
+    const { cover, sampleId, ...row } = selected;
+    const key = matchKey(provider);
+    matchCache.delete(key);
+    if (matchCache.size >= 128) matchCache.delete(matchCache.keys().next().value);
+    matchCache.set(key, { row, expires: Date.now() + mediaResolver.cacheTtlMs });
+  }
   return { mode: 'media', status: 'resolved', sourceUrl: url, messages };
 }

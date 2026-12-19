@@ -327,3 +327,107 @@ test('双核环境三站任务只占一个网页加载槽，失败及时释放�
   assert.equal(peak, 1);
   assert.deepEqual(outcomes.map(r => r.status), ['rejected', 'fulfilled', 'fulfilled']);
 });
+
+test('239375116 只在直接找片时放行三站，普通分享和别的群不继承权限', async () => {
+  const sites = { bilibili: video, douyin: clip, xiaohongshu: note };
+  let request;
+  let plans = 0;
+  const f = setup();
+  const service = new QqBotService({ ...f.opts, conversationStore: new ConversationStore(),
+    logger: { log() {}, info() {}, warn() {} }, mediaExcludedGroups: ['239375116', 'blocked'],
+    mediaGroupAllowedProviders: new Map([['limited', new Set(['douyin'])]]),
+    videoRetrievalExtraGroups: ['239375116'],
+    providerVideoSearch: { async search(site) { f.calls.push(site); return [sites[site]]; } },
+    replyTurnPlanner: { enabled: true, async plan() { plans++; return normalizeTurnPlan({ video_request: request }); } },
+  });
+  const group = { group_id: '239375116', user_id: 'u', message_type: 'group', bot_user_id: 'bot' };
+  const addressed = { ...group, mentions: [{ user_id: 'bot' }], text: '帮我找到童♂年并发出来' };
+  for (const item of Object.values(sites)) {
+    const reply = await service.handleMessage({ ...group, media_share: true, text: item.url });
+    assert.equal(reply.mode, 'media-excluded');
+    assert.deepEqual(reply.messages, []);
+  }
+  assert.equal(plans, 0);
+  assert.deepEqual(f.calls, []);
+  request = { ...task, preferredPlatform: '', title: '童♂年' };
+  assert.equal((await service.handleMessage(addressed)).mode, 'media');
+  assert.deepEqual(f.calls.splice(0), ['bilibili', 'douyin', 'xiaohongshu', video.url]);
+  for (const [site, item] of Object.entries(sites)) {
+    request = { ...task, preferredPlatform: site, strict: true };
+    assert.equal((await service.handleMessage({ ...addressed, text: '去指定站找 ' + site })).mode, 'media');
+    assert.deepEqual(f.calls.splice(0), [site, item.url]);
+  }
+  request = { ...task, strict: true };
+  const linked = await service.handleMessage({ ...addressed, text: '把这条视频发来 ' + video.url, media_share: true });
+  assert.equal(linked.mode, 'media');
+  assert.deepEqual(f.calls.splice(0), [video.url]);
+  for (const group_id of ['blocked', 'limited']) {
+    const result = await service.handleMessage({ ...addressed, group_id });
+    assert.equal(result.status, 'provider-disabled');
+  }
+  assert.deepEqual(f.calls, []);
+});
+
+test('相同视频跨群复用有效媒体，核对新请求，失效后重新搜索，不缓存引用链接', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 });
+  const calls = [];
+  const usage = [];
+  const media = { url: 'http://localhost:8787/media/v', cid: '12', outputBytes: 1234 };
+  let ready = false;
+  const f = setup({ request: { ...task, title: '童♂年' }, matchCache: new Map(),
+    recordUsage: event => usage.push(event),
+    chatClient: { async complete(h, body) { calls.push(JSON.parse(body).questionEvidence.userText); return hit; } },
+    mediaResolver: { enabled: true, cacheTtlMs: 60_000, async resolve(c, { cacheOnly }) {
+      if (cacheOnly) return ready ? media : null;
+      ready = true;
+      calls.push('capture');
+      return media;
+    } },
+  });
+  const first = await f.run();
+  assert.equal(first.mode, 'media');
+  f.opts.questionEvidence = { userText: '另一个群也想看童♂年' };
+  f.opts.request = { ...f.opts.request, preferredPlatform: '', queries: ['童♂年 视频'] };
+  const second = await f.run();
+  assert.deepEqual(first.messages, second.messages);
+  assert.deepEqual(f.calls, ['bilibili' + exact]);
+  assert.deepEqual(calls, ['B站有，抓出来发这里', 'capture', '另一个群也想看童♂年']);
+  assert.equal(usage.at(-1).operation, 'cache');
+  assert.equal(usage.at(-1).outputBytes, 0);
+  ready = false;
+  await f.run();
+  assert.equal(f.calls.length, 4);
+  t.mock.timers.tick(60001);
+  await f.run();
+  assert.equal(f.calls.length, 7);
+  f.opts.matchCache.clear();
+  f.opts.questionEvidence = { userText: '发这个', quotedText: video.url };
+  await f.run();
+  assert.equal(f.opts.matchCache.size, 0);
+});
+
+test('缓存尊重平台、作者、换片、图搜、原作和禁搜，模型拒绝则继续站内搜索', async () => {
+  let probes = 0;
+  const f = setup({ request: { ...task, title: '童♂年', strict: true }, matchCache: new Map(),
+    mediaResolver: { enabled: true, cacheTtlMs: 600_000, async resolve(c, { cacheOnly }) {
+      if (cacheOnly) probes++;
+      return { url: 'https://example.org/actual.mp4' };
+    } },
+  });
+  const base = { ...f.opts };
+  await f.run();
+  for (const change of [
+    { allowProvider: () => false }, { searchEnabled: false }, { rejected: [watchKey(video.url)] },
+    { request: { ...base.request, preferredPlatform: 'douyin' } }, { request: { ...base.request, author: '另一个作者' } },
+    { request: { ...base.request, original: true } }, { request: { ...base.request, visual: true } },
+    { imageBlocks: [{ type: 'image_url', image_url: { url: 'image' } }] },
+  ]) await retrieveVideoReply({ ...base, ...change });
+  assert.equal(probes, 0);
+  f.calls.length = 0;
+  let rounds = 0;
+  const result = await retrieveVideoReply({ ...base, chatClient: { async complete() { return ++rounds === 1 ? miss : hit; } } });
+  assert.equal(result.mode, 'media');
+  assert.equal(probes, 1);
+  assert.equal(rounds, 2);
+  assert.deepEqual(f.calls, ['bilibili' + exact]);
+});

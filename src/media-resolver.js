@@ -813,7 +813,7 @@ export class MediaResolver {
     warmRemoteMedia(item, { logger: this.logger }).catch(() => {});
   }
 
-  async resolve(candidate, { skipStartDelay = false, startDelayGroup = {} } = {}) {
+  async resolve(candidate, { skipStartDelay = false, startDelayGroup = {}, cacheOnly = false } = {}) {
     if (!this.enabled) throw new Error('媒体解析未启用');
     // Share links carry per-user tracking parameters; normalize before cache
     // lookup so the same media is not resolved once per group/share URL.
@@ -854,6 +854,9 @@ export class MediaResolver {
       }
       return null;
     };
+    // A retrieval hint is not permission to download again. A missing or
+    // expired proxy must fall back to a fresh search with current source URLs.
+    if (cacheOnly) return readCached();
     // A verified short link may already be preparing this exact work.
     // Only a typed direct URL can join without another redirect lookup.
     const requestedKind = requestedId && douyinPathKind(sourceUrl);

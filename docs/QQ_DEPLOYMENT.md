@@ -699,6 +699,8 @@ QQ_BILIBILI_SESSION_TIMEOUT_MS=8000
 
 2026-12-17 用户要求关闭 `239375116` 的抖音抓取：保留 `QQ_MEDIA_EXCLUDED_GROUPS=821259340,239375116`，将平台白名单改为 `QQ_MEDIA_GROUP_ALLOWED_PROVIDERS=821259340:douyin`。该群不再放行抖音，其他平台原有关闭状态和其他群配置保持不变。Windows 的 Node 与 AstrBot 启动器共用 `.env.qq`，需等回复空闲后重启两者才能同时生效。
 
+2026-12-19 在 Windows 共享配置中设置 `QQ_VIDEO_RETRIEVAL_EXTRA_GROUPS=239375116`，保留上述普通分享限制。此项接受逗号分隔的群号，默认空。群友直接向机器人提出请求且模型判定为找视频时，可以检索、核对和抓取 B 站、抖音、小红书。单发链接或分享卡片继续静默，不挂表情、不触发抓取。被禁用的分享链接随明确 @ 和正文出现时，Bridge 仅把它交给对话规划。修改该项后需要让 Node 和 AstrBot 同时加载。其他群的白名单、联网开关和视频学习规则不变。
+
 媒体解析会按平台选择 provider；必要时尝试通用公开分享页面中的 `og:video`、Twitter Player 或 JSON-LD 元数据及 `yt-dlp` 回退。媒体统计可用同一 Bearer Token 查询：`GET /v1/qq/media-usage?start_at=<毫秒时间戳>&end_at=<毫秒时间戳>`。
 
 

@@ -1458,6 +1458,14 @@ class LongtuQqBridge(Star):
             if pattern.search(text or "")
         }
 
+    def _addressed_video_request_allowed(self, event: AstrMessageEvent) -> bool:
+        # Pass a directly addressed question to the planner as conversation only.
+        # A plain share can wake the bridge too, so should_reply alone is insufficient.
+        groups = os.getenv("QQ_VIDEO_RETRIEVAL_EXTRA_GROUPS", "").split(",")
+        group = str(event.get_group_id() or "").strip()
+        return bool(group and group in {value.strip() for value in groups}
+                    and self._is_explicitly_at_bot(event) and not self._is_pure_bot_mention(event))
+
     def _media_group_enabled(self, event: AstrMessageEvent, text: str = "") -> bool:
         """Return whether external video-share parsing is enabled for this chat.
 
@@ -3510,6 +3518,7 @@ class LongtuQqBridge(Star):
                     has_rich
                     or MEDIA_SHARE_PATTERN.search(raw_media_text)
                 )
+                and not (should_reply and self._addressed_video_request_allowed(event))
             ):
                 logger.info(
                     f"群 {event.get_group_id()} 已禁用外部视频分享解析，保持静默",
