@@ -72,6 +72,10 @@ function runTesseract(filePath, options = {}) {
       'tsv',
     ], {
       stdio: ['ignore', 'pipe', 'pipe'],
+      // Each OCR request can launch several images. Keep Tesseract's OpenMP
+      // pool per image small on the Windows host, honoring explicit overrides.
+      ...(process.platform === 'win32' && !process.env.OMP_THREAD_LIMIT
+        ? { env: { ...process.env, OMP_THREAD_LIMIT: '1' } } : {}),
     });
     const stdout = [];
     const stderr = [];

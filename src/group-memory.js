@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { backgroundBusy } from './background-load.js';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -364,6 +365,8 @@ export class QqGroupMemory {
         ON qq_group_events(group_id, id);
       CREATE INDEX IF NOT EXISTS qq_group_events_group_created
         ON qq_group_events(group_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS qq_group_events_topic_id_id
+        ON qq_group_events(topic_id, id) WHERE topic_id IS NOT NULL;
 
       CREATE TABLE IF NOT EXISTS qq_group_topics (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -453,9 +456,9 @@ export class QqGroupMemory {
       const missing = database.prepare(`
         SELECT t.id
         FROM qq_group_topics AS t
-        WHERE NOT EXISTS (
-          SELECT 1 FROM qq_group_topic_fts AS f
-          WHERE CAST(f.topic_id AS INTEGER) = t.id
+        WHERE t.id NOT IN (
+          SELECT CAST(f.topic_id AS INTEGER) FROM qq_group_topic_fts AS f
+          WHERE f.topic_id IS NOT NULL
         )
         LIMIT 500
       `).all();
@@ -493,10 +496,11 @@ export class QqGroupMemory {
     const database = this.ensureOpen();
     const messageId = normalizeLine(event.messageId, 160);
     if (messageId) {
+      // SQLite needs the partial index predicate explicitly on parameterized lookups.
       const existing = database.prepare(`
-        SELECT id, topic_id, topic_confidence
+        SELECT id
         FROM qq_group_events
-        WHERE group_id = ? AND message_id = ?
+        WHERE group_id = ? AND message_id = ? AND message_id <> ''
       `).get(groupId, messageId);
       if (existing) {
         return this.eventResolution(Number(existing.id));
@@ -666,7 +670,7 @@ export class QqGroupMemory {
     if (row.quoted_message_id) {
       const quoted = database.prepare(`
         SELECT topic_id FROM qq_group_events
-        WHERE group_id = ? AND message_id = ? AND topic_id IS NOT NULL
+        WHERE group_id = ? AND message_id = ? AND message_id <> '' AND topic_id IS NOT NULL
         ORDER BY id DESC LIMIT 1
       `).get(groupId, row.quoted_message_id);
       exactTopicId = quoted?.topic_id ? Number(quoted.topic_id) : null;
@@ -831,6 +835,7 @@ export class QqGroupMemory {
     database.prepare(`
       UPDATE qq_group_events SET topic_id = ?, topic_confidence = ? WHERE id = ?
     `).run(topicId, normalizedConfidence, eventId);
+    const keywordsJson = JSON.stringify(keywords);
     database.prepare(`
       UPDATE qq_group_topics
       SET keywords_json = ?, participants_json = ?, confidence = ?,
@@ -840,7 +845,7 @@ export class QqGroupMemory {
           last_activity_at = ?, updated_at = ?
       WHERE id = ?
     `).run(
-      JSON.stringify(keywords),
+      keywordsJson,
       JSON.stringify(participants),
       normalizedConfidence,
       humanIncrement,
@@ -848,7 +853,8 @@ export class QqGroupMemory {
       this.now(),
       topicId,
     );
-    this.indexTopicFts(topicId);
+    // The title stays unchanged here. Only new keywords affect the FTS document.
+    if (keywordsJson !== topic.keywords_json) this.indexTopicFts(topicId);
     const status = humanCount >= 2 && normalizedConfidence >= TOPIC_MATCH_THRESHOLD
       ? 'matched'
       : 'ambiguous';
@@ -861,7 +867,7 @@ export class QqGroupMemory {
     if (!normalizedGroupId || !normalizedMessageId) return null;
     const row = this.ensureOpen().prepare(`
       SELECT id FROM qq_group_events
-      WHERE group_id = ? AND message_id = ?
+      WHERE group_id = ? AND message_id = ? AND message_id <> ''
       ORDER BY id DESC LIMIT 1
     `).get(normalizedGroupId, normalizedMessageId);
     return row ? this.eventResolution(Number(row.id)) : null;
@@ -887,7 +893,7 @@ export class QqGroupMemory {
         SELECT id, user_id, sender_name, quoted_text, text, author_type, created_at, topic_id
         FROM qq_group_events
         WHERE group_id = (SELECT group_id FROM qq_group_events WHERE id = ?)
-          AND message_id = ?
+          AND message_id = ? AND message_id <> ''
         ORDER BY id DESC LIMIT 1
       `).get(Number(currentEventId), String(current.quoted_message_id));
       if (quoted && !rows.some((row) => Number(row.id) === Number(quoted.id))) {
@@ -1561,12 +1567,15 @@ export class QqGroupMemory {
 
   startStyleRefresh() {
     if (this.styleRefreshTimer || this.styleGroups.size === 0) return;
-    // 启动后先用当前历史重建一次，不等第一个 6 小时周期。
-    void this.refreshStyles();
-    this.styleRefreshTimer = setInterval(() => {
-      void this.refreshStyles();
-    }, this.styleRefreshHours * HOUR_MS);
-    this.styleRefreshTimer.unref?.();
+    // If startup coincides with a busy period, retry without losing a
+    // full refresh cycle. The same timer is cancelled by close().
+    const schedule = () => {
+      const busy = backgroundBusy();
+      this.styleRefreshTimer = setTimeout(schedule, busy ? 30_000 : this.styleRefreshHours * HOUR_MS);
+      this.styleRefreshTimer.unref?.();
+      if (!busy) void this.refreshStyles();
+    };
+    schedule();
   }
 
   async backfillFromQqMemoryDatabase(qqMemoryDatabasePath, options = {}) {
@@ -1772,7 +1781,7 @@ export class QqGroupMemory {
   close() {
     for (const timer of this.summaryTimers.values()) clearTimeout(timer);
     this.summaryTimers.clear();
-    if (this.styleRefreshTimer) clearInterval(this.styleRefreshTimer);
+    if (this.styleRefreshTimer) clearTimeout(this.styleRefreshTimer);
     this.styleRefreshTimer = null;
     this.database?.close();
     this.database = null;

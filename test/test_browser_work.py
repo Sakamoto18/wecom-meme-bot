@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'services/douyin-provider'))
-from browser_work import BrowserPool, VIDEO, LEARN, LIVE, PROACTIVE, SCHEDULED, while_connected
+from browser_work import BrowserPool, VIDEO, LEARN, LIVE, PROACTIVE, SCHEDULED, while_connected, sample_cpu
 from video_search import ManualCheck, douyin_state, search_videos, SearchUnavailable
 from xhs_search import note_assets
 
@@ -41,10 +41,35 @@ class BrowserWorkTests(unittest.IsolatedAsyncioTestCase):
                 self.fail()
         async with pool.load('test', VIDEO):
             self.assertEqual(pool.active, 1)
+        for sample in (84, 64, 60, 65, 64, 63):
+            pool.observe(sample)
+            self.assertTrue(pool.hot)
+        async with pool.load('test', LIVE):
+            self.assertEqual(pool.active, 1)
+        async def background():
+            async with pool.load('test', LEARN, .5):
+                self.assertFalse(pool.hot)
+        waiting = asyncio.create_task(background())
+        await asyncio.sleep(0)
+        self.assertFalse(waiting.done())
         pool.observe(50)
-        async with pool.load('test', LEARN):
-            self.assertFalse(pool.hot)
+        await waiting
         self.assertFalse(pool.queue)
+
+    async def test_cpu_sampler_failure_releases_background(self):
+        pool = BrowserPool(1)
+        for _ in range(3):
+            pool.observe(85)
+        async def background():
+            async with pool.load('test', LEARN, .5):
+                self.assertFalse(pool.hot)
+        waiting = asyncio.create_task(background())
+        await asyncio.sleep(0)
+        self.assertTrue(pool.queue)
+        with patch('browser_work.system_times', side_effect=[(100, 200), None]), \
+             patch('browser_work.asyncio.sleep', new=AsyncMock()):
+            await sample_cpu(pool)
+        await waiting
 
     async def test_client_disconnect_closes_search_page_and_releases_lock(self):
         pool = BrowserPool(1)

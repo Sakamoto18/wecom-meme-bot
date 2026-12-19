@@ -683,6 +683,8 @@ export class QqUsageTracker {
         ON qq_usage_events(group_id, created_at);
       CREATE INDEX IF NOT EXISTS qq_usage_events_kind_created
         ON qq_usage_events(kind, created_at);
+      CREATE INDEX IF NOT EXISTS qq_usage_events_created
+        ON qq_usage_events(created_at);
     `);
     const columns = new Set(this.database.prepare(
       'PRAGMA table_info(qq_usage_events)',
@@ -784,13 +786,18 @@ export class QqUsageTracker {
     const d = new Date(at + SHANGHAI_OFFSET_MS);
     const monthStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) - SHANGHAI_OFFSET_MS;
     const dayStart = startOfShanghaiDay(at);
+    // Prior days only contribute money to this budget. Go subscription
+    // usage has no per-token price. Keep today's zero-cost classes and all
+    // rows in the actual usage reports, including historical model channels.
     const rows = this.ensureOpen().prepare(`SELECT kind, source, cost_class AS costClass,
       group_id AS originalGroup, created_at AS createdAt, model, input_tokens AS inputTokens,
       output_tokens AS outputTokens, cached_input_tokens AS cachedInputTokens, total_tokens AS totalTokens,
       estimated_cost_cny AS estimatedCostCny, estimated_cost_usd AS estimatedCostUsd,
       usd_to_cny AS usdToCny, search_billing_status AS searchBillingStatus, succeeded
       FROM qq_usage_events WHERE allowed=1 AND kind IN ('llm','search','jev') AND search_cache=0
-      AND created_at>=? AND created_at<=?`).all(monthStart, at).map(row => ({ ...row,
+      AND created_at>=? AND created_at<=?
+      AND (created_at>=? OR kind <> 'llm' OR model NOT GLOB 'commandcode-http/*')`)
+      .all(monthStart, at, dayStart).map(row => ({ ...row,
         groupId: row.createdAt < dayStart ? 'previous-days'
           : row.costClass || costClassFor(row.source, { groupId: row.originalGroup }) }));
     const llm = calculateDeepSeekCosts(rows.filter(r => r.kind === 'llm'));

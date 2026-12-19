@@ -71,6 +71,39 @@ function createMemory(directory, overrides = {}) {
   };
 }
 
+test('非空消息 ID 按群查重，空 ID 保留；仅在关键词改变时更新全文索引', async () => {
+  await withTemporaryDirectory(async directory => {
+    const { memory } = createMemory(directory);
+    try {
+      const db = memory.ensureOpen();
+      const event = { groupId: 'g1', userId: 'u1', text: '旧版本', messageId: 'first', scheduleSummary: false };
+      const first = memory.recordEvent(event);
+      assert.equal(memory.recordEvent(event).eventId, first.eventId);
+      assert.notEqual(memory.recordEvent({ ...event, groupId: 'g2' }).eventId, first.eventId);
+      const noId = { ...event, messageId: '', quotedMessageId: 'first' };
+      const index = memory.indexTopicFts.bind(memory);
+      const updates = [];
+      memory.indexTopicFts = id => { updates.push(id); index(id); };
+      const second = memory.recordEvent(noId);
+      const third = memory.recordEvent(noId);
+      assert.notEqual(second.eventId, third.eventId);
+      assert.equal(second.topicId, first.topicId);
+      assert.deepEqual(updates, []);
+      memory.recordEvent({ ...noId, text: '电脑卡顿' });
+      assert.deepEqual(updates, [first.topicId]);
+      assert.equal(memory.getEventState('g1', 'first').eventId, first.eventId);
+      assert.equal(memory.getEventState('g1', ''), null);
+      db.prepare('DELETE FROM qq_group_topic_fts WHERE topic_id=?').run(first.topicId);
+      db.exec("INSERT INTO qq_group_topic_fts(group_id, topic_id, terms) VALUES ('g2', NULL, 'old')");
+      memory.syncTopicFts();
+      memory.syncTopicFts();
+      assert.deepEqual(updates, [first.topicId, first.topicId]);
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM qq_group_topic_fts WHERE topic_id=?')
+        .get(first.topicId).n, 1);
+    } finally { memory.close(); }
+  });
+});
+
 test('精确引用和话题内上下文不会串入并行讨论', async () => {
   await withTemporaryDirectory(async (directory) => {
     const clock = createMemory(directory);

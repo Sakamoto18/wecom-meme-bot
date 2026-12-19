@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { Jimp } from 'jimp';
 import { LongtuLibrary } from '../src/longtu-library.js';
 import { LongtuSemanticIndex } from '../src/longtu-semantic.js';
+import { withReplyPriority } from '../src/reply-priority.js';
 
 async function fixture(t, complete, options = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'longtu-semantic-'));
@@ -26,6 +27,36 @@ async function fixture(t, complete, options = {}) {
     logger: { warn() {} }, ...options });
   return { library, index, candidates, groups };
 }
+
+test('前台回复时图库索引让行，下一次调度继续未完成图片', async t => {
+  let calls = 0;
+  const { index } = await fixture(t, async () => {
+    calls++;
+    return JSON.stringify({ description: '已索引' });
+  });
+  await withReplyPriority(true, () => index.tick());
+  assert.equal(calls, 0);
+  await index.tick();
+  assert.equal(calls, 1);
+});
+
+test('后台只查图库哈希，已索引时不逐图取描述，缺失时恢复索引', async t => {
+  let calls = 0;
+  const { library, index, candidates } = await fixture(t, async () => {
+    calls++;
+    return JSON.stringify({ description: '补回的描述' });
+  });
+  for (const row of candidates) library.saveImageSemantics(row.sha256, { description: '已完成' });
+  library.getImageSemantics = () => assert.fail('无需逐图读取');
+  library.listImageSemantics = () => assert.fail('无需读取描述');
+  await index.indexNext();
+  assert.equal(calls, 0);
+  library.ensureOpen().prepare('DELETE FROM longtu_semantics WHERE sha256=?').run(candidates[1].sha256);
+  await index.indexNext();
+  await index.indexNext();
+  assert.equal(calls, 1);
+  assert.equal(library.indexedImageHashes().size, 2);
+});
 
 test('自动索引视觉文字与场景、关联词族，重启后复用；不覆盖人工标记', async t => {
   let calls = 0;

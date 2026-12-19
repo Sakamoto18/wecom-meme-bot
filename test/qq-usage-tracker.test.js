@@ -214,6 +214,36 @@ test('日报总计包含私聊用量，但群排行只展示群聊聚合', async
   }
 });
 
+test('预算排除历史订阅的零单价行，保留今日类别、跨日补记、旧账和完整日报', () => {
+  const startAt = Date.parse('2026-12-08T20:00:00+08:00');
+  let now = startAt;
+  const f = createTracker({ now: () => now });
+  try {
+    const { tracker } = f;
+    const go = { source: 'video-learning-watch', model: 'commandcode-http/deepseek-v4.1-flash' };
+    const usage = { prompt_tokens: 100_000 };
+    tracker.finishLlmCall(tracker.startLlmCall(go), { usage });
+    const pending = tracker.startLlmCall({ source: 'conversation-reply', model: 'deepseek-flash' });
+    seedHistoricalUsage(tracker, { model: go.model, costCny: 0.5 });
+    const search = tracker.startSearchCall({ source: 'meme-research-search', provider: 'exa' });
+    tracker.finishSearchCall(search, { costDollars: 0.01, resultCount: 1 });
+    now = Date.parse('2026-12-09T00:00:00+08:00');
+    tracker.finishLlmCall(tracker.startLlmCall(go), { usage });
+    const before = tracker.getCostControlUsage();
+    assert.ok(Math.abs(before.monthCny - 0.572) < 1e-8);
+    assert.deepEqual(before.byClass, { video: 0 });
+    tracker.finishLlmCall(pending, { usage });
+    const after = tracker.getCostControlUsage();
+    assert.ok(Math.abs(after.monthCny - 0.672) < 1e-8);
+    assert.equal(after.todayCny, 0);
+    const report = tracker.getReport({ startAt });
+    assert.equal(report.totals.llmCalls, 3);
+    assert.equal(report.totals.legacyCalls, 1);
+    assert.equal(report.modelChannels.find(c => c.id === 'commandcode-go').calls, 3);
+    assert.ok(Math.abs(report.costBreakdown.totalCostCny - after.monthCny) < 1e-8);
+  } finally { f.close(); }
+});
+
 test('已停用模型的历史费用仍进入日报和预算，不影响主模型群配额', () => {
   const fixture = createTracker();
   try {

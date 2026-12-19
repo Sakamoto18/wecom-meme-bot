@@ -18,8 +18,12 @@ class WatchBusyError(ValueError):
     pass
 
 
-class WatchSetupError(ValueError):
-    pass
+class WatchStartupError(ValueError):
+    """The viewer was admitted but the player could not start."""
+
+
+class WatchSetupError(WatchStartupError):
+    """A stale browser command can be retried once with a fresh context."""
 
 
 async def setup_command(operation, stage):
@@ -155,10 +159,16 @@ async def _watch_page(context, url, seconds, disconnected):
     page = None
     succeeded = False
     deadline = time.monotonic() + seconds + 180
-    stage = '打开网页'
+    stage = '等待浏览器空位'
+    admitted = False
+    starting = True
+    warmed = False
+    limit = asyncio.timeout(seconds + 180)
     try:
-        async with asyncio.timeout(seconds + 180):
+        async with limit:
             async with browser_pool.load('learning-watch', LEARN):
+                admitted = True
+                stage = '准备页面'
                 page = await setup_command(context.new_page(), '新建页面')
                 page._learning_capture_method = 'page-screenshot'
                 await setup_command(page.set_viewport_size({'width': 960, 'height': 720}), '设置页面尺寸')
@@ -170,8 +180,10 @@ async def _watch_page(context, url, seconds, disconnected):
                     else:
                         await route.continue_()
                 await setup_command(page.route('**/*', resources), '设置页面资源')
+                stage = '打开网页'
                 await page.goto(url, wait_until='domcontentloaded', timeout=30000)
                 watch_url(page.url)
+                stage = '等待播放器加载'
                 await page.locator(VIDEO).first.wait_for(state='attached', timeout=25000)
             await setup_command(page.bring_to_front(), '激活播放页面')
             # The website owns playback and streaming. Muting permits autoplay;
@@ -180,7 +192,9 @@ async def _watch_page(context, url, seconds, disconnected):
             # ready player. Use its normal play() API; verify actual progress.
             # Reset saved account progress before the first play as well: a
             # nearly-finished history entry can auto-advance during setup.
+            stage = '启动播放'
             await asyncio.wait_for(page.evaluate("async () => { const v = document.querySelector('video, bwp-video'); v.pause(); v.currentTime = 0; v.muted = true; v.playbackRate = 1; await v.play(); }"), 15)
+            stage = '等待播放就绪'
             await page.wait_for_function("""() => {
               const v = document.querySelector('video, bwp-video');
               const r = v?.getBoundingClientRect();
@@ -211,6 +225,7 @@ async def _watch_page(context, url, seconds, disconnected):
                 # These CPU optimizations must not turn a playable source into
                 # a failed lesson when the website changes its controls.
                 print(f'Bilibili player preferences unavailable: {type(error).__name__}', flush=True)
+            stage = '等待视频时长'
             await page.wait_for_function("""() => {
               const v = document.querySelector('video, bwp-video');
               return v?.readyState >= 2 && Number.isFinite(v.duration);
@@ -224,9 +239,11 @@ async def _watch_page(context, url, seconds, disconnected):
             source_url = page.url
             state = await setup_command(page.evaluate(STATE), '读取播放状态')
             asr_worker.warmup()
+            warmed = True
             session = await setup_command(context.new_cdp_session(page), '建立截图会话')
             stage = '截图预热'
             await screenshot_frame(page, session)
+            stage = '重置播放位置'
             # Ignore account watch history: only reset once at the beginning.
             await page.evaluate("() => { const v = document.querySelector('video, bwp-video'); v.pause(); v.currentTime = 0; }")
             await page.wait_for_function("() => { const v = document.querySelector('video, bwp-video'); return v.currentTime < 0.5 && !v.seeking; }", timeout=10000)
@@ -239,6 +256,7 @@ async def _watch_page(context, url, seconds, disconnected):
             start = 0.0
             frames = []
             stage = '连续播放与截图'
+            starting = False
             highest = 0.0
             last_time = start - 1
             last_progress = time.monotonic()
@@ -311,10 +329,25 @@ async def _watch_page(context, url, seconds, disconnected):
                     'endTime': current, 'frames': frames, 'mode': 'browser-screenshots',
                     'captureMethods': sorted({frame['captureMethod'] for frame in frames}),
                     'audioObserved': False, 'audio': audio}
-    except TimeoutError as error:
-        raise ValueError(f'网页观看总时限超出：阶段={stage}，上限={seconds + 180}秒') from error
+    except WatchSetupError as error:
+        if starting:
+            raise
+        # An activation timeout while capturing a later frame does not
+        # justify replaying an entire video or resetting the browser.
+        raise ValueError(f'{stage}失败：{error}') from error
+    except Exception as error:
+        # Playwright errors and individual asyncio.wait_for timeouts are
+        # distinct from expiration of the whole playback deadline.
+        if limit.expired() and isinstance(error, TimeoutError):
+            raise ValueError(f'网页观看总时限超出：阶段={stage}，上限={seconds + 180}秒') from error
+        if not admitted and isinstance(error, TimeoutError):
+            raise WatchBusyError('浏览器渲染资源忙，尚未开始观看') from error
+        if admitted and starting:
+            reason = '超时' if isinstance(error, TimeoutError) else str(error)[:180] or type(error).__name__
+            raise WatchStartupError(f'网页观看启动失败：{stage}，{reason}') from error
+        raise
     finally:
-        if not succeeded:
+        if warmed and not succeeded:
             await asr_worker.close()
         if page is not None:
             with suppress(Exception):

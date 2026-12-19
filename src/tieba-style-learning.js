@@ -1,4 +1,5 @@
 import { TIEBA_FORUMS, STYLE_VERSION } from './tieba-style-store.js';
+import { backgroundBusy } from './background-load.js';
 
 const parse = value => JSON.parse(String(value).replace(/^\s*```(?:json)?\s*/u,'').replace(/\s*```\s*$/u,''));
 const short = (value, max = 500) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
@@ -240,7 +241,8 @@ allowRewrite=false时只判断采用情况，不能改写已核实的事实答�
 
 export class TiebaStyleLearner {
   constructor({store,chatClient,costControl=null,providerUrl='http://127.0.0.1:9001',intervalMs=20*60_000,
-    pagesPerForum=6,learningBatches=8,requestGapMs=5000,fetchImpl=fetch,logger=console}) {
+    pagesPerForum=6,learningBatches=8,requestGapMs=5000,fetchImpl=fetch,logger=console,isBusy=backgroundBusy}) {
+    this.isBusy=isBusy;
     Object.assign(this,{store,chatClient,costControl,providerUrl,intervalMs,pagesPerForum,learningBatches,requestGapMs,fetchImpl,logger});
   }
   async request(body) {
@@ -253,10 +255,14 @@ export class TiebaStyleLearner {
     if (!result.ok) throw new Error(String(result.error||'tieba unavailable').slice(0,200));
     return result;
   }
-  async gap() {
-    if (!this.requestGapMs || this.stopped) return;
-    await new Promise(resolve=>{this.gapResolve=resolve;this.gapTimer=setTimeout(resolve,this.requestGapMs);});
+  async gap(ms=this.requestGapMs) {
+    if (!ms || this.stopped) return;
+    await new Promise(resolve=>{this.gapResolve=resolve;this.gapTimer=setTimeout(resolve,ms);});
     this.gapResolve=null;
+  }
+  async ready() {
+    while (!this.stopped && this.isBusy()) await this.gap(5000);
+    return !this.stopped;
   }
   async run() {
     if (this.running) return this.running;
@@ -271,7 +277,7 @@ export class TiebaStyleLearner {
       if ((state.retryAt||0)>Date.now()) continue;
       try {
         for (const lane of ['latest','active','history']) {
-          if (this.stopped) break;
+          if (!await this.ready()) break;
           const page=lane==='history'?(state.historyPage||1):1;
           if (lane==='history' && state.historyDone) continue;
           const data=await this.request({kind:'list',forum,page,sort:lane==='active'?'active':'latest'});
@@ -283,6 +289,7 @@ export class TiebaStyleLearner {
           this.store.setState(`crawl:${forum}`,state); report.pages++; await this.gap();
         }
         for (let i=0;i<this.pagesPerForum&&!this.stopped;i++) {
+          if (!await this.ready()) break;
           const lane=['history','latest','active'][i%3];
           const task=this.store.nextThread(forum,lane) || ['latest','active','history']
             .map(l=>this.store.nextThread(forum,l)).find(Boolean);
@@ -304,6 +311,7 @@ export class TiebaStyleLearner {
     }
     // Existing collected evidence remains learnable during a source outage.
     for (let i=0;i<this.learningBatches&&!this.stopped;i++) {
+      if (!await this.ready()) break;
       try {
         const run = () => learnReplyStyles(this.store,this.chatClient);
         const outcome = this.costControl ? await this.costControl.run('tieba', run) : {ran:true,value:await run()};

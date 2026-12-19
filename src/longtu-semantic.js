@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { Jimp } from 'jimp';
+import { backgroundBusy } from './background-load.js';
 
 function json(value) {
   const text = String(value ?? '').trim().replace(/^```(?:json)?\s*/iu, '').replace(/\s*```$/u, '');
@@ -57,6 +58,7 @@ export class LongtuSemanticIndex {
   }
 
   async tick() {
+    if (backgroundBusy()) return;
     if (this.running || this.stopped || !this.chatClient?.isConfigured) return;
     this.running = this.indexNext().catch(error => {
       this.logger.warn?.(`图库语义索引失败：${error.message}`);
@@ -66,7 +68,9 @@ export class LongtuSemanticIndex {
 
   async indexNext() {
     const candidates = await this.memeStore.getLongtuCandidates();
-    const candidate = candidates.find(item => !this.library.getImageSemantics(item.sha256)
+    if (!candidates.length) return;
+    const indexed = this.library.indexedImageHashes();
+    const candidate = candidates.find(item => !indexed.has(item.sha256)
       && (this.failures.get(item.sha256) ?? 0) <= Date.now());
     if (!candidate) return;
     try {

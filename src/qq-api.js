@@ -1,4 +1,5 @@
 import { WebMemeConfirmation } from './web-meme-confirmation.js';
+import { startBackgroundMonitor } from './background-load.js';
 import { withReplyPriority, replyPriorityState } from './reply-priority.js';
 import { RocoKnowledge } from './roco-knowledge.js';
 import { selectMerchantItems } from './roco-merchant-selection.js';
@@ -1400,6 +1401,7 @@ export async function startQqApi() {
   }
 
   const runtime = await createQqRuntime();
+  const stopBackgroundMonitor = startBackgroundMonitor();
   runtime.videoLearning?.start();
   runtime.tiebaStyleLearner?.start();
   const restoredConversationCount = await runtime.conversationStore.load();
@@ -1488,6 +1490,7 @@ export async function startQqApi() {
   const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopBackgroundMonitor();
     console.log(`收到 ${signal}，正在关闭 QQ Bot API……`);
     server.closeIdleConnections?.();
     await new Promise((resolve) => server.close(resolve));

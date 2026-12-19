@@ -598,16 +598,23 @@ export class QqMemoryStore {
           currentTime + index,
         );
       });
-      database.prepare(`
-        DELETE FROM qq_messages
-        WHERE conversation_id = ?
-          AND id NOT IN (
-            SELECT id FROM qq_messages
-            WHERE conversation_id = ?
-            ORDER BY id DESC
-            LIMIT ?
-          )
-      `).run(conversationId, conversationId, this.maxStoredMessages);
+      // Select only the newest ID outside the retention window. When there
+      // is no overflow the scalar subquery returns NULL, so no rows match.
+      // Force the range lookup too. After ANALYZE on a one-chat database
+      // SQLite otherwise scans the whole table for each no-op DELETE.
+      // Preserve SQLite's negative LIMIT convention for unlimited history.
+      if (this.maxStoredMessages >= 0) {
+        database.prepare(`
+          DELETE FROM qq_messages INDEXED BY qq_messages_conversation_id_id
+          WHERE conversation_id = ?
+            AND id <= (
+              SELECT id FROM qq_messages
+              WHERE conversation_id = ?
+              ORDER BY id DESC
+              LIMIT 1 OFFSET ?
+            )
+        `).run(conversationId, conversationId, this.maxStoredMessages);
+      }
       database.exec('COMMIT');
     } catch (error) {
       database.exec('ROLLBACK');

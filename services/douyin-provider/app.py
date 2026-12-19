@@ -17,7 +17,7 @@ from browser_work import browser_pool, sample_cpu, while_connected, metadata_ass
 from video_search import manual_check, douyin_state
 from learning_report import render_report
 from tieba_public import read_public as read_tieba_public
-from bilibili_watch import watch_page, watch_url, WatchBusyError, WatchSetupError
+from bilibili_watch import watch_page, watch_url, WatchBusyError, WatchSetupError, WatchStartupError
 from browser_asr_worker import worker as asr_worker
 from profile_guard import acquire_profile
 from runtime_config import browser_options, data_path, douyin_profile_path
@@ -712,7 +712,10 @@ async def bilibili_watch(body: BilibiliWatchRequest, request: Request):
         # Use the saved browser session directly. Public videos can still play
         # when nav temporarily rejects it; only actual player progress is evidence.
         for attempt in range(2):
-            ctx = await get_bilibili_context()
+            try:
+                ctx = await get_bilibili_context()
+            except (PlaywrightError, TimeoutError) as error:
+                raise WatchStartupError(f'浏览器启动失败：{type(error).__name__}') from error
             try:
                 result = await watch_page(ctx, body.url, body.seconds, request.is_disconnected)
                 break
@@ -727,6 +730,9 @@ async def bilibili_watch(body: BilibiliWatchRequest, request: Request):
     except WatchBusyError as error:
         logger.warning('Bilibili browser watch busy: %s', error)
         return JSONResponse({'error': str(error), 'code': 'WATCH_BUSY'}, status_code=503)
+    except WatchStartupError as error:
+        logger.warning('Bilibili player startup failed: %s', str(error)[:300])
+        return JSONResponse({'error': str(error)[:300], 'code': 'WATCH_STARTUP_FAILED'}, status_code=502)
     except (ValueError, PlaywrightError, TimeoutError) as error:
         logger.warning('Bilibili browser watch failed: %s', str(error)[:300])
         return JSONResponse({'error': str(error)[:300] or '网页观看超时'}, status_code=502)

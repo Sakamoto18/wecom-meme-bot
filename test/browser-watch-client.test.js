@@ -28,6 +28,9 @@ test('网页观看不用fetch，等待完整HTTP响应并保留provider失败原
   assert.equal((await requestBrowserWatch('http://provider', 'https://www.bilibili.com/video/BV1Epx96EEBG', 300)).seconds, 224);
   statusCode = 502; body = {error: '播放器停滞'};
   await assert.rejects(requestBrowserWatch('http://provider', 'https://www.bilibili.com/video/BV1Epx96EEBG', 300), /播放器停滞/);
+  body = {error: '启动播放超时', code: 'WATCH_STARTUP_FAILED'};
+  await assert.rejects(requestBrowserWatch('http://provider', 'https://www.bilibili.com/video/BV1Epx96EEBG', 300),
+    error => error.code === 'WATCH_STARTUP_FAILED' && /启动播放超时/.test(error.message));
 });
 
 test('连接断开返回具体错误并清理总等待计时器', async t => {

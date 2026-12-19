@@ -29,6 +29,7 @@ async def sample_cpu(pool):
         current = system_times()
         if not current:
             pool.hot = False
+            pool.wake()
             return
         delta = current[1] - previous[1]
         if delta > 0:
@@ -43,13 +44,20 @@ class BrowserPool:
         self.active = 0
         self.hot = False
         self.high_samples = 0
+        self.cool_samples = 0
         self.queue = {}
         self.sequence = itertools.count()
 
     def observe(self, percent):
+        # A single dip below the high watermark is common between page loads.
+        # Only background admission waits for a sustained recovery.
         self.high_samples = self.high_samples + 1 if percent >= 85 else 0
-        self.hot = self.high_samples >= 3
-        self.wake()
+        self.cool_samples = self.cool_samples + 1 if percent < 65 else 0
+        if self.high_samples >= 3:
+            self.hot = True
+        elif self.hot and self.cool_samples >= 3:
+            self.hot = False
+            self.wake()
 
     def wake(self):
         for event in self.queue.values():
@@ -85,7 +93,8 @@ class BrowserPool:
                         lock = self.try_lock()
                         if lock:
                             break
-                    if self.shared:
+                        # Only the head waiter contending with a different
+                        # process must poll. Local releases/recovery wake us.
                         try:
                             await asyncio.wait_for(event.wait(), .2)
                         except TimeoutError:

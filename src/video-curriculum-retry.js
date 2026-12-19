@@ -113,6 +113,7 @@ export class VideoCurriculumRetry {
       if (batch.status === 'done') { this.deliver(batch); continue; }
       batch.status = 'running';
       while (batch.items.length < batch.videos.length) {
+        if (this.c.backgroundBusy?.()) return;
         const video = batch.videos[batch.items.length];
         const taskKey = `curriculum-retry:${batch.id}:${video.bvid}`.toLowerCase();
         let task = this.store.getTask(video.taskKey || taskKey);
