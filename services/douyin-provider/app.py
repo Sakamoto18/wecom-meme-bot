@@ -772,6 +772,44 @@ async def xhs_resolve(req: Req):
         return {'status': 'failed', 'removed': removed, 'msg': reason[:300]}
 
 
+class VideoLookup(BaseModel):
+    provider: str = Field(pattern='^(bilibili|douyin|xiaohongshu)$')
+    query: str = Field(default='', max_length=240)
+    visual: bool = False
+    sample_id: str = Field(default='', max_length=40)
+
+
+_video_slots = {'bilibili': asyncio.Semaphore(1), 'douyin': asyncio.Semaphore(1),
+                'xiaohongshu': xhs_search_slots}
+
+
+@app.post('/video/search')
+async def video_lookup(req: VideoLookup):
+    from video_search import search_videos, sample_video
+    site = req.provider
+    context_for = {'bilibili': get_bilibili_context, 'douyin': get_context,
+                   'xiaohongshu': get_xhs_context}
+    if site not in context_for or not (req.query.strip() or req.sample_id):
+        return {'status': 'failed', 'code': 'invalid'}
+    slot = _video_slots[site]
+    if slot.locked():
+        return {'status': 'failed', 'code': 'busy'}
+    try:
+        async with slot, asyncio.timeout(36 if req.sample_id else 32):
+            if req.sample_id:
+                frames = await sample_video(context_for[site], site, req.sample_id)
+                return {'status': 'success', 'frames': frames}
+            rows = await search_videos(await context_for[site](), site, req.query.strip(), req.visual)
+            return {'status': 'success', 'results': rows}
+    except SearchUnavailable as error:
+        return {'status': 'failed', 'code': error.code}
+    except (TimeoutError, PlaywrightTimeoutError):
+        return {'status': 'failed', 'code': 'timeout'}
+    except Exception as error:
+        logger.warning('Video search %s failed (%s)', site, type(error).__name__)
+        return {'status': 'failed', 'code': 'unavailable'}
+
+
 class XhsSearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=240)
     limit: int = Field(default=3, ge=1, le=3)

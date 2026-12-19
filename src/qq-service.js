@@ -37,7 +37,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { mediaCandidates } from './media-link-extractor.js';
-import { retrieveVideoReply, videoMessagesFor } from './video-retrieval.js';
+import { createProviderVideoSearch } from './provider-video-search.js';
+import { continueVideoTask, retrieveVideoReply, videoMessagesFor, watchKey } from './video-retrieval.js';
 import { buildVideoLearningLinkRequest } from './video-learning-request.js';
 import { QQ_TEXT_TARGET_MS, withQqReplyBudget, markQqReplyStarted, qqReplyTiming, setQqReplyKnowledge } from './qq-reply-budget.js';
 import { QqFollowupTurns } from './qq-followup-turns.js';
@@ -2150,6 +2151,8 @@ export class QqBotService {
     this.groupMemory = options.groupMemory ?? null;
     this.memeStore = options.memeStore;
     this.webSearch = options.webSearch;
+    this.providerVideoSearch = options.providerVideoSearch ?? createProviderVideoSearch();
+    this.videoTasks = new Map();
     this.webSearchEnabled = options.webSearchEnabled ?? true;
     this.cultureCache = options.cultureCache ?? null;
     this.memeKnowledge = options.memeKnowledge ?? null;
@@ -3750,6 +3753,12 @@ export class QqBotService {
         imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
       });
       let questionEvidence = getQuestionEvidence();
+      const videoKey = JSON.stringify([conversationId, speakerUserId]);
+      const directRequest = Boolean(speakerUserId && !options.activeReply && !options.passiveImageComment
+        && !options.videoLearningRequest && !recordSummary);
+      if (resetPrivateHistory) this.videoTasks.delete(videoKey);
+      const saved = directRequest && this.videoTasks.get(videoKey);
+      const previous = saved && saved.expires > this.now() ? saved : null;
       let turnPlan = null;
       const localLanguageEntries = message.chattype === 'group'
         ? this.conversationStore.getLocalLanguage?.(message.chatid) || [] : [];
@@ -3759,6 +3768,7 @@ export class QqBotService {
         && String(content ?? '').trim()) {
         turnPlan = await this.replyTurnPlanner.plan({
           content: imageQuestion, questionEvidence, localLanguageEntries, personaReferences,
+          directRequest, previousVideoTask: previous?.request,
           histories: combinedHistories, speakerUserId, recentImageContext: options.recentImageContext,
           currentQuestion: imageQuestion,
           now: Date.now(),
@@ -3797,6 +3807,7 @@ export class QqBotService {
           + ` answer=${turnPlan?.answerRequired === false ? 'no' : 'yes'}`
           + ` first=${turnPlan?.firstBeat || 'none'}`
           + ` attack=${turnPlan?.attack?.decision || 'none'}/${turnPlan?.attack?.target || 'none'}`
+          + ` video=${turnPlan?.videoRequest?.preferredPlatform || (turnPlan?.videoRequest ? 'all' : 'off')}`
           + ` merchant=${turnPlan?.merchantCurrentRequest ? 'current' : 'off'}`
           + ` search=${turnPlan?.search?.factNeeded ? `fact(${turnPlan.search.factQueries?.length ?? 0})` : 'off'}`
           + `/${turnPlan?.search?.cultureNeeded ? `culture(${turnPlan.search.cultureQueries?.length ?? 0})` : 'off'}`,
@@ -3822,9 +3833,13 @@ export class QqBotService {
           };
         }
       }
-      if (turnPlan?.videoRequest && !options.activeReply && !options.passiveImageComment) {
+      if (turnPlan?.videoRequest && directRequest) {
+        const task = continueVideoTask(turnPlan.videoRequest, previous);
         const response = await retrieveVideoReply({
-          request: turnPlan.videoRequest, questionEvidence, history,
+          request: task.request, rejected: task.rejected, questionEvidence, history,
+          nativeSearch: this.providerVideoSearch, signal: currentReplySignal(),
+          stopped: () => options.stopRequested?.() || options.followupStale?.(),
+          trace: event => this.logger.log?.('QQ 视频检索 ' + JSON.stringify(event)),
           imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
           chatClient: this.chatClient, webSearch: this.webSearch,
           searchEnabled: turnPlan.search?.allowed !== false
@@ -3840,6 +3855,13 @@ export class QqBotService {
           }),
         });
         if (options.stopRequested?.()) return { mode: 'admin-stop-preempted', messages: [] };
+        currentReplySignal()?.throwIfAborted();
+        if (options.followupStale?.()) return { mode: 'superseded', messages: [] };
+        if (response.sourceUrl) task.lastKey = watchKey(response.sourceUrl);
+        this.videoTasks.delete(videoKey);
+        if (this.videoTasks.size >= 256) this.videoTasks.delete(this.videoTasks.keys().next().value);
+        this.videoTasks.set(videoKey, { ...task, expires: this.now() + 15 * 60_000 });
+        this.logger.log?.('QQ 视频检索结果 ' + response.status);
         await optionalReplyEffect(this.logger, '找视频历史', () => this.conversationStore.appendExchange(
           conversationId, buildStoredUserTurn(content, imageAnalysis, message, aliases),
           buildStoredAssistantReply(message, interactionContext, response.sourceUrl
