@@ -265,6 +265,22 @@ Bridge = ns['Bridge']
 
 
 class TextReportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resend_reuses_available_names_when_missing_group_lookup_times_out(self):
+        b = Bridge()
+        b._group_catalog = AsyncMock(return_value={'1': '已知群名'})
+        b._group_names = AsyncMock(side_effect=asyncio.TimeoutError)
+        b._money = money
+        b._number = lambda n: str(n or 0)
+        b._fetch_usage_report = AsyncMock(return_value={'report': {'groups': [{'groupId': '1'}, {'groupId': '2'}]}})
+        names = {}
+        with patch.object(asyncio, 'wait_for', wraps=asyncio.wait_for) as waits:
+            _, text = await b._prepare_usage_report(datetime(2026, 12, 18).date(), group_names=names)
+        self.assertEqual([call.kwargs['timeout'] for call in waits.await_args_list], [3, 2])
+        self.assertEqual(names, {'1': '已知群名'})
+        self.assertIn('已知群名', text)
+        b._group_catalog.assert_awaited_once()
+        b._group_names.assert_awaited_once_with(['2'])
+
     async def test_text_fallback_preserves_historical_charge(self):
         b = Bridge()
         b._group_catalog = AsyncMock(return_value={})

@@ -72,6 +72,7 @@ ALLOWED_BRIDGE_SLASH_COMMANDS = {
     "/add", "/tag", "/del", "/rel", "/rel-list", "/rel-del",
     "/rel-import", "/rel-import-status", "/rel-import-end", "/rel-index-status",
     "/stop", "/usage-report", "/persona", "/crazy-thursday", "/crazy-thursday-add",
+    "/补发用量日报", "/补发学习日报", "/日报补发", "/用量日报补发", "/学习日报补发",
     "/crazy-thursday-list", "/crazy-thursday-del", "/learn-retry", "/learn-retry-status", "/learn-meme", "/learn-status", "/learn-report", "/learn-list", "/learn-review", "/learn-confirm", "/learn-cancel", "/daily-report", "/补发日报", "/指令", "/远行商人",
 }
 PURE_BOT_MENTION_TEXT = "（用户仅 @ 了你，没有附加文字）"
@@ -948,6 +949,8 @@ class LongtuQqBridge(Star):
         body: dict,
         report_date,
         header_suffix: str = "",
+        *,
+        group_names: dict[str, str] | None = None,
     ) -> str:
         report = body["report"]
         totals = report.get("totals") or {}
@@ -956,13 +959,19 @@ class LongtuQqBridge(Star):
         sources = report.get("sources") or []
         pricing = report.get("pricing") or {}
         legacy_pricing = pricing.get("legacy") or {}
-        catalog = await self._group_catalog()
-        group_ids = [str(group.get("groupId") or "") for group in groups]
-        missing_name_ids = [group_id for group_id in group_ids if group_id not in catalog]
-        names = {
-            **catalog,
-            **(await self._group_names(missing_name_ids)),
-        }
+        # Manual resends reuse the same names for text and PNG. A slow QQ
+        # directory must not block the report on one timeout per missing group.
+        names = group_names if group_names is not None else {}
+        catalog = {}
+        try:
+            catalog = await asyncio.wait_for(self._group_catalog(), timeout=3 if group_names is not None else None)
+            names.update(catalog)
+            group_ids = [str(group.get("groupId") or "") for group in groups]
+            missing = [group_id for group_id in group_ids if group_id and group_id not in catalog]
+            if missing:
+                names.update(await asyncio.wait_for(self._group_names(missing), timeout=2 if group_names is not None else None))
+        except Exception as error:
+            logger.warning(f"日报群名查询不完整，缺失项使用群号 {type(error).__name__}")
         total_tokens = max(0, int(totals.get("totalTokens") or 0))
         input_tokens = max(0, int(totals.get("inputTokens") or 0))
         cached_input_tokens = max(0, int(totals.get("cachedInputTokens") or 0))
@@ -1237,6 +1246,7 @@ class LongtuQqBridge(Star):
         *,
         end_at: datetime | None = None,
         requested_by: str = "",
+        group_names: dict[str, str] | None = None,
     ) -> tuple[dict, str]:
         start = datetime.combine(
             report_date,
@@ -1263,6 +1273,7 @@ class LongtuQqBridge(Star):
             body,
             report_date,
             header_suffix,
+            group_names=group_names,
         )
         return body, report_text
 

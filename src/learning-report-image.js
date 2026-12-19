@@ -11,7 +11,9 @@ export async function renderWebLearningResponse(result, render) {
         if (!/^base64:\/\/iVBOR/u.test(image)) throw new Error('Invalid report PNG');
         messages = [{ type: 'image', base64: image.slice('base64://'.length) }];
       } catch {
-        messages = [{ type: 'text', text: `${report.day} 学习已完成，但日报出图失败，请稍后发送 /补发日报 学习 ${report.day} 重取。` }];
+        reports.push({ kind: report.kind, day: report.day, preparation_failed: true,
+          messages: [{ type: 'text', text: `${report.day} 学习已完成，但日报出图失败，请稍后发送 /补发学习日报 ${report.day} 重取。` }] });
+        continue;
       }
       reports.push({ kind: report.kind, day: report.day, messages });
     }
