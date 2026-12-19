@@ -242,3 +242,88 @@ test('搜索列表、非观看页、图文不进入选择，核对失败不发�
   assert.equal((await bad.run()).status, 'verification-failed');
   assert.equal(bad.calls.length, 2);
 });
+
+test('无平台片名先查三站，先到的精准命中无需等慢站，后到失败不触发站外', async () => {
+  let finish;
+  const slow = new Promise(resolve => { finish = resolve; });
+  const f = setup({ questionEvidence: { userText: '你去帮我找下 童♂年 这个视频 发群里' },
+    request: { action: 'retrieve', title: '童♂年', queries: ['童♂年 视频', '童♂年 完整版'] },
+    nativeSearch: { async search(site, query) {
+      f.calls.push([site, query]);
+      if (site === 'bilibili') return [video];
+      await slow;
+      throw Error('timeout');
+    } } });
+  try {
+    const sentinel = new Promise(resolve => setImmediate(() => resolve({ status: 'late' })));
+    const result = await Promise.race([f.run(), sentinel]);
+    assert.equal(result.sourceUrl, video.url);
+    assert.deepEqual(f.calls, [['bilibili', '童♂年'], ['douyin', '童♂年'], ['xiaohongshu', '童♂年'], video.url]);
+  } finally { finish(); }
+});
+
+test('先到的候选不对时必须核验后到的另外两站，原作请求一次对照三站', async () => {
+  for (const original of [false, true]) {
+    const choices = [];
+    const f = setup({ request: { ...task, preferredPlatform: '', original },
+      nativeSearch: { async search(site) { return [({ bilibili: video, douyin: clip, xiaohongshu: note })[site]]; } },
+      chatClient: { async complete(h, body) {
+        const { candidates } = JSON.parse(body);
+        choices.push(candidates.map(c => c.provider));
+        const wanted = candidates.find(c => c.url === note.url);
+        return wanted ? JSON.stringify({ ...JSON.parse(hit), id: wanted.id }) : miss;
+      } } });
+    assert.equal((await f.run()).sourceUrl, note.url);
+    assert.deepEqual(choices, original ? [['bilibili', 'douyin', 'xiaohongshu']] : [['bilibili'], ['douyin', 'xiaohongshu']]);
+    assert.deepEqual(f.calls, [note.url]);
+  }
+});
+
+test('B 站站内接口保留片名符号与站内顺序，过滤非视频，接口异常才打开同站网页', async () => {
+  const env = { BILIBILI_PROVIDER_URL: 'http://localhost:9001' };
+  const routes = [];
+  const client = createProviderVideoSearch(env, async (url, opts) => {
+    routes.push(url.pathname);
+    if (url.hostname === 'localhost') {
+      assert.equal(opts.headers.cookie, undefined);
+      return Response.json({ status: 'success', results: [video] });
+    }
+    assert.equal(url.hostname, 'api.bilibili.com');
+    assert.equal(opts.redirect, 'error');
+    if (url.pathname.endsWith('/nav')) return Response.json({ data: { wbi_img: {
+      img_url: 'https://i0.hdslb.com/0123456789abcdef0123456789abcdef.png',
+      sub_url: 'https://i0.hdslb.com/abcdef0123456789abcdef0123456789.png',
+    } } });
+    assert.equal(url.searchParams.get('search_type'), 'video');
+    if (url.searchParams.get('keyword') === '备用') return Response.json({ code: 0, data: {} });
+    assert.equal(url.searchParams.get('keyword'), '童♂年');
+    return Response.json({ code: 0, data: { result: [
+      { type: 'article', bvid: 'BV1iJ4m157h9', title: '图文' },
+      { type: 'video', bvid: 'bad', title: '无效' },
+      { type: 'video', bvid: 'BV1iJ4m157h9', title: '【兄贵】<em>童♂年</em> - 泽野螳螂', author: '上传者' },
+    ] } });
+  }, { bilibiliSession: async () => '' });
+  const rows = await client.search('bilibili', '童♂年');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].url, video.url);
+  assert.equal(rows[0].title, video.title);
+  assert.equal(rows[0].source, 'site-api');
+  assert.equal(routes.length, 2);
+  assert.deepEqual(await client.search('bilibili', '备用'), [video]);
+  assert.equal(routes.at(-1), '/video/search');
+});
+
+test('双核环境三站任务只占一个网页加载槽，失败及时释放给下一站', async () => {
+  const env = { DOUYIN_PROVIDER_URL: 'http://localhost:9001', XHS_PROVIDER_URL: 'http://localhost:9001' };
+  let count = 0, peak = 0;
+  const client = createProviderVideoSearch(env, async (url, opts) => {
+    peak = Math.max(peak, ++count);
+    await new Promise(resolve => setImmediate(resolve));
+    count--;
+    if (JSON.parse(opts.body).provider === 'douyin') throw Error('timeout');
+    return Response.json({ status: 'success', results: [] });
+  }, { browserSlots: 1 });
+  const outcomes = await Promise.allSettled(['douyin', 'xiaohongshu', 'bilibili'].map(p => client.search(p, '童♂年')));
+  assert.equal(peak, 1);
+  assert.deepEqual(outcomes.map(r => r.status), ['rejected', 'fulfilled', 'fulfilled']);
+});
