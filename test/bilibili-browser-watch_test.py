@@ -36,6 +36,37 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
         state['completion'] = None
         self.assertIsNone(watch.completed_time(state, 133, 132))
 
+    async def test_startup_reopens_original_once_when_first_play_never_advances(self):
+        url = 'https://www.bilibili.com/video/BV1Epx96EEBG'
+        page = AsyncMock(url=url)
+        page.wait_for_function.side_effect = [TimeoutError(), True]
+        self.assertEqual(await watch.start_playback(page, url), url)
+        page.goto.assert_awaited_once_with(url, wait_until='domcontentloaded', timeout=30000)
+        self.assertEqual(page.wait_for_function.await_count, 2)
+        self.assertEqual(page.wait_for_function.await_args.args[0], watch.START_PLAYBACK)
+
+    async def test_startup_retries_are_bounded_and_do_not_accept_wrong_video(self):
+        url = 'https://www.bilibili.com/video/BV1Epx96EEBG'
+        page = AsyncMock(url=url)
+        page.wait_for_function.side_effect = TimeoutError()
+        with self.assertRaisesRegex(ValueError, '仍无连续画面进度'):
+            await watch.start_playback(page, url)
+        self.assertEqual(page.goto.await_count, 1)
+        self.assertEqual(page.wait_for_function.await_count, 2)
+        with self.assertRaisesRegex(ValueError, '其他视频'):
+            watch.check_video_identity(url, url + '/', 'BV1BXevzYEEQ')
+        with self.assertRaisesRegex(ValueError, '其他视频'):
+            await watch.start_playback(page, 'https://www.bilibili.com/video/BV1BXevzYEEQ')
+        watch.check_video_identity('https://b23.tv/Ab123', url + '/', 'BV1Epx96EEBG')
+
+    async def test_disconnect_during_startup_does_not_reload(self):
+        url = 'https://www.bilibili.com/video/BV1Epx96EEBG'
+        page = AsyncMock(url=url)
+        page.wait_for_function.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await watch.start_playback(page, url)
+        page.goto.assert_not_awaited()
+
     async def test_screenshot_retries_render_failure_without_font_wait(self):
         page = Mock(is_closed=Mock(return_value=False), bring_to_front=AsyncMock(), evaluate=AsyncMock(return_value=None))
         session = Mock(send=AsyncMock(side_effect=[TimeoutError(), {'data': 'pixels'}]))
@@ -135,6 +166,7 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
             {'time': 3, 'duration': float('nan'), 'paused': False, 'ended': True},
         ])
         clock = [0]
+        events = []
         async def evaluate(script):
             if script == watch.STATE:
                 state = next(states)
@@ -147,7 +179,14 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
             if 'getBoundingClientRect' in script:
                 return {'x': 0, 'y': 0, 'width': 960, 'height': 540}
             if script == watch.START_AUDIO:
+                events.append('audio')
                 return {'ok': True}
+            if '.play().catch(' in script:
+                events.append('play')
+        async def screenshot(_page, _session, box=None):
+            if box:
+                events.append('frame')
+            return 'pixels'
         locator = Mock(first=Mock(wait_for=AsyncMock()), all_inner_texts=AsyncMock(return_value=[]), count=AsyncMock(return_value=0))
         page = Mock(url='https://www.bilibili.com/video/BV1Epx96EEBG',
             goto=AsyncMock(), set_viewport_size=AsyncMock(), bring_to_front=AsyncMock(), route=AsyncMock(),
@@ -155,15 +194,17 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
             wait_for_function=AsyncMock(), close=AsyncMock())
         context = Mock(new_page=AsyncMock(return_value=page), new_cdp_session=AsyncMock())
         audio = AsyncMock(return_value={'status': 'partial', 'transcript': [{'text': 'heard'}]})
-        with patch.object(watch, 'asr_worker', Mock(warmup=Mock(), close=AsyncMock())), \
+        with patch.object(watch, 'asr_worker', Mock(warmup=lambda: events.append('warmup'), close=AsyncMock())), \
              patch.object(watch, 'time', SimpleNamespace(monotonic=lambda: clock[0])), \
-             patch.object(watch, 'screenshot_frame', AsyncMock(return_value='pixels')), \
+             patch.object(watch, 'screenshot_frame', screenshot), \
              patch.object(watch, 'transcribe_recording', audio):
             result = await watch._watch_page(context, page.url, 3, AsyncMock(return_value=False))
         self.assertEqual(result['duration'], 3)
         self.assertEqual(result['seconds'], 3)
         self.assertEqual(result['sourceUrl'], 'https://www.bilibili.com/video/BV1Epx96EEBG')
         self.assertEqual(len(result['frames']), 2)
+        page.wait_for_function.assert_any_await(watch.RESET_PLAYBACK, polling=250, timeout=20000)
+        self.assertEqual(events, ['frame', 'warmup', 'audio', 'play', 'frame'])
         self.assertEqual(audio.call_args.kwargs['timeout'], 13)
         self.assertTrue(audio.call_args.kwargs['close_page'])
         json.dumps(result, allow_nan=False)

@@ -760,6 +760,7 @@ export async function createQqRuntime() {
     activityLimitPercentages: parseNonnegativeIntegerList(
       process.env.QQ_USAGE_ACTIVITY_LIMIT_PERCENTAGES,
     ),
+    exaUnlimited: parseBoolean(process.env.QQ_USAGE_EXA_UNLIMITED, true),
     maxGroupSearchCallsPerDay: parseNonnegativeInteger(
       process.env.QQ_USAGE_GROUP_MAX_SEARCH_CALLS_PER_DAY,
       200,

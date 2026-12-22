@@ -95,6 +95,91 @@ def completed_time(state, target, highest):
     return None
 
 
+# The site attaches a placeholder before its player is ready. A play() promise
+# can outlive that element, so sample the current player and its actual clock.
+START_PLAYBACK = """() => {
+ const v = document.querySelector('video, bwp-video');
+ if (!v) return false;
+ const now = performance.now();
+ let s = window.__learningStartup;
+ if (!s || s.video !== v) {
+   s = window.__learningStartup = {video: v, attempts: 0, last: 0, first: null, reset: false};
+   v.muted = true;
+ }
+ if (!s.reset && v.readyState >= 1) {
+   s.reset = true;
+   v.playbackRate = 1;
+   if (v.currentTime > 0.5) v.currentTime = 0;
+ }
+ if (s.attempts === 0 || (v.paused && s.attempts < 3 && now - s.last >= 3000)) {
+   s.attempts++;
+   s.last = now;
+   v.muted = true;
+   Promise.resolve(v.play()).catch(() => {});
+ }
+ const r = v.getBoundingClientRect();
+ if (v.paused || v.seeking || v.readyState < 2 || !(r.width > 0 && r.height > 0)
+     || !Number.isFinite(v.currentTime)) {
+   s.first = null;
+   return false;
+ }
+ if (s.first === null || v.currentTime < s.first) s.first = v.currentTime;
+ return v.currentTime >= s.first + 0.15;
+}"""
+STARTUP_SECONDS = 30
+
+# Player preferences or restored history can replace or resume the element
+# after the first pause. Never seek again while the previous seek is pending.
+RESET_PLAYBACK = """() => {
+ const v = document.querySelector('video, bwp-video');
+ if (!v || v.readyState < 1) return false;
+ let s = window.__learningReset;
+ if (!s || s.video !== v) {
+   s = window.__learningReset = {video: v, seeks: 0, lastSeek: -Infinity};
+   v.muted = true;
+   v.playbackRate = 1;
+ }
+ if (!v.paused) v.pause();
+ if (v.seeking || !Number.isFinite(v.currentTime)) return false;
+ if (v.currentTime < (s.seeks ? 0.5 : 0.05)) return v.paused && v.readyState >= 2;
+ const now = performance.now();
+ if (s.seeks < 3 && now - s.lastSeek >= 1500) {
+   s.lastSeek = now;
+   s.seeks++;
+   v.currentTime = 0;
+ }
+ return false;
+}"""
+
+
+def check_video_identity(url, current_url, bvid=None):
+    requested = urlsplit(watch_url(url)).path.rstrip('/').split('/')[-1]
+    current = urlsplit(watch_url(current_url)).path.rstrip('/').split('/')[-1]
+    if ((urlsplit(url).hostname != 'b23.tv' and current != requested)
+            or (bvid and bvid != current)):
+        raise ValueError('原视频启动前已跳转到其他视频')
+
+
+async def start_playback(page, url):
+    check_video_identity(url, page.url)
+    original = page.url
+    for attempt in range(2):
+        try:
+            await asyncio.wait_for(
+                page.wait_for_function(START_PLAYBACK, polling=300, timeout=0), STARTUP_SECONDS)
+        except TimeoutError as error:
+            if attempt:
+                raise ValueError('播放器重载后仍无连续画面进度') from error
+            check_video_identity(original, page.url)
+            print('Bilibili player did not advance; retrying the same page once', flush=True)
+            await page.goto(original, wait_until='domcontentloaded', timeout=30000)
+            check_video_identity(original, page.url)
+            await setup_command(page.bring_to_front(), '重新激活播放页面')
+        else:
+            check_video_identity(original, page.url)
+            return original
+
+
 async def screenshot_frame(page, session, box=None):
     if box:
         with suppress(Exception):
@@ -172,18 +257,8 @@ async def _watch_page(context, url, seconds, disconnected):
             watch_url(page.url)
             await page.locator(VIDEO).first.wait_for(state='attached', timeout=25000)
             await setup_command(page.bring_to_front(), '激活播放页面')
-            # The website owns playback and streaming. Muting permits autoplay;
-            # rendered pixels and optional tab audio are used for learning.
-            # Hidden/animating controls failed actionability checks despite a
-            # ready player. Use its normal play() API; verify actual progress.
-            # Reset saved account progress before the first play as well: a
-            # nearly-finished history entry can auto-advance during setup.
-            await asyncio.wait_for(page.evaluate("async () => { const v = document.querySelector('video, bwp-video'); v.pause(); v.currentTime = 0; v.muted = true; v.playbackRate = 1; await v.play(); }"), 15)
-            await page.wait_for_function("""() => {
-              const v = document.querySelector('video, bwp-video');
-              const r = v?.getBoundingClientRect();
-              return v && !v.paused && v.readyState >= 2 && r.width > 0 && r.height > 0;
-            }""", timeout=15000, polling=250)
+            stage = '启动播放'
+            original_url = await start_playback(page, url)
             # Use the player's own controls: GUI/menu clicks proved unreliable
             # on the Windows desktop. Both arguments are required: video=32
             # (480p), audio=0 (normal). Omitting audio makes the player time out.
@@ -219,21 +294,17 @@ async def _watch_page(context, url, seconds, disconnected):
                 aid: d.aid || 0, cid: d.cid || 0, title: document.querySelector('h1')?.innerText || document.title,
                 description: document.querySelector('.basic-desc-info')?.innerText || d.desc || ''};
             }"""), '读取视频信息')
+            check_video_identity(original_url, page.url, metadata.get('bvid'))
             source_url = page.url
             state = await setup_command(page.evaluate(STATE), '读取播放状态')
-            asr_worker.warmup()
             session = await setup_command(context.new_cdp_session(page), '建立截图会话')
             stage = '截图预热'
             await screenshot_frame(page, session)
-            # Ignore account watch history: only reset once at the beginning.
-            await page.evaluate("() => { const v = document.querySelector('video, bwp-video'); v.pause(); v.currentTime = 0; }")
-            await page.wait_for_function("() => { const v = document.querySelector('video, bwp-video'); return v.currentTime < 0.5 && !v.seeking; }", timeout=10000)
+            stage = '重置播放位置'
+            await page.wait_for_function(RESET_PLAYBACK, polling=250, timeout=20000)
+            check_video_identity(original_url, page.url, metadata.get('bvid'))
             await page.evaluate(INSTALL_COMPLETION)
-            try:
-                audio_start = await asyncio.wait_for(page.evaluate(START_AUDIO), 5)
-            except Exception:
-                audio_start = {'ok': False}
-            await page.evaluate("() => { document.querySelector('video, bwp-video').play().catch(() => {}); }")
+            audio_start = {'ok': False}
             start = 0.0
             frames = []
             stage = '连续播放与截图'
@@ -281,6 +352,15 @@ async def _watch_page(context, url, seconds, disconnected):
                     frames.append({'time': round(current, 2), 'image': frame,
                                    'caption': ' '.join(captions)[:500],
                                    'captureMethod': page._learning_capture_method})
+                    # Capture the opening frame before resuming. On a busy
+                    # renderer the next command can arrive several seconds late.
+                    if len(frames) == 1:
+                        asr_worker.warmup()
+                        try:
+                            audio_start = await asyncio.wait_for(page.evaluate(START_AUDIO), 5)
+                        except Exception:
+                            audio_start = {'ok': False}
+                        await page.evaluate("() => { document.querySelector('video, bwp-video').play().catch(() => {}); }")
                     last_time = current
                     last_progress = time.monotonic()
                 if time.monotonic() - last_progress > 5 and state['paused'] and resumed_at != last_time:

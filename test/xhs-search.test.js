@@ -244,10 +244,10 @@ test('双来源逆序完成不会串账，缓存和在途复用不重复计费',
   assert.equal(tracker.getReport().totals.searchCacheHits, 2);
 });
 
-test('双来源仍受同一个群的真实搜索次数限制', async t => {
+test('关闭 Exa 豁免后，双来源共享群搜索次数', async t => {
   const directory = mkdtempSync(path.join(tmpdir(), 'xhs-search-quota-'));
   const tracker = new QqUsageTracker({ databaseFilePath: path.join(directory, 'usage.sqlite'),
-    adaptiveLimitsEnabled: false, maxGroupSearchCallsPerDay: 1 });
+    exaUnlimited: false, adaptiveLimitsEnabled: false, maxGroupSearchCallsPerDay: 1 });
   t.after(() => { tracker.close(); rmSync(directory, { recursive: true, force: true }); });
   let xhsCalls = 0;
   const search = tracker.wrapWebSearch(new LongtuWebSearch({ provider: 'exa', exaApiKey: 'test', fallbackEndpoint: null,

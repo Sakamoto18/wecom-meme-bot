@@ -494,7 +494,8 @@ export class UsageTrackedWebSearch {
     result = await this.searchClient.search(content, {
       ...options,
       onBeforeUpstreamRequest: (info = {}) => {
-        if (options.usageSource === 'web-search-image'
+        if (!(this.tracker.exaUnlimited && info.provider === 'exa')
+          && options.usageSource === 'web-search-image'
           && !this.tracker.reserveImageSearchCall()) {
           const context = this.tracker.currentContext();
           this.tracker.recordBlockedSearchRate({ source: options.usageSource });
@@ -602,6 +603,7 @@ export class QqUsageTracker {
       options.activityProfileCacheMs,
       DEFAULT_ACTIVITY_PROFILE_CACHE_MS,
     );
+    this.exaUnlimited = options.exaUnlimited !== false;
     this.maxGroupSearchCallsPerDay = positiveInteger(
       options.maxGroupSearchCallsPerDay,
       0,
@@ -790,6 +792,7 @@ export class QqUsageTracker {
       estimated_cost_cny AS estimatedCostCny, estimated_cost_usd AS estimatedCostUsd,
       usd_to_cny AS usdToCny, search_billing_status AS searchBillingStatus, succeeded
       FROM qq_usage_events WHERE allowed=1 AND kind IN ('llm','search','jev') AND search_cache=0
+      ${this.exaUnlimited ? "AND (kind != 'search' OR provider != 'exa')" : ''}
       AND created_at>=? AND created_at<=?`).all(monthStart, at).map(row => ({ ...row,
         groupId: row.createdAt < dayStart ? 'previous-days'
           : row.costClass || costClassFor(row.source, { groupId: row.originalGroup }) }));
@@ -1277,12 +1280,13 @@ export class QqUsageTracker {
     // This reservation is made immediately before the provider request. A
     // cache hit never reaches this method and is recorded separately, so the
     // daily quota is strictly a quota for real upstream Search API calls.
-    const limit = this.groupSearchLimit(context);
+    const limit = this.exaUnlimited && provider === 'exa' ? 0 : this.groupSearchLimit(context);
     if (context.groupId && limit > 0) {
       const used = Number(database.prepare(`
         SELECT COUNT(*) AS count
         FROM qq_usage_events
         WHERE kind = 'search' AND allowed = 1 AND search_cache = 0
+          ${this.exaUnlimited ? "AND provider != 'exa'" : ''}
           AND group_id = ? AND created_at >= ? AND created_at < ?
       `).get(
         context.groupId,
@@ -1695,6 +1699,7 @@ export class QqUsageTracker {
       passiveTokenBudgetPercent: this.passiveTokenBudgetPercent,
       peakPassiveTokenBudgetPercent: this.peakPassiveTokenBudgetPercent,
       largeGroupSecondaryReviewPercent: this.largeGroupSecondaryReviewPercent,
+      exaUnlimited: this.exaUnlimited,
       groupSearchLimitPerDay: this.maxGroupSearchCallsPerDay || null,
       largeGroupSearchLimitPerDay: this.maxLargeGroupSearchCallsPerDay || null,
       groups,

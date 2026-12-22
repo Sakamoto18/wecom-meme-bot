@@ -5,11 +5,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { QqUsageTracker } from '../src/qq-usage-tracker.js';
 
-function fixture() {
+function fixture(overrides = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'cost-control-'));
   let now = Date.parse('2026-12-08T20:00:00+08:00');
   const options = { databaseFilePath: path.join(dir, 'usage.sqlite'), now: () => now,
-    costControl: { monthlyTargetCny: 100 } };
+    costControl: { monthlyTargetCny: 100 }, ...overrides };
   let tracker = new QqUsageTracker(options);
   return { get tracker() { return tracker; }, setTime(value) { now = Date.parse(value); },
     record(source, input, context = {}) { tracker.runWithContext(context, () => {
@@ -20,8 +20,8 @@ function fixture() {
     close() { tracker.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
-test('预算包含模型和真实搜索，缓存搜索不重复收费，跨重启保留并按北京时间换日', async () => {
-  const f = fixture();
+test('关闭 Exa 豁免后预算包含真实搜索，缓存不重复收费，跨重启保留并按北京时间换日', async () => {
+  const f = fixture({ exaUnlimited: false });
   try {
     f.record('tieba-style-extract', 300_000);
     await f.tracker.costControl.run('on-demand', async () => {
@@ -39,6 +39,26 @@ test('预算包含模型和真实搜索，缓存搜索不重复收费，跨重�
     assert.equal(f.tracker.costControl.status().todayCny, 0);
     assert.equal(f.tracker.costControl.check('tieba').allowed, true);
     assert.ok(f.tracker.costControl.status().monthCny > 0.45);
+  } finally { f.close(); }
+});
+
+test('Exa charges remain in reports and do not pause optional work or learning', async () => {
+  const f = fixture();
+  try {
+    await f.tracker.costControl.run('on-demand', async () => {
+      const id = f.tracker.startSearchCall({ source: 'meme-research-search', provider: 'exa',
+        searchType: 'auto', requestedResults: 5 });
+      f.tracker.finishSearchCall(id, { costDollars: 20, resultCount: 5 });
+    });
+    assert.equal(f.tracker.costControl.status().monthCny, 0);
+    assert.equal(f.tracker.costControl.check('tieba').allowed, true);
+    f.reopen();
+    const report = f.tracker.getReport();
+    assert.equal(report.exaUnlimited, true);
+    assert.equal(report.costBudget.monthCny, 0);
+    assert.equal(report.pricing.search.searchEstimatedCostCny, 144);
+    assert.equal(report.pricing.combined.estimatedCostCny, 144);
+    assert.equal(f.tracker.costControl.check('research').allowed, true);
   } finally { f.close(); }
 });
 

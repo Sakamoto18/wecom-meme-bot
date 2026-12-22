@@ -683,8 +683,38 @@ test('Exa 复合检索按真实上游请求计数，缓存命中不重复算 API
   }
 });
 
+test('Exa is metered independently of group, image and other provider limits', async () => {
+  const f = createTracker({ maxGroupSearchCallsPerDay: 1, maxLargeGroupSearchCallsPerDay: 1,
+    groupSearchLimits: new Map([['g', 1]]), maxImageSearchCallsPerWindow: 1 });
+  try {
+    let attempts = 0;
+    const search = f.tracker.wrapWebSearch(new LongtuWebSearch({
+      provider: 'exa', exaApiKeys: ['one', 'two'], fallbackEndpoint: null, logger: { warn() {} },
+      fetchImpl: async () => ++attempts === 1 ? new Response('', { status: 402 })
+        : Response.json({ results: [], costDollars: 0.01 }),
+    }));
+    await f.tracker.runWithContext({ groupId: 'g', messageType: 'group', largeGroup: true }, async () => {
+      const image = query => search.search(query, { mode: 'current', usageSource: 'web-search-image' });
+      await image('first');
+      const other = () => f.tracker.startSearchCall({ provider: 'xiaohongshu' });
+      f.tracker.finishSearchCall(other(), { resultCount: 1 });
+      assert.throws(other, QqUsageLimitError);
+      await image('second');
+      await image('second');
+      assert.equal(f.tracker.reserveImageSearchCall(), true);
+      assert.equal(f.tracker.reserveImageSearchCall(), false);
+    });
+    assert.equal(attempts, 3);
+    const report = f.tracker.getReport();
+    assert.equal(report.totals.searchCalls, 4);
+    assert.equal(report.totals.searchCacheHits, 1);
+    assert.equal(report.totals.blockedSearchCalls, 1);
+    assert.equal(report.pricing.search.searchEstimatedCostUsd, 0.02);
+  } finally { f.close(); }
+});
+
 test('联网搜索达到单群日上限后只跳过上游请求', async () => {
-  const fixture = createTracker({ maxGroupSearchCallsPerDay: 1 });
+  const fixture = createTracker({ exaUnlimited: false, maxGroupSearchCallsPerDay: 1 });
   let upstreamCalls = 0;
   const search = fixture.tracker.wrapWebSearch(new LongtuWebSearch({
     provider: 'exa',
@@ -717,7 +747,7 @@ test('联网搜索达到单群日上限后只跳过上游请求', async () => {
 });
 
 test('搜索 API 日额度只计算真实上游请求，缓存命中不消耗额度', async () => {
-  const fixture = createTracker({ maxGroupSearchCallsPerDay: 1 });
+  const fixture = createTracker({ exaUnlimited: false, maxGroupSearchCallsPerDay: 1 });
   let upstreamCalls = 0;
   const search = fixture.tracker.wrapWebSearch(new LongtuWebSearch({
     provider: 'exa',
@@ -754,7 +784,7 @@ test('图片联网搜索额外按群做分钟级限流，普通文字搜索不�
   let now = Date.UTC(2026, 7, 25, 4);
   const fixture = createTracker({
     now: () => now,
-    maxImageSearchCallsPerWindow: 1,
+    exaUnlimited: false, maxImageSearchCallsPerWindow: 1,
   });
   let upstreamCalls = 0;
   const search = fixture.tracker.wrapWebSearch(new LongtuWebSearch({
@@ -871,12 +901,12 @@ test('Exa key failover records each attempt and actual successful cost; cache ad
   } finally { f.close(); }
 });
 
-test('Exa failover cannot bypass the group daily budget or image rate limit', async () => {
+test('when opted into shared limits, Exa failover respects the group budget and rate limit', async () => {
   for (const [limits, source, metric] of [
     [{ maxGroupSearchCallsPerDay: 1 }, 'web-search-general', 'search-calls'],
     [{ maxImageSearchCallsPerWindow: 1 }, 'web-search-image', 'search-rate'],
   ]) {
-    const f = createTracker(limits);
+    const f = createTracker({ ...limits, exaUnlimited: false });
     let calls = 0;
     const client = new LongtuWebSearch({
       exaApiKeys: ['exhausted', 'backup'],
