@@ -1,9 +1,11 @@
 import http from 'node:http';
+import { waitForReplyPriority } from './reply-priority.js';
 import https from 'node:https';
 
 // Node fetch has an independent ~300s response-header timeout. A normal-speed
 // video plus optional ASR may legitimately take longer; use one explicit bound.
-export function requestBrowserWatch(providerUrl, url, seconds) {
+export async function requestBrowserWatch(providerUrl, url, seconds) {
+  await waitForReplyPriority();
   const target = new URL(`${providerUrl}/bilibili-watch`);
   const data = JSON.stringify({ url, seconds: Math.max(2, Math.floor(seconds)) });
   return new Promise((resolve, reject) => {

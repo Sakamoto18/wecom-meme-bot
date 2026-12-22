@@ -239,6 +239,7 @@ def close_renderer():
         worker.jobs.put(None, timeout=5)
         worker.thread.join(timeout=10)
     _measure.cache_clear()
+    _layout.cache_clear()
 
 
 atexit.register(close_renderer)
@@ -266,12 +267,25 @@ def text_clusters(text):
     return _request('clusters', renderable_text(text))
 
 
+@lru_cache(maxsize=256)
+def _layout(op, text, size, weight, width):
+    value = _request(op, {'text': text, 'font': [size, weight], 'width': width})
+    return tuple(value) if op == 'wrap' else value
+
+
+def _layout_text(op, text, font, width):
+    text = renderable_text(text)
+    # Avoid retaining large descriptions in the process-wide cache.
+    layout = _layout if len(text) <= 1024 else _layout.__wrapped__
+    return layout(op, text, font.size, font.weight, width)
+
+
 def fit_text(text, font, width):
-    return _request('clip', {'text': renderable_text(text), 'font': [font.size, font.weight], 'width': width})
+    return _layout_text('clip', text, font, width)
 
 
 def wrap_text(text, font, width):
-    return _request('wrap', {'text': renderable_text(text), 'font': [font.size, font.weight], 'width': width})
+    return list(_layout_text('wrap', text, font, width))
 
 
 class TextDraw:
@@ -291,12 +305,14 @@ class TextDraw:
 
 
 def encode_card(image):
-    background = io.BytesIO()
-    image.save(background, format='PNG', optimize=True)
     runs = image.info.get('_card_text')
+    if runs and image.width * image.height > 30_000_000:
+        raise ValueError('Card exceeds render pixel budget')
+    background = io.BytesIO()
+    # Chromium encodes the final card. Spend less CPU on its lossless,
+    # local-only background without changing the output dimensions.
+    image.save(background, format='PNG', **({'compress_level': 1} if runs else {'optimize': True}))
     if not runs:
         return background.getvalue()
-    if image.width * image.height > 30_000_000:
-        raise ValueError('Card exceeds render pixel budget')
     return _request('render', dict(width=image.width, height=image.height, runs=runs,
                                   background='data:image/png;base64,' + base64.b64encode(background.getvalue()).decode()))

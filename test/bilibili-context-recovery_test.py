@@ -1,4 +1,5 @@
 import sys
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -6,6 +7,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'services/douyin-pr
 import app
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admission_and_player_failures_are_distinct_and_do_not_reset_context(self):
+        for error, status, code in [(app.WatchBusyError('busy'), 503, 'WATCH_BUSY'),
+                                    (app.WatchStartupError('startup'), 502, 'WATCH_STARTUP_FAILED')]:
+            watch = AsyncMock(side_effect=error)
+            with patch.object(app, 'get_bilibili_context', AsyncMock()), patch.object(app, 'watch_page', watch), \
+                 patch.object(app, 'reset_bilibili_context', AsyncMock()) as reset:
+                response = await app.bilibili_watch(app.BilibiliWatchRequest(
+                    url='https://www.bilibili.com/video/BV1aa411c7xx', seconds=3), AsyncMock())
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(json.loads(response.body)['code'], code)
+                reset.assert_not_awaited()
+                watch.assert_awaited_once()
+
     async def test_stale_context_is_replaced_without_closing_a_newer_context(self):
         failed, other = object(), object()
         browser = AsyncMock()

@@ -2,6 +2,7 @@ import asyncio
 import sys
 import json
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 from types import SimpleNamespace
@@ -126,12 +127,67 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
         slots = asyncio.Semaphore(1)
         previous, watch.WATCH_SLOTS = watch.WATCH_SLOTS, slots
         try:
-            with self.assertRaisesRegex(ValueError, 'navigation failed'):
+            with self.assertRaisesRegex(watch.WatchStartupError, '打开网页.*navigation failed'):
                 await watch.watch_page(context, 'https://www.bilibili.com/video/BV1Epx96EEBG', 3, AsyncMock(return_value=False))
             page.close.assert_awaited_once()
             self.assertFalse(slots.locked())
         finally:
             watch.WATCH_SLOTS = previous
+
+    async def test_renderer_admission_timeout_is_busy_and_keeps_idle_audio_worker(self):
+        @asynccontextmanager
+        async def full(*args):
+            raise TimeoutError('browser queue full')
+            yield
+        context = AsyncMock()
+        worker = AsyncMock()
+        slots = asyncio.Semaphore(1)
+        with patch.object(watch, 'WATCH_SLOTS', slots), patch.object(watch.browser_pool, 'load', full), \
+             patch.object(watch, 'asr_worker', worker):
+            with self.assertRaisesRegex(watch.WatchBusyError, '渲染资源忙'):
+                await watch.watch_page(context, 'https://www.bilibili.com/video/BV1Epx96EEBG', 3, AsyncMock(return_value=False))
+        context.new_page.assert_not_awaited()
+        worker.close.assert_not_awaited()
+        self.assertFalse(slots.locked())
+
+    async def test_player_timeout_is_not_whole_watch_deadline_or_busy(self):
+        page = Mock(url='https://www.bilibili.com/video/BV1Epx96EEBG',
+                    goto=AsyncMock(), set_viewport_size=AsyncMock(), route=AsyncMock(),
+                    locator=Mock(return_value=Mock(first=Mock(wait_for=AsyncMock()))),
+                    bring_to_front=AsyncMock(), wait_for_function=AsyncMock(side_effect=TimeoutError()), close=AsyncMock())
+        context = Mock(new_page=AsyncMock(return_value=page))
+        worker = AsyncMock()
+        slots = asyncio.Semaphore(1)
+        with patch.object(watch, 'WATCH_SLOTS', slots), patch.object(watch, 'asr_worker', worker):
+            with self.assertRaisesRegex(watch.WatchStartupError, '启动播放.*重载后仍无连续画面进度') as failure:
+                await watch.watch_page(context, page.url, 300, AsyncMock(return_value=False))
+        self.assertEqual(page.wait_for_function.await_count, 2)
+        self.assertEqual(page.goto.await_count, 2)
+        self.assertNotIsInstance(failure.exception, watch.WatchSetupError)
+        self.assertNotIn('480秒', str(failure.exception))
+        worker.close.assert_not_awaited()
+        page.close.assert_awaited_once()
+        self.assertFalse(slots.locked())
+
+    async def test_late_activation_failure_does_not_restart_player_or_mark_startup_failure(self):
+        async def evaluate(script):
+            if script == watch.STATE:
+                return {'time': 0, 'duration': 3, 'paused': False}
+            if 'const d = window.__INITIAL_STATE__' in script:
+                return {'bvid': 'BV1Epx96EEBG'}
+        page = Mock(url='https://www.bilibili.com/video/BV1Epx96EEBG', goto=AsyncMock(),
+                    set_viewport_size=AsyncMock(), route=AsyncMock(), bring_to_front=AsyncMock(),
+                    locator=Mock(return_value=Mock(first=Mock(wait_for=AsyncMock()))),
+                    evaluate=AsyncMock(side_effect=evaluate), wait_for_function=AsyncMock(), close=AsyncMock())
+        context = Mock(new_page=AsyncMock(return_value=page), new_cdp_session=AsyncMock())
+        capture = AsyncMock(side_effect=['warmup', watch.WatchSetupError('激活播放页面')])
+        with patch.object(watch, 'screenshot_frame', capture), \
+             patch.object(watch, 'asr_worker', Mock(warmup=Mock(), close=AsyncMock())):
+            with self.assertRaisesRegex(ValueError, '连续播放与截图.*激活播放页面') as failure:
+                await watch._watch_page(context, page.url, 3, AsyncMock(return_value=False))
+        self.assertNotIsInstance(failure.exception, watch.WatchStartupError)
+        self.assertEqual(capture.await_count, 2)
+        page.close.assert_awaited_once()
 
     async def test_stalled_new_page_is_bounded_and_releases_watch_slot(self):
         async def stalled():

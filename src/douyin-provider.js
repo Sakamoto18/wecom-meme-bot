@@ -5,11 +5,11 @@ import { looksRemoved, removedError } from './media-removed.js';
 export function createDouyinProvider({ providerUrl, timeoutMs = 85_000 } = {}) {
   const endpoint = String(providerUrl || '').trim();
   if (!endpoint) return null;
-  return async ({ url, platform }) => {
+  return async ({ url, platform, retrieval }) => {
     if (platform !== 'douyin') return null;
     const response = await fetch(endpoint, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ url }), signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify({ url, ...(retrieval ? { retrieval: true } : {}) }), signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) throw new Error(`抖音 Provider HTTP ${response.status}`);
     const payload = await response.json();

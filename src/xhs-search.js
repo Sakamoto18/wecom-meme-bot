@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { currentReplyPriority, waitForReplyPriority } from './reply-priority.js';
 
 const clean = (value, max) => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/gu, ' ').trim().slice(0, max) : '';
 
@@ -67,6 +68,11 @@ export class XhsSearchClient {
     if (!options.forceRefresh && cached?.expiresAt > this.now()) return { ...cached.value, fromCache: true };
     if (this.pending.has(key)) return { ...await this.pending.get(key), fromCache: true };
     if (this.cooldownUntil > this.now()) throw new Error(`小红书搜索暂不可用（${this.cooldownCode}）`);
+    // Wait before publishing the task so a foreground caller cannot wait on itself.
+    await waitForReplyPriority();
+    if (this.pending.has(key)) return { ...await this.pending.get(key), fromCache: true };
+    const ready = this.cache.get(key);
+    if (!options.forceRefresh && ready?.expiresAt > this.now()) return { ...ready.value, fromCache: true };
     const request = this.fetchResults(query, options);
     this.pending.set(key, request);
     try {
@@ -93,7 +99,10 @@ export class XhsSearchClient {
       started = true;
       const response = await this.fetchImpl(this.endpoint, { method: 'POST',
         headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
-        body: JSON.stringify({ query, limit: this.maxResults, read_images: options.xhsReadImages === true,
+        body: JSON.stringify({ query, limit: this.maxResults,
+          priority: currentReplyPriority() === 'foreground' ? 1
+            : options.usageSource === 'web-meme-learning-search' ? 3 : 2,
+          read_images: options.xhsReadImages === true,
           include_comments: options.xhsIncludeComments === true }) });
       errorStatus = response.ok ? 0 : response.status;
       if (!response.ok) { void response.body?.cancel().catch(() => {}); throw new Error(`小红书搜索 HTTP ${response.status}`); }

@@ -703,6 +703,7 @@ export class MediaResolver {
     this.mediaFiles.set(id, item);
     // Download in the background while the share card is rendered. The proxy
     // will await this promise and stream the completed local file to NapCat.
+    const downloadStarted = Date.now();
     item.prefetchController = new AbortController();
     item.prefetchPromise = downloadDirectMedia({
       mediaUrl: value.mediaUrl, requestHeaders: value.requestHeaders || {},
@@ -718,12 +719,12 @@ export class MediaResolver {
         // expire while it is still being prepared for QQ Official.
         item.expiresAt = Math.max(item.expiresAt, Date.now() + this.cacheTtlMs);
         item.prefetchError = null;
-        this.logger.info(`视频后台预下载完成：bytes=${item.size}`);
+        this.logger.info(`视频后台预下载完成：bytes=${item.size} download_ms=${Date.now() - downloadStarted}`);
         return item;
       })
       .catch((error) => {
         item.prefetchError = error;
-        this.logger.warn(`视频后台预下载失败，回退流式代理：${error.message}`);
+        this.logger.warn(`视频后台预下载失败，回退流式代理：download_ms=${Date.now() - downloadStarted} reason=${error.name}`);
         return item;
       });
     // Start DNS/TLS/CDN negotiation immediately; card rendering can overlap
@@ -813,7 +814,7 @@ export class MediaResolver {
     warmRemoteMedia(item, { logger: this.logger }).catch(() => {});
   }
 
-  async resolve(candidate, { skipStartDelay = false, startDelayGroup = {} } = {}) {
+  async resolve(candidate, { skipStartDelay = false, startDelayGroup = {}, cacheOnly = false, retrieval = false } = {}) {
     if (!this.enabled) throw new Error('媒体解析未启用');
     // Share links carry per-user tracking parameters; normalize before cache
     // lookup so the same media is not resolved once per group/share URL.
@@ -854,6 +855,8 @@ export class MediaResolver {
       }
       return null;
     };
+    // Cache probes never download. The caller may separately revalidate a source.
+    if (cacheOnly) return readCached();
     // A verified short link may already be preparing this exact work.
     // Only a typed direct URL can join without another redirect lookup.
     const requestedKind = requestedId && douyinPathKind(sourceUrl);
@@ -921,6 +924,7 @@ export class MediaResolver {
             const provided = await raceExtraction(this.providerResolver({
               url: sourceUrl,
               platform: provider,
+              ...(retrieval ? { retrieval: true } : {}),
             }), remainingTimeout());
             if (provider === 'douyin' && provided?.sourceId) {
               const reason = validateDouyinCachedValue({ ...provided, url: provided.mediaUrl }, sourceUrl, requestedId);

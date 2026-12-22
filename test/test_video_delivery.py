@@ -21,7 +21,7 @@ methods = [n for n in bridge.body if getattr(n, 'name', '') in (
     '_send_video_bundle_from_backend',
 )]
 namespace = dict(asyncio=asyncio, contextlib=contextlib, re=re, time=time,
-                 AstrMessageEvent=object, VIDEO_SEND_TIMEOUT_SECONDS=480,
+                 AstrMessageEvent=object, VIDEO_SEND_TIMEOUT_SECONDS=480, VIDEO_SOURCE_NOTICE_SECONDS=45,
                  VideoDeliveryCache=VideoDeliveryCache, VideoForwardRejected=VideoForwardRejected,
                  logger=logging.getLogger('video-test'))
 exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(
@@ -99,6 +99,31 @@ class VideoDeliveryTests(unittest.IsolatedAsyncioTestCase):
             }))
             self.assertEqual(len(actions), 2)
             self.assertTrue(actions[1][1]['message'][1]['data']['text'].endswith(url))
+
+    async def test_slow_retrieval_sends_source_once_while_the_only_upload_keeps_running(self):
+        for fail in (True, False):
+            instance, event, actions, reactions = self.setup_sender()
+            notice = asyncio.Event()
+
+            async def call(action, **params):
+                actions.append(params['message'])
+                if params['message'][0]['type'] == 'video':
+                    await asyncio.wait_for(notice.wait(), 1)
+                    await asyncio.sleep(.01)
+                    if fail:
+                        raise asyncio.TimeoutError()
+                else:
+                    notice.set()
+                return {'message_id': 999}
+
+            event.bot.call_action = call
+            url = 'https://www.bilibili.com/video/BV15A4y1978D'
+            with patch.dict(namespace, VIDEO_SOURCE_NOTICE_SECONDS=.01):
+                ok = await instance._send_video_from_backend(event, {'url': 'https://cdn/v.mp4', 'sourceUrl': url})
+            self.assertEqual(ok, not fail)
+            self.assertEqual(len(actions), 2)
+            self.assertTrue(actions[1][-1]['data']['text'].endswith(url))
+            self.assertEqual(reactions, [not fail])
 
     async def test_negative_or_missing_receipts_never_count_as_success(self):
         for result in (None, {}, {'status': 'failed', 'retcode': 1200, 'message': 'rejected'},

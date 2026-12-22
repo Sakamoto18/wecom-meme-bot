@@ -164,3 +164,28 @@ test('multi-part recovery notice accompanies the video, while direct P2 links by
   assert.match(candidates[1].url, /[?]p=2/u);
   assert.deepEqual(direct.messages.map(row => row.type), ['video']);
 });
+
+test('匿名接口核对卡片 BV 和分 P，详情身份错误时不猜测', async () => {
+  const { publicCardCandidates } = await import('../src/bilibili-card-recovery.js');
+  let wrong = false;
+  const fetchImpl = async (url, options) => {
+    assert.equal(url.hostname, 'api.bilibili.com');
+    assert.equal(options.headers.cookie, undefined);
+    assert.equal(options.redirect, 'error');
+    if (url.pathname.endsWith('/nav')) return Response.json({ data: { wbi_img: {
+      img_url: 'https://i0.hdslb.com/0123456789abcdef0123456789abcdef.png',
+      sub_url: 'https://i0.hdslb.com/abcdef0123456789abcdef0123456789.png',
+    } } });
+    if (url.pathname.endsWith('/type')) return Response.json({ code: 0, data: { result: [
+      { bvid, type: 'video', title: card.title, author: '待核实' },
+    ] } });
+    assert.equal(url.searchParams.get('bvid'), bvid);
+    return Response.json({ code: 0, data: { bvid: wrong ? 'other' : bvid, title: card.title,
+      pic: 'https://i0.hdslb.com/a.jpg', owner: { name: author }, pages: [{}, {}] } });
+  };
+  const [result] = await publicCardCandidates(card.title, author, fetchImpl);
+  assert.equal(result.pages_count, 2);
+  assert.equal(result.author, author);
+  wrong = true;
+  await assert.rejects(publicCardCandidates(card.title, author, fetchImpl), /incomplete/);
+});

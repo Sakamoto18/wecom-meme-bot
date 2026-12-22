@@ -16,6 +16,23 @@ async function withTemporaryDirectory(task) {
   }
 }
 
+test('按会话只裁剪超过窗口的旧 ID，支持交错消息、批量写入和零窗口', () => {
+  for (const limit of [0, 1, 3, 5, 6, -1]) {
+    const store = new QqMemoryStore({ databaseFilePath: ':memory:', maxStoredMessages: limit });
+    try {
+      const expected = messages => limit < 0 ? messages : messages.slice(Math.max(0, messages.length - limit));
+      store.appendMessage('a', 'user', 'a1');
+      store.appendMessage('b', 'user', 'b1');
+      store.appendExchange('a', 'a2', 'a3');
+      assert.deepEqual(store.get('a').map(m => m.content), expected(['a1', 'a2', 'a3']));
+      store.appendMessage('b', 'user', 'b2');
+      store.appendExchange('a', 'a4', 'a5');
+      assert.deepEqual(store.get('a').map(m => m.content), expected(['a1', 'a2', 'a3', 'a4', 'a5']));
+      assert.deepEqual(store.get('b').map(m => m.content), expected(['b1', 'b2']));
+    } finally { store.close(); }
+  }
+});
+
 test('SQLite QQ 记忆会自动建目录并在重新打开后恢复', async () => {
   await withTemporaryDirectory(async (directory) => {
     const databaseFilePath = path.join(directory, 'nested', 'qq-memory.sqlite');

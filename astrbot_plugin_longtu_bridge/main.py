@@ -118,6 +118,7 @@ MEDIA_FAILURE_EMOJI_ID = "479"
 # Video download + QQ upload can exceed the adapter's ordinary 180s timeout.
 # Override only this call; never extend waits for ordinary messages/reactions.
 VIDEO_SEND_TIMEOUT_SECONDS = 8 * 60
+VIDEO_SOURCE_NOTICE_SECONDS = 45
 CARD_SEND_TIMEOUT_SECONDS = 30
 # \u540c\u4e00\u6761\u89c6\u9891\u88ab\u518d\u6b21\u8f6c\u53d1\u65f6\uff0c\u5c01\u9762\u76f4\u63a5\u590d\u7528\u4e0a\u6b21\u4e0b\u8f7d\u5230\u7684\u5b57\u8282\uff0c\u5361\u7247\u56e0\u6b64\u548c\u7b2c\u4e00\u6b21
 # \u5b8c\u5168\u4e00\u81f4\uff0c\u4e5f\u4e0d\u518d\u5411 CDN \u91cd\u590d\u8bf7\u6c42\u3002\u6296\u97f3\u7b7e\u540d\u57df\u540d\u4f1a\u77ed\u65f6\u62d2\u7edd\u91cd\u590d\u8bf7\u6c42\uff0c\u5b9e\u6d4b\u540c
@@ -485,6 +486,24 @@ class LongtuQqBridge(Star):
         source_id = str(getattr(getattr(event, 'message_obj', None), 'message_id', '') or '')
         started = time.monotonic()
         logger.info(f'视频发送开始：target={destination} source_message_id={source_id}')
+        source = str(message.get('sourceUrl') or '')
+        notice_sent = False
+
+        async def pending_notice():
+            nonlocal notice_sent
+            await asyncio.sleep(VIDEO_SOURCE_NOTICE_SECONDS)
+            segments = [{'type': 'text', 'data': {'text': '视频已经抓到，QQ 还没确认送达。可以先看原片：\n' + source}}]
+            if source_id:
+                segments.insert(0, {'type': 'reply', 'data': {'id': source_id}})
+            try:
+                result = await asyncio.wait_for(event.bot.call_action(action, **destination, message=segments), timeout=15)
+                if isinstance(result, dict) and result.get('status') != 'failed' and result.get('retcode', 0) == 0:
+                    notice_sent = bool((result.get('data') or result).get('message_id'))
+                logger.info(f'找视频等待回执，来源提示已确认={notice_sent} source_message_id={source_id}')
+            except Exception as error:
+                logger.warning(f'找视频来源提示未确认：{type(error).__name__}')
+
+        pending = None
         try:
             video_url = str(message.get('url') or '')
             if not video_url:
@@ -492,18 +511,25 @@ class LongtuQqBridge(Star):
             account = str(getattr(getattr(event, 'message_obj', None), 'self_id', '') or '')
             if callable(getattr(event, 'get_self_id', None)):
                 account = str(event.get_self_id() or account)
-            if not private and account and message.get('provider') in {
-                'bilibili', 'xiaohongshu', 'douyin', 'kuaishou',
-            }:
-                if not getattr(self, 'video_delivery_cache', None):
-                    self.video_delivery_cache = VideoDeliveryCache(logger=logger)
-                receipt = await asyncio.wait_for(self.video_delivery_cache.deliver(
-                    account, str(message.get('mediaCacheKey') or video_url),
-                    lambda: self._call_video_send(event.bot, action, destination, video_url),
-                    lambda source: self._call_video_forward(event.bot, destination, source),
-                ), timeout=VIDEO_SEND_TIMEOUT_SECONDS)
-            else:
-                receipt = await self._call_video_send(event.bot, action, destination, video_url)
+            if source and send_failure_notice:
+                pending = asyncio.create_task(pending_notice())
+            try:
+                if not private and account and message.get('provider') in {
+                    'bilibili', 'xiaohongshu', 'douyin', 'kuaishou',
+                }:
+                    if not getattr(self, 'video_delivery_cache', None):
+                        self.video_delivery_cache = VideoDeliveryCache(logger=logger)
+                    receipt = await asyncio.wait_for(self.video_delivery_cache.deliver(
+                        account, str(message.get('mediaCacheKey') or video_url),
+                        lambda: self._call_video_send(event.bot, action, destination, video_url),
+                        lambda source: self._call_video_forward(event.bot, destination, source),
+                    ), timeout=VIDEO_SEND_TIMEOUT_SECONDS)
+                else:
+                    receipt = await self._call_video_send(event.bot, action, destination, video_url)
+            finally:
+                if pending is not None:
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
         except Exception as error:
             timed_out = isinstance(error, asyncio.TimeoutError) or bool(
                 re.search(r'timeout|timed out|超时', str(error), re.IGNORECASE))
@@ -519,9 +545,9 @@ class LongtuQqBridge(Star):
             # by QQ. Do not retry blindly or falsely claim it was interrupted.
             notice = ('视频发送等待超时，暂未收到 QQ 成功回执，可能仍在发送。建议点击分享前往平台观看。'
                       if timed_out else '视频发送失败，未收到 QQ 成功回执。请稍后重试，或点击分享前往平台观看。')
-            if message.get('sourceUrl'):
-                notice += '\n' + str(message['sourceUrl'])
-            if send_failure_notice:
+            if source:
+                notice += '\n' + source
+            if send_failure_notice and not notice_sent:
                 try:
                     segments = [{'type': 'text', 'data': {'text': notice}}]
                     if source_id:
@@ -1442,6 +1468,14 @@ class LongtuQqBridge(Star):
             provider for provider, pattern in MEDIA_PROVIDER_PATTERNS.items()
             if pattern.search(text or "")
         }
+
+    def _addressed_video_request_allowed(self, event: AstrMessageEvent) -> bool:
+        # Pass a directly addressed question to the planner as conversation only.
+        # A plain share can wake the bridge too, so should_reply alone is insufficient.
+        groups = os.getenv("QQ_VIDEO_RETRIEVAL_EXTRA_GROUPS", "").split(",")
+        group = str(event.get_group_id() or "").strip()
+        return bool(group and group in {value.strip() for value in groups}
+                    and self._is_explicitly_at_bot(event) and not self._is_pure_bot_mention(event))
 
     def _media_group_enabled(self, event: AstrMessageEvent, text: str = "") -> bool:
         """Return whether external video-share parsing is enabled for this chat.
@@ -3495,6 +3529,7 @@ class LongtuQqBridge(Star):
                     has_rich
                     or MEDIA_SHARE_PATTERN.search(raw_media_text)
                 )
+                and not (should_reply and self._addressed_video_request_allowed(event))
             ):
                 logger.info(
                     f"群 {event.get_group_id()} 已禁用外部视频分享解析，保持静默",

@@ -348,6 +348,11 @@ export class LongtuLibrary {
     return row ? JSON.parse(row.data_json) : null;
   }
 
+  indexedImageHashes() {
+    return new Set(this.ensureOpen().prepare('SELECT sha256 FROM longtu_semantics')
+      .all().map(row => row.sha256));
+  }
+
   saveImageSemantics(sha256, data) {
     if (!/^[a-f0-9]{64}$/.test(sha256)) throw new Error('Invalid image hash');
     this.ensureOpen().prepare(`INSERT INTO longtu_semantics(sha256, data_json, updated_at)

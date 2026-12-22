@@ -611,6 +611,29 @@ test('观看空位繁忙有界延后，保留原任务不发送虚假学习失�
   } finally { f.close(); }
 });
 
+test('排队时新加入的点播者及其前台预算请求不会被繁忙重试覆盖', async () => {
+  const f = fixture();
+  try {
+    f.coordinator.tick = async () => {};
+    const request = { directLink: true, preferredBvid: 'BV1Epx96EEBG', question: '看一下这个视频' };
+    const { taskKey } = f.coordinator.gate({ ...request, waiter: groupWaiter });
+    const first = f.store.getTask(taskKey);
+    const task = f.store.updateTask(taskKey, { metadata: { ...first.metadata, costDemandPending: false } });
+    f.coordinator.browserWatch = async () => {
+      f.coordinator.gate({ ...request, waiter: { ...groupWaiter, messageId: '124', userId: '2' } });
+      throw Object.assign(new Error('渲染资源忙'), { code: 'WATCH_BUSY' });
+    };
+    await f.coordinator.processTask(task);
+    const retry = f.store.getTask(taskKey);
+    assert.equal(retry.status, 'queued');
+    assert.equal(retry.metadata.watchBusyRetries, 1);
+    assert.equal(retry.metadata.costDemandPending, true);
+    assert.deepEqual(retry.metadata.waiters.map(w => w.messageId), ['123', '124']);
+    assert.equal(f.store.nextQueuedTask(), null);
+    assert.equal(f.store.claimDeliveries().length, 0);
+  } finally { f.close(); }
+});
+
 test('预算暂缓后台视频且保留队列，直接请求和新线索仍优先处理', async () => {
   const f=fixture();try {
     const lanes=[];

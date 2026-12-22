@@ -13,6 +13,34 @@ from astrbot_plugin_longtu_bridge import card_text as text
 
 
 class TypesetterTests(unittest.TestCase):
+    def test_cached_layout_is_bounded_and_returns_independent_lines(self):
+        text._layout.cache_clear()
+        font = text.SystemFont(21)
+        with patch.object(text, '_request', return_value=['first', 'second']) as request:
+            text.wrap_text('one', font, 200).pop()
+            self.assertEqual(text.wrap_text('one', font, 200), ['first', 'second'])
+            self.assertEqual(request.call_count, 1)
+            text.wrap_text('one', font, 201)
+            text.wrap_text('x' * 1025, font, 200)
+            text.wrap_text('x' * 1025, font, 200)
+            self.assertEqual(request.call_count, 4)
+        text._layout.cache_clear()
+
+    def test_intermediate_png_keeps_pixels_and_checks_budget_before_encoding(self):
+        import base64
+        image = Image.new('RGBA', (20, 15), (11, 22, 33, 123))
+        image.info['_card_text'] = [{'text': 'x'}]
+        with patch.object(text, '_request', return_value=b'rendered') as request:
+            self.assertEqual(text.encode_card(image), b'rendered')
+            encoded = request.call_args.args[1]['background'].split(',', 1)[1]
+            decoded = Image.open(io.BytesIO(base64.b64decode(encoded)))
+            self.assertEqual(decoded.tobytes(), image.tobytes())
+        from unittest.mock import Mock
+        huge = Mock(width=10000, height=10000, info=image.info)
+        with self.assertRaises(ValueError):
+            text.encode_card(huge)
+        huge.save.assert_not_called()
+
     @classmethod
     def tearDownClass(cls):
         text.close_renderer()

@@ -37,7 +37,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { mediaCandidates } from './media-link-extractor.js';
-import { retrieveVideoReply, videoMessagesFor } from './video-retrieval.js';
+import { createProviderVideoSearch } from './provider-video-search.js';
+import { continueVideoTask, retrieveVideoReply, videoMessagesFor, watchKey } from './video-retrieval.js';
 import { buildVideoLearningLinkRequest } from './video-learning-request.js';
 import { QQ_TEXT_TARGET_MS, withQqReplyBudget, markQqReplyStarted, qqReplyTiming, setQqReplyKnowledge } from './qq-reply-budget.js';
 import { QqFollowupTurns } from './qq-followup-turns.js';
@@ -2150,6 +2151,10 @@ export class QqBotService {
     this.groupMemory = options.groupMemory ?? null;
     this.memeStore = options.memeStore;
     this.webSearch = options.webSearch;
+    this.providerVideoSearch = options.providerVideoSearch ?? createProviderVideoSearch();
+    this.videoTasks = new Map();
+    this.videoMatches = new Map();
+    this.videoRetrievalExtraGroups = new Set(options.videoRetrievalExtraGroups ?? []);
     this.webSearchEnabled = options.webSearchEnabled ?? true;
     this.cultureCache = options.cultureCache ?? null;
     this.memeKnowledge = options.memeKnowledge ?? null;
@@ -3750,6 +3755,12 @@ export class QqBotService {
         imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
       });
       let questionEvidence = getQuestionEvidence();
+      const videoKey = JSON.stringify([conversationId, speakerUserId]);
+      const directRequest = Boolean(speakerUserId && !options.activeReply && !options.passiveImageComment
+        && !options.videoLearningRequest && !recordSummary);
+      if (resetPrivateHistory) this.videoTasks.delete(videoKey);
+      const saved = directRequest && this.videoTasks.get(videoKey);
+      const previous = saved && saved.expires > this.now() ? saved : null;
       let turnPlan = null;
       const localLanguageEntries = message.chattype === 'group'
         ? this.conversationStore.getLocalLanguage?.(message.chatid) || [] : [];
@@ -3759,6 +3770,7 @@ export class QqBotService {
         && String(content ?? '').trim()) {
         turnPlan = await this.replyTurnPlanner.plan({
           content: imageQuestion, questionEvidence, localLanguageEntries, personaReferences,
+          directRequest, previousVideoTask: previous?.request,
           histories: combinedHistories, speakerUserId, recentImageContext: options.recentImageContext,
           currentQuestion: imageQuestion,
           now: Date.now(),
@@ -3797,6 +3809,7 @@ export class QqBotService {
           + ` answer=${turnPlan?.answerRequired === false ? 'no' : 'yes'}`
           + ` first=${turnPlan?.firstBeat || 'none'}`
           + ` attack=${turnPlan?.attack?.decision || 'none'}/${turnPlan?.attack?.target || 'none'}`
+          + ` video=${turnPlan?.videoRequest?.preferredPlatform || (turnPlan?.videoRequest ? 'all' : 'off')}`
           + ` merchant=${turnPlan?.merchantCurrentRequest ? 'current' : 'off'}`
           + ` search=${turnPlan?.search?.factNeeded ? `fact(${turnPlan.search.factQueries?.length ?? 0})` : 'off'}`
           + `/${turnPlan?.search?.cultureNeeded ? `culture(${turnPlan.search.cultureQueries?.length ?? 0})` : 'off'}`,
@@ -3822,17 +3835,27 @@ export class QqBotService {
           };
         }
       }
-      if (turnPlan?.videoRequest && !options.activeReply && !options.passiveImageComment) {
+      if (turnPlan?.videoRequest && directRequest) {
+        const task = continueVideoTask(turnPlan.videoRequest, previous);
+        // Only an addressed retrieval plan may opt into the extra platforms.
+        // The normal share path and video learning keep their own restrictions.
+        const group = String(message.chatid || '');
+        const extraAccess = message.chattype === 'group' && this.videoRetrievalExtraGroups.has(group)
+          && (options.directBotMention === true || options.directHumanEngagement === true);
         const response = await retrieveVideoReply({
-          request: turnPlan.videoRequest, questionEvidence, history,
+          request: task.request, rejected: task.rejected, questionEvidence, history, matchCache: this.videoMatches,
+          nativeSearch: this.providerVideoSearch, signal: currentReplySignal(),
+          stopped: () => options.stopRequested?.() || options.followupStale?.(),
+          trace: event => this.logger.log?.('QQ 视频检索 ' + JSON.stringify(event)),
           imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
           chatClient: this.chatClient, webSearch: this.webSearch,
           searchEnabled: turnPlan.search?.allowed !== false
             && this.searchEnabledForMessage(message, { directBotMention: options.directBotMention }),
           mediaResolver: this.mediaResolver,
           allowProvider: provider => {
-            const allowed = this.mediaGroupAllowedProviders.get(String(message.chatid || ''));
-            return allowed ? allowed.has(provider) : !this.mediaExcludedGroups.has(String(message.chatid || ''));
+            if (extraAccess) return true;
+            const allowed = this.mediaGroupAllowedProviders.get(group);
+            return allowed ? allowed.has(provider) : !this.mediaExcludedGroups.has(group);
           },
           resolveOptions: { skipStartDelay: /^qqofficial:[^:]+:user:/.test(message.bot_user_id || '') },
           recordUsage: row => this.mediaUsageTracker?.record({ ...row,
@@ -3840,6 +3863,13 @@ export class QqBotService {
           }),
         });
         if (options.stopRequested?.()) return { mode: 'admin-stop-preempted', messages: [] };
+        currentReplySignal()?.throwIfAborted();
+        if (options.followupStale?.()) return { mode: 'superseded', messages: [] };
+        if (response.sourceUrl) task.lastKey = watchKey(response.sourceUrl);
+        this.videoTasks.delete(videoKey);
+        if (this.videoTasks.size >= 256) this.videoTasks.delete(this.videoTasks.keys().next().value);
+        this.videoTasks.set(videoKey, { ...task, expires: this.now() + 15 * 60_000 });
+        this.logger.log?.('QQ 视频检索结果 ' + response.status);
         await optionalReplyEffect(this.logger, '找视频历史', () => this.conversationStore.appendExchange(
           conversationId, buildStoredUserTurn(content, imageAnalysis, message, aliases),
           buildStoredAssistantReply(message, interactionContext, response.sourceUrl
@@ -5826,16 +5856,20 @@ export class QqBotService {
       // 长度判断，自然落回普通文本。
       mediaExcluded = false;
     }
+    // Some bridges label even a directed question containing a link as a share.
+    // Let the planner decide the request, without enabling automatic extraction.
+    const addressedInExcludedGroup = mediaExcluded && this.videoRetrievalExtraGroups.has(groupId)
+      && this.isDirectHumanEngagementTrigger(payload) && !payload.observeOnly && !payload.pureBotMention;
     if (
       payload.mediaShare
       && supportedCandidates.length > 0
       && !payload.observeOnly
-      && mediaExcluded
+      && mediaExcluded && !addressedInExcludedGroup
     ) {
       return { mode: 'media-excluded', messages: [] };
     }
     if (payload.mediaShare && payload.bilibiliCard && !payload.observeOnly
-      && supportedCandidates.length === 0) {
+      && !addressedInExcludedGroup && supportedCandidates.length === 0) {
       if (mediaExcluded || allowedProviders && !allowedProviders.has('bilibili')) {
         return { mode: 'media-excluded', messages: [] };
       }
@@ -6282,6 +6316,7 @@ export class QqBotService {
         contextImageCandidates,
         pureBotMention: payload.pureBotMention,
         directBotMention: this.isDirectHumanMentionTrigger(payload),
+        directHumanEngagement: this.isDirectHumanEngagementTrigger(payload),
         recentGroupContext: recall,
         recentGroupImageBlocks,
         recentImageContext: combineImageHistory ? recall : null,

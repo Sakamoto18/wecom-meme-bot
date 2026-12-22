@@ -1,4 +1,5 @@
 const dayKey = now => new Date(now + 8 * 3600_000).toISOString().slice(0, 10);
+const STARTUP_COOLDOWN_MS = 5 * 60_000;
 
 // A durable per-author queue. A page is saved before any video is watched;
 // every task result and report survive a process restart independently.
@@ -15,6 +16,15 @@ export class VideoCurriculum {
   }
 
   get enabled() { return /^\d+$/u.test(this.mid) && this.recipients.length > 0; }
+
+  startupCoolingDown() {
+    if (!this.enabled) return false;
+    if (this.startupRetryAt === undefined) {
+      const run = this.store.getProgress(this.key)?.run;
+      this.startupRetryAt = run?.status === 'retry-wait' && run.startupFailures >= 2 ? run.retryAt : 0;
+    }
+    return this.coordinator.now() < this.startupRetryAt;
+  }
 
   async page(pn) {
     const c = this.coordinator;
@@ -105,6 +115,7 @@ export class VideoCurriculum {
       }
       while (run.items.length < videoLimit && run.seconds < this.dailySeconds - 20) {
         // Yield between videos so an addressed question does not wait for the whole daily batch.
+        if (c.backgroundBusy?.()) { save(); return; }
         if (this.store.nextQueuedTask({ excludeTopicPrefix: `curriculum:${this.mid}:` })) { save(); return; }
         if (!state.queue.length) {
           // At most three pages per day; duplicate BV IDs never become work.
@@ -169,6 +180,20 @@ export class VideoCurriculum {
         state.last = { bvid: video.bvid, title: video.title, status: item.status };
         state.seen.push(video.bvid);
         state.queue.shift();
+        // Persist a cooldown together with the failed item. After two failed
+        // starts, probe one new item per interval until a player opens. Do
+        // not hold the coordinator or use the homepage fetch retry budget.
+        run.startupFailures = done.status === 'failed' && done.result?.watchErrorCode === 'WATCH_STARTUP_FAILED'
+          ? (run.startupFailures || 0) + 1 : 0;
+        if (run.startupFailures >= 2 && run.items.length < videoLimit && run.seconds < this.dailySeconds - 20
+          && (state.queue.length || state.seen.length < state.total)) {
+          run.status = 'retry-wait';
+          run.retryAt = c.now() + STARTUP_COOLDOWN_MS;
+          save();
+          this.startupRetryAt = run.retryAt;
+          c.logger?.warn?.(`主页学习连续 ${run.startupFailures} 次启动播放失败，5 分钟后继续`);
+          return;
+        }
         save();
       }
     } catch (error) {

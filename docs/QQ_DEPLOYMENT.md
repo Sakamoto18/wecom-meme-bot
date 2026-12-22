@@ -311,12 +311,12 @@ QQ_USAGE_PASSIVE_SEARCH_DISABLED_GROUPS=298818522
 
 每日 Token 限额使用“折算配额 Token”：未缓存输入和输出按 100% 计算，供应商明确返回的缓存命中输入默认按 10% 计算；日报仍同时展示完整原始 Token 和缓存率。后台摘要、读空气判定、主动插话最多使用动态日配额的 50%，工作日峰时所有群再降到 25%，剩余额度留给明确请求。达到联网搜索日上限时只跳过受限来源的新请求，模型仍可在没有新搜索结果的情况下回答；达到后台预留线时后台调用静默停止；只有触及总 LLM 上限时明确请求才会收到限额提示。
 
-搜索结果按公开查询内容跨群安全复用。时效查询默认缓存 15 分钟，通用查询 6 小时，网络梗 12 小时，龙图资料 24 小时：
+搜索结果按公开查询内容跨群安全复用。时效查询默认缓存 5 分钟，通用查询 6 小时，网络梗和龙图资料各 24 小时。
 
 ```dotenv
-WEB_SEARCH_CURRENT_CACHE_TTL_MS=900000
+WEB_SEARCH_CURRENT_CACHE_TTL_MS=300000
 WEB_SEARCH_GENERAL_CACHE_TTL_MS=21600000
-WEB_SEARCH_MEME_CACHE_TTL_MS=43200000
+WEB_SEARCH_MEME_CACHE_TTL_MS=86400000
 WEB_SEARCH_LONGTU_CACHE_TTL_MS=86400000
 QQ_CULTURE_CACHE_DATABASE_FILE=data/qq-culture.sqlite
 QQ_CULTURE_CACHE_TTL_DAYS=30
@@ -700,6 +700,8 @@ QQ_BILIBILI_SESSION_TIMEOUT_MS=8000
 `QQ_MEDIA_GROUP_ALLOWED_PROVIDERS` 按群限定可解析的平台，格式 `群号:平台|平台,群号:平台`，平台取 `douyin`、`bilibili`、`xiaohongshu`、`kuaishou`。列进来的群只放行列出的平台，其余平台的分享按普通文本处理，既不解析也不挂表情。这条比 `QQ_MEDIA_EXCLUDED_GROUPS` 的整群开关更精确，因此优先生效——群号同时出现在两处时按白名单放行，不需要从排除名单里摘掉。例如 `QQ_MEDIA_GROUP_ALLOWED_PROVIDERS=821259340:douyin,239375116:douyin` 表示这两个群只开放抖音抓取。未列入的群沿用整群开关。插件侧同名配置项为 `media_group_allowed_providers`，两侧必须一致，否则插件放行的分享会被 Node 拦下（表现为挂了解析中的表情却没有结果）。
 
 2026-12-17 用户要求关闭 `239375116` 的抖音抓取：保留 `QQ_MEDIA_EXCLUDED_GROUPS=821259340,239375116`，将平台白名单改为 `QQ_MEDIA_GROUP_ALLOWED_PROVIDERS=821259340:douyin`。该群不再放行抖音，其他平台原有关闭状态和其他群配置保持不变。Windows 的 Node 与 AstrBot 启动器共用 `.env.qq`，需等回复空闲后重启两者才能同时生效。
+
+2026-12-19 在 Windows 共享配置中设置 `QQ_VIDEO_RETRIEVAL_EXTRA_GROUPS=239375116`，保留上述普通分享限制。此项接受逗号分隔的群号，默认空。群友直接向机器人提出请求且模型判定为找视频时，可以检索、核对和抓取 B 站、抖音、小红书。单发链接或分享卡片继续静默，不挂表情、不触发抓取。被禁用的分享链接随明确 @ 和正文出现时，Bridge 仅把它交给对话规划。修改该项后需要让 Node 和 AstrBot 同时加载。其他群的白名单、联网开关和视频学习规则不变。
 
 媒体解析会按平台选择 provider；必要时尝试通用公开分享页面中的 `og:video`、Twitter Player 或 JSON-LD 元数据及 `yt-dlp` 回退。媒体统计可用同一 Bearer Token 查询：`GET /v1/qq/media-usage?start_at=<毫秒时间戳>&end_at=<毫秒时间戳>`。
 

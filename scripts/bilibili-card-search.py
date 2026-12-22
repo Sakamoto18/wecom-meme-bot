@@ -3,6 +3,11 @@ import html
 import re
 import unicodedata
 from urllib.parse import urlencode
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'services/douyin-provider'))
+from browser_work import browser_pool, metadata_assets
 
 
 def normalized_title(value):
@@ -25,6 +30,7 @@ async def card_candidates(browser, title, author=""):
     page = None
     try:
         page = await context.new_page()
+        await page.route('**/*', metadata_assets)
         query = search_title(title) + (' ' + author if author else '')
         await page.goto('https://search.bilibili.com/all?' + urlencode({'keyword': query}),
                         wait_until='domcontentloaded', timeout=25000)
@@ -74,7 +80,7 @@ async def main():
     from playwright.async_api import async_playwright
     sys.stdout.reconfigure(encoding='utf-8')
     body = json.load(sys.stdin)
-    async with async_playwright() as playwright:
+    async with browser_pool.load('bilibili-card', wait=7), async_playwright() as playwright:
         browser = await playwright.chromium.launch(
             headless=True, channel=os.environ.get('MEDIA_BROWSER_CHANNEL') or None)
         try:

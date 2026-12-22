@@ -419,8 +419,12 @@ export class VideoLearningStore {
       SELECT * FROM video_learning_tasks WHERE status = 'queued'
         AND COALESCE(json_extract(metadata_json, '$.watchRetryAt'), 0) <= ?
         AND (? = '' OR substr(topic_key, 1, ?) <> ?)
-      ORDER BY CASE WHEN COALESCE(json_extract(metadata_json, '$.catchup'), 0) = 1
-        OR COALESCE(json_extract(metadata_json, '$.curriculum'), 0) = 1 THEN 1 ELSE 0 END, updated_at ASC LIMIT 1
+      ORDER BY CASE
+        WHEN json_array_length(metadata_json, '$.waiters') > 0 THEN 0
+        WHEN json_extract(metadata_json, '$.background') = 1
+          OR json_extract(metadata_json, '$.curriculum') = 1
+          OR COALESCE(json_extract(metadata_json, '$.catchup'), 0) <> 0 THEN 1
+        ELSE 0 END, updated_at ASC LIMIT 1
     `).get(this.now(), excludeTopicPrefix, excludeTopicPrefix.length, excludeTopicPrefix));
   }
 

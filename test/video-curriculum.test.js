@@ -220,6 +220,95 @@ test('独立梗百科预算不清除观看服务繁忙冷却，同日不重复�
 
 const video = n => ({ bvid: `BV${String(n).padStart(10, '0')}`, title: `梗${n}` });
 
+test('连续两次启动播放失败后跨进程冷却，每次仅探测一条，恢复后继续原队列并只发一份报告', async t => {
+  const f = fixture(t);
+  const playlist = [1, 2, 3, 4, 5].map(video);
+  const attempts = [];
+  let scans = 0;
+  const start = () => {
+    const coordinator = new VideoLearningCoordinator({
+      store: f.store, now: f.coordinator.now, logger: {},
+      curriculum: { mid: '123', recipients: ['456'], dailyVideos: 5 },
+      browserWatch: async url => {
+        attempts.push(url.split('/').at(-1));
+        throw Object.assign(new Error('启动播放超时'), { code: 'WATCH_STARTUP_FAILED' });
+      },
+    });
+    coordinator.curriculum.page = async () => { scans++; return { total: 5, videos: playlist }; };
+    return coordinator.curriculum;
+  };
+  const c = start();
+  let automatic = 0;
+  c.coordinator.catchupDue = () => 'today';
+  c.coordinator.runCatchup = async () => { automatic++; };
+  await c.coordinator.tick();
+  assert.equal(automatic, 0);
+  assert.equal(start().startupCoolingDown(), true);
+  let progress = f.store.getProgress(c.key);
+  assert.equal(progress.run.status, 'retry-wait');
+  assert.equal(progress.run.retryAt, f.coordinator.now() + 300_000);
+  assert.equal(progress.run.items.length, 2);
+  assert.deepEqual(progress.queue, playlist.slice(2));
+  assert.equal(f.store.countTasksSince(0), 2);
+  assert.equal(f.store.claimDeliveries().length, 0);
+  f.advance(299_999);
+  await start().tick();
+  assert.equal(attempts.length, 2);
+  f.advance(1);
+  await start().tick();
+  assert.deepEqual(attempts, playlist.slice(0, 3).map(v => v.bvid));
+  progress = f.store.getProgress(c.key);
+  assert.equal(progress.run.retryAt, f.coordinator.now() + 300_000);
+  assert.equal(progress.run.retries, undefined);
+  assert.equal(f.store.claimDeliveries().length, 0);
+  f.advance(300_000);
+  const restarted = start();
+  restarted.coordinator.processTask = f.coordinator.processTask;
+  await restarted.tick();
+  await restarted.tick();
+  progress = f.store.getProgress(c.key);
+  assert.equal(scans, 1);
+  assert.deepEqual(f.watched, playlist.slice(3).map(v => v.bvid));
+  assert.equal(progress.run.status, 'done');
+  assert.equal(progress.run.startupFailures, 0);
+  assert.equal(progress.failed, 3);
+  assert.equal(progress.learned, 2);
+  assert.equal(f.store.claimDeliveries().length, 1);
+});
+
+test('无关失败不会触发启动冷却，处理到每日上限后立即完成', async t => {
+  const f = fixture(t);
+  const c = f.make();
+  c.dailyVideos = 5;
+  c.page = async () => ({ total: 6, videos: [1, 2, 3, 4, 5, 6].map(video) });
+  let count = 0;
+  f.coordinator.processTask = async task => {
+    count++;
+    f.store.updateTask(task.taskKey, { status: 'failed', error: '启动播放超时',
+      result: [1, 4, 5].includes(count) ? { watchErrorCode: 'WATCH_STARTUP_FAILED' } : {} });
+  };
+  await c.tick();
+  const state = f.store.getProgress(c.key);
+  assert.equal(state.run.status, 'done');
+  assert.equal(state.run.items.length, 5);
+  assert.deepEqual(state.queue, [video(6)]);
+});
+
+test('后台负载升高时在两个视频之间让行，恢复后继续，保留已占用的每日额度', async t => {
+  const f = fixture(t);
+  const c = f.make();
+  c.dailyVideos = 2;
+  f.coordinator.backgroundBusy = () => f.watched.length > 0;
+  await c.tick();
+  assert.equal(f.store.countTasksSince(0), 1);
+  assert.equal(f.store.getProgress(c.key).queue.length, 1);
+  assert.equal(f.store.getProgress(c.key).run.status, 'running');
+  f.coordinator.backgroundBusy = () => false;
+  await c.tick();
+  assert.equal(f.watched.length, 2);
+  assert.equal(f.store.getProgress(c.key).run.seconds, 60);
+});
+
 function legacyProgress(f, { queue = [video(2), video(3)], seen = [video(1)], nextPage = 9 } = {}) {
   f.store.saveProgress('bilibili-space:123', {
     queue, seen: seen.map(v => v.bvid), nextPage, learned: seen.length, failed: 0, total: 300,

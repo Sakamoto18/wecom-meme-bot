@@ -1,16 +1,34 @@
 // Recover a missing official miniapp locator from independently verified
 // title + visible uploader + cover evidence. Never guess from a title alone.
 import { execFile } from 'node:child_process';
+import { bilibiliSearch } from './provider-video-search.js';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 const BVID = /^BV[0-9A-Za-z]{10}$/u;
 const MAX_BYTES = 2 * 1024 * 1024;
 const clean = value => String(value || '').normalize('NFKC').trim().replace(/\s+/gu, ' ');
 let searching = false;
-// A short-lived anonymous browser searches public pages. It neither calls the
-// provider nor loads its saved profile/cookies. Only the resulting URL proceeds
-// to the existing media resolver and its normal authenticated download flow.
+// No account session or provider request is used to identify an anonymous card.
+export async function publicCardCandidates(title, author, fetchImpl = fetch) {
+  const signal = AbortSignal.timeout(10_000);
+  const rows = await bilibiliSearch([title, author].join(' '), async () => '', fetchImpl, signal, 20);
+  const ids = [...new Set(rows.filter(r => clean(r.title) === title).map(r => r.url.split('/').at(-1)))];
+  if (!ids.length || ids.length > 3) return [];
+  return Promise.all(ids.map(async bvid => {
+    const url = new URL('https://api.bilibili.com/x/web-interface/view');
+    url.searchParams.set('bvid', bvid);
+    const res = await fetchImpl(url, { signal, redirect: 'error', headers: { referer: 'https://www.bilibili.com/' } });
+    if (!res.ok) throw Error('view unavailable');
+    const { code, data } = await res.json();
+    if (code !== 0 || data?.bvid !== bvid || clean(data.title) !== title || !clean(data.owner?.name)
+      || !imageUrl(data.pic) || !Array.isArray(data.pages) || !data.pages.length) throw Error('incomplete view');
+    return { bvid, title, author: data.owner.name, cover: data.pic, pages_count: data.pages.length };
+  }));
+}
+
 export async function searchBilibiliCard(title, author) {
+  const rows = await publicCardCandidates(title, author).catch(() => []);
+  if (rows.length) return rows;
   if (searching) throw new Error('卡片检索繁忙，请稍后重试。');
   searching = true;
   try {

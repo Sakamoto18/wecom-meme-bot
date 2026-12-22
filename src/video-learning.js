@@ -1,11 +1,12 @@
 import { runInBackground, waitForReplyPriority } from './reply-priority.js';
+import { backgroundBusy } from './background-load.js';
 import { MemeResearch } from './meme-research.js';
 import { UNCERTAINTY_VOICE_POLICY, unresolvedKnowledgeReply } from './knowledge-response-policy.js';
 import { requestBrowserWatch } from './browser-watch-client.js';
 import { VideoCurriculum } from './video-curriculum.js';
 import { VideoCurriculumRetry } from './video-curriculum-retry.js';
 import { createHash } from 'node:crypto';
-import { Jimp } from 'jimp';
+import { renderVideoTiles } from './video-tiles.js';
 import { buildBilibiliWbiParams } from './bilibili-ai-summary.js';
 import { memeKnowledgePrompt, memeReplyIntent } from './meme-knowledge.js';
 import {
@@ -170,6 +171,8 @@ function waiterKey(waiter = {}) {
 export class VideoLearningCoordinator {
   constructor(options = {}) {
     this.store = options.store;
+    this.backgroundBusy = options.backgroundBusy ?? backgroundBusy;
+    this.catchupCheckAt = 0;
     this.costControl = options.costControl ?? null;
     this.chatClient = options.chatClient;
     this.memeKnowledge = options.memeKnowledge ?? null;
@@ -561,6 +564,7 @@ export class VideoLearningCoordinator {
       }
       let seconds = 0;
       for (const item of picked) {
+        await waitForReplyPriority();
         const remaining = this.limits.dailyCatchupSeconds - seconds;
         if (remaining < 20) break;
         const dayStart = startOfShanghaiDay(this.now());
@@ -625,15 +629,28 @@ export class VideoLearningCoordinator {
       // Persisted curriculum tasks must re-enter their own queue: otherwise a
       // restart would watch yesterday's task before checking today's uploads.
       const queuedOptions = { excludeTopicPrefix: this.curriculum.enabled ? `curriculum:${this.curriculum.mid}:` : '' };
+      const defer = () => this.backgroundBusy?.() || this.curriculum.startupCoolingDown?.();
       for (let task = this.store.nextQueuedTask(queuedOptions); task; task = this.store.nextQueuedTask(queuedOptions)) {
+        const meta = task.metadata ?? {};
+        if (!meta.waiters?.length && (meta.background || meta.curriculum || meta.catchup) && defer()) return;
         await this.processTask(task);
       }
       // On-demand learning goes first; catch-up runs once the queue is empty.
+      if (defer()) return;
       await this.curriculumRetry.tick();
+      if (defer()) return;
       await this.curriculum.tick();
-      if (this.catchupDue() && (!this.costControl || this.costControl.check('video').allowed)) {
-        if (this.costControl) await this.costControl.run('video', () => this.runCatchup());
-        else await this.runCatchup();
+      if (defer() || (this.catchupCheckAt && this.now() < this.catchupCheckAt)) return;
+      if (this.catchupDue()) {
+        if (!this.costControl) await this.runCatchup();
+        else {
+          const outcome = await this.costControl.run('video', () => this.runCatchup());
+          // A blocked daily pass used to re-price the entire month every
+          // 15 seconds. Recheck early enough to notice released reservations.
+          if (!outcome.ran && outcome.retryAt > this.now()) {
+            this.catchupCheckAt = Math.min(outcome.retryAt, this.now() + 5 * 60_000);
+          }
+        }
       }
     } catch (error) {
       this.logger.warn?.(`视频学梗调度失败：${error.message}`);
@@ -720,6 +737,9 @@ export class VideoLearningCoordinator {
           }
         } catch (error) {
           if (error.code === 'WATCH_BUSY') throw error;
+          // A scheduled author lesson has exactly one source. Keep the
+          // provider's typed startup failure for the durable batch scheduler.
+          if (task.metadata?.curriculum && task.metadata.directLink && error.code === 'WATCH_STARTUP_FAILED') throw error;
           failures.push(`${candidate.bvid || candidate.url}：${error.message}`);
           this.logger.warn?.(`视频学梗：${candidate.bvid} 观看失败：${error.message}`);
         }
@@ -774,16 +794,22 @@ export class VideoLearningCoordinator {
       await this.notifyWaiters(this.store.getTask(task.taskKey), entry ? 'result' : 'failure', entry);
       this.logger.log?.(`视频学梗：${entry ? '完成' : '未确认'} topic=${task.topic} sources=${watched.length} seconds=${material} calls=${budget.modelCalls}`);
     } catch (error) {
-      if (error.code === 'WATCH_BUSY' && (Number(task.metadata?.watchBusyRetries) || 0) < 3) {
-        this.store.updateTask(task.taskKey, { status: 'queued', error: error.message, metadata: {
-          ...task.metadata, watchRetryAt: this.now() + 60_000,
-          watchBusyRetries: (Number(task.metadata?.watchBusyRetries) || 0) + 1,
-        } });
-        this.logger.warn?.(`视频学习等待观看空位，60秒后继续：${task.topic}`);
-        return;
+      if (error.code === 'WATCH_BUSY') {
+        // A waiter may have joined while the provider was waiting for a slot.
+        const latest = this.store.getTask(task.taskKey)?.metadata ?? task.metadata;
+        const retries = Number(latest?.watchBusyRetries) || 0;
+        if (retries < 3) {
+          this.store.updateTask(task.taskKey, { status: 'queued', error: error.message, metadata: {
+            ...latest, watchRetryAt: this.now() + 60_000, watchBusyRetries: retries + 1,
+          } });
+          this.logger.warn?.(`视频学习等待观看空位，60秒后继续：${task.topic}`);
+          return;
+        }
       }
       this.logger.warn?.(`视频学梗：任务失败 topic=${task.topic}：${error.message}`);
-      this.store.updateTask(task.taskKey, { status: 'failed', error: error.message });
+      this.store.updateTask(task.taskKey, { status: 'failed', error: error.message,
+        ...(error.code === 'WATCH_STARTUP_FAILED' ? { result: { ...task.result, watchErrorCode: error.code } } : {}),
+      });
       await this.notifyWaiters(this.store.getTask(task.taskKey), 'failure', null);
     }
   }
@@ -902,19 +928,7 @@ export class VideoLearningCoordinator {
       ? captions.filter(line => !audioLines.some(audio => audio.start <= line.start && audio.end >= line.start)) : [])] : captions;
     const transcriptSource = audioLearned ? 'browser-audio-asr' : (captions.length ? 'browser-caption' : 'browser-frames');
     const audioStatus = audioLearned ? (media.audio.status === 'partial' ? media.audio.error : '已学习网页音频转写（音色、语调未核实）') : (media.audio?.error || '本次未学习音频');
-    const tiles = [];
-    for (let i = 0; i < media.frames.length; i += this.limits.tileSeconds) {
-      const frames = media.frames.slice(i, i + this.limits.tileSeconds);
-      const grid = new Jimp({ width: 1440, height: Math.ceil(frames.length / 3) * 270, color: 0x000000ff });
-      for (const [offset, frame] of frames.entries()) {
-        const picture = await Jimp.read(Buffer.from(frame.image, 'base64'));
-        picture.contain({ w: 480, h: 270 });
-        grid.composite(picture, offset % 3 * 480, Math.floor(offset / 3) * 270);
-      }
-      tiles.push({ image: await grid.getBuffer('image/jpeg', { quality: 80 }),
-        start: frames[0].time, end: frames.at(-1).time,
-        times: frames.map(frame => formatSeconds(frame.time)).join('、') });
-    }
+    const tiles = await renderVideoTiles(media.frames, this.limits.tileSeconds, formatSeconds);
     this.store.rememberSource({
       sourceKey,
       bvid: media.bvid || candidate.bvid,

@@ -21,7 +21,7 @@ def page(url=URL, *, state=None, login=False, anchors=None):
     control = SimpleNamespace(is_visible=AsyncMock(return_value=login), fill=AsyncMock(), press=AsyncMock(),
                               click=AsyncMock(), evaluate_all=AsyncMock(return_value=anchors or []))
     control.first = control
-    result = SimpleNamespace(url=url, goto=AsyncMock(), close=AsyncMock(),
+    result = SimpleNamespace(url=url, route=AsyncMock(), goto=AsyncMock(), close=AsyncMock(),
                              go_back=AsyncMock(),
                              wait_for_timeout=AsyncMock(), evaluate=AsyncMock(return_value=state),
                              locator=lambda _: control,

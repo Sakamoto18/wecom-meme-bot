@@ -1,4 +1,5 @@
 import { WebMemeConfirmation } from './web-meme-confirmation.js';
+import { startBackgroundMonitor } from './background-load.js';
 import { withReplyPriority, replyPriorityState } from './reply-priority.js';
 import { RocoKnowledge } from './roco-knowledge.js';
 import { selectMerchantItems } from './roco-merchant-selection.js';
@@ -822,7 +823,7 @@ export async function createQqRuntime() {
     ) ?? 6 * 60 * 60 * 1000,
     memeCacheTtlMs: parsePositiveInteger(
       process.env.WEB_SEARCH_MEME_CACHE_TTL_MS,
-    ) ?? 12 * 60 * 60 * 1000,
+    ) ?? 24 * 60 * 60 * 1000,
     longtuCacheTtlMs: parsePositiveInteger(
       process.env.WEB_SEARCH_LONGTU_CACHE_TTL_MS,
     ) ?? 24 * 60 * 60 * 1000,
@@ -1074,9 +1075,9 @@ export async function createQqRuntime() {
     providerUrl: process.env.BILIBILI_PROVIDER_URL || process.env.DOUYIN_PROVIDER_URL,
     timeoutMs: (parsePositiveNumber(process.env.QQ_BILIBILI_SESSION_TIMEOUT_MS) ?? 8000),
   });
-  const mediaProvider = async ({ url, platform }) => {
-    if (platform === 'xiaohongshu') return xhsProvider?.({ url, platform });
-    if (platform === 'douyin') return douyinProvider?.({ url, platform });
+  const mediaProvider = async ({ url, platform, retrieval }) => {
+    if (platform === 'xiaohongshu') return xhsProvider?.({ url, platform, retrieval });
+    if (platform === 'douyin') return douyinProvider?.({ url, platform, retrieval });
     return null;
   };
   const mediaResolver = new MediaResolver({
@@ -1193,6 +1194,7 @@ export async function createQqRuntime() {
     mediaGroupAllowedProviders: parseGroupProviderMap(
       process.env.QQ_MEDIA_GROUP_ALLOWED_PROVIDERS,
     ),
+    videoRetrievalExtraGroups: parseIdentifierSet(process.env.QQ_VIDEO_RETRIEVAL_EXTRA_GROUPS),
     passiveSearchDisabledGroups: parseIdentifierSet(
       process.env.QQ_USAGE_PASSIVE_SEARCH_DISABLED_GROUPS,
     ),
@@ -1400,6 +1402,7 @@ export async function startQqApi() {
   }
 
   const runtime = await createQqRuntime();
+  const stopBackgroundMonitor = startBackgroundMonitor();
   runtime.videoLearning?.start();
   runtime.tiebaStyleLearner?.start();
   const restoredConversationCount = await runtime.conversationStore.load();
@@ -1488,6 +1491,7 @@ export async function startQqApi() {
   const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopBackgroundMonitor();
     console.log(`收到 ${signal}，正在关闭 QQ Bot API……`);
     server.closeIdleConnections?.();
     await new Promise((resolve) => server.close(resolve));
