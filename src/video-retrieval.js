@@ -51,6 +51,7 @@ export function videoMessagesFor(candidate, resolved) {
 }
 
 const clean = (value, limit) => String(value ?? '').trim().slice(0, limit);
+const indexDomains = site => site === 'douyin' ? ['douyin.com', 'iesdouyin.com'] : [site + '.com'];
 const textReply = (status, text, sourceUrl = '') => ({
   mode: 'video-retrieval', status, sourceUrl, messages: [{ type: 'text', text }],
 });
@@ -79,7 +80,8 @@ export function watchKey(url, provider = captureProvider(url)) {
   if (!path || /^\/(?:search|results|user|profile|space|channel|tag|topic|hashtag)(\/|$)/i.test(path)) return '';
   if (provider === 'bilibili' && !['b23.tv', 'bili2233.cn'].includes(hostname)
     && !/^\/(?:video\/(?:BV[\da-z]+|av\d+)|bangumi\/play\/(?:ep|ss)\d+)$/i.test(path)) return '';
-  if (provider === 'douyin' && hostname !== 'v.douyin.com' && !/^\/(?:share\/)?video\/\d+$/.test(path)) return '';
+  if (provider === 'douyin' && hostname !== 'v.douyin.com' && !/^\/(?:share\/)?video\/\d+$/.test(path)
+    && !(hostname === 'jingxuan.douyin.com' && /^\/m\/video\/\d+$/.test(path))) return '';
   if (provider === 'xiaohongshu' && hostname.endsWith('xiaohongshu.com')
     && !/^\/(?:explore|discovery\/item|search_result)\/[\da-z]+$/i.test(path)) return '';
   if (provider) return provider + ':' + path.split('/').at(-1);
@@ -142,7 +144,8 @@ async function selectVideo(rows, context) {
   const { chatClient, request, history, imageBlocks, questionEvidence, nativeSearch, check } = context;
   const visual = request.visual && imageBlocks.some(b => b.type === 'image_url');
   const blocks = [...imageBlocks];
-  const canSample = row => Boolean(row.sampleId || (row.origin === 'bilibili' && context.localSample));
+  const canSample = row => Boolean(row.sampleId || (context.localSample && (row.origin === 'bilibili'
+    || (row.origin === 'web' && row.provider === 'douyin'))));
   const input = { request, questionEvidence, history: history.slice(-8),
     candidates: rows.map(row => {
       const { cover, sampleId, ...item } = row;
@@ -213,6 +216,7 @@ async function retrieve({ request, questionEvidence, imageBlocks = [], history =
   const seen = new Set(rejected);
   let failed = false, incomplete = false;
   const accessFailures = new Map();
+  const indexedClips = new Set();
   const forceRefresh = Boolean(request.refresh || request.excludePrevious);
   let staleSource = false;
   const prepared = new Map();
@@ -305,7 +309,12 @@ async function retrieve({ request, questionEvidence, imageBlocks = [], history =
       if (origin === 'web' && nativeSearch && provider && !allowProvider(provider)) continue;
       const key = watchKey(url, provider);
       if (!key || seen.has(key) || item.contentKind === 'gallery') continue;
-      seen.add(key);
+      // Native metadata, covers and sample handles can resolve an inconclusive
+      // index result. Keep web duplicates separate from rejected work IDs.
+      if (origin === 'web' && provider === 'douyin') {
+        if (indexedClips.has(key)) continue;
+        indexedClips.add(key);
+      } else seen.add(key);
       rows.push({
         id: String(rows.length + 1), url, origin, provider, rank,
         title: clean(item.title, 250), author: clean(item.author, 120),
@@ -403,6 +412,12 @@ async function retrieve({ request, questionEvidence, imageBlocks = [], history =
           reused = false;
           prepared.delete(cached.url);
         }
+        // Scope the public lookup to the permitted group, after cache reuse.
+        const indexFirst = preferred === 'douyin' && group.includes(preferred) && webSearch?.search;
+        if (indexFirst) {
+          const hit = await searchIndex(allowed, [preferred]);
+          if (hit) { yield hit; return; }
+        }
         for (const query of allowed) {
           check();
           const sites = group.filter(site => !unavailable.has(site));
@@ -412,7 +427,7 @@ async function retrieve({ request, questionEvidence, imageBlocks = [], history =
         }
         // A busy browser or login wall does not establish an empty result.
         // Try the public index restricted to these same sites before widening.
-        const blocked = group.filter(site => unavailable.has(site));
+        const blocked = group.filter(site => unavailable.has(site) && !indexFirst);
         if (blocked.length && webSearch?.search) {
           const hit = await searchIndex(allowed.slice(0, 1), blocked);
           if (hit) { yield hit; return; }
@@ -428,7 +443,7 @@ async function retrieve({ request, questionEvidence, imageBlocks = [], history =
     check();
     const search = evidenceScopedSearch(webSearch, questionEvidence);
     const web = await Promise.allSettled(words.map(query => search.search(query, {
-      ...(sites.length ? { includeDomains: sites.map(site => site + '.com') } : {}),
+      ...(sites.length ? { includeDomains: sites.flatMap(indexDomains) } : {}),
       query, forceRefresh: forceRefresh || staleSource, mode: 'general', sources: ['web'], semanticCandidates: true, usageSource: 'video-retrieval-search',
     })));
     failed ||= web.every(out => out.status === 'rejected');
@@ -460,6 +475,9 @@ async function retrieve({ request, questionEvidence, imageBlocks = [], history =
       const denied = [...accessFailures].map(([site, code]) => names[site] + reason[code]).join('，');
       const challengeSites = [...accessFailures].filter(([, code]) => code === 'challenge');
       if (challengeSites.length) {
+        if (preferred === 'douyin' && accessFailures.get('douyin') === 'challenge') {
+          return textReply('search-failed', '抖音站内搜索需要验证，这次还没核实到目标视频。可以直接发抖音作品分享链接，我再试着抓取。管理员也可以在云端 Edge 完成验证后重新搜索。');
+        }
         const siteHelp = challengeSites.some(([site]) => site === 'douyin')
           ? '请在云服务器桌面的 Provider Edge 窗口按抖音提示人工完成验证，再重新搜索；本轮不会自动续跑，也不会绕过验证。'
           : '请在相应平台按提示人工完成验证，再重新搜索；本轮不会自动续跑，也不会绕过验证。';

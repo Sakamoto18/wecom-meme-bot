@@ -176,6 +176,112 @@ test('指定站点被验证拦截时先限定同站公开索引，外站返回�
   assert.match((await g.run()).messages[0].text, /B站需要完成验证/);
 });
 
+test('明确找抖音时先查 Exa 的抖音域名索引，命中后不打开站内搜索页', async () => {
+  const f = setup({
+    request: { action: 'retrieve', preferredPlatform: 'douyin', strict: true, queries: [exact, '童♂年'] },
+    questionEvidence: { userText: '抖音搜童♂年，找视频发出来' },
+    nativeSearch: { async search() { f.calls.push('browser'); return []; } },
+    webSearch: { async search(query, options) {
+      assert.deepEqual(options.includeDomains, ['douyin.com', 'iesdouyin.com']);
+      assert.deepEqual(options.sources, ['web']);
+      f.calls.push('index:' + query);
+      return { results: [video, { url: 'https://www.douyin.com/user/abc' }, clip] };
+    } },
+  });
+  assert.equal((await f.run()).mode, 'media');
+  assert.deepEqual(f.calls, ['index:' + exact, 'index:童♂年', clip.url]);
+});
+
+test('抖音公开索引未命中后仍回到站内搜索，验证码时不重复查询已试过的索引', async () => {
+  const f = setup({
+    request: { action: 'retrieve', preferredPlatform: 'douyin', strict: true, queries: [exact, '童♂年'] },
+    questionEvidence: { userText: '抖音搜童♂年，找视频发出来' },
+    nativeSearch: { async search(site) { f.calls.push('native:' + site); throw Error('challenge'); } },
+    webSearch: { async search(query, options) {
+      assert.deepEqual(options.includeDomains, ['douyin.com', 'iesdouyin.com']);
+      f.calls.push('index:' + query);
+      return { results: [] };
+    } },
+  });
+  const reply = await f.run();
+  assert.equal(reply.status, 'search-failed');
+  assert.match(reply.messages[0].text, /作品分享链接/);
+  assert.deepEqual(f.calls, ['index:' + exact, 'index:童♂年', 'native:douyin']);
+});
+
+test('抖音禁用或禁搜时不查公开索引，已有媒体命中也不重复查询', async () => {
+  const request = { ...task, preferredPlatform: 'douyin', strict: true };
+  for (const opts of [{ allowProvider: () => false }, { searchEnabled: false }]) {
+    const f = setup({ request, ...opts });
+    assert.equal((await f.run()).status, opts.allowProvider ? 'provider-disabled' : 'search-disabled');
+    assert.deepEqual(f.calls, []);
+  }
+  const f = setup({ request, matchCache: new Map(),
+    nativeSearch: { async search() { f.calls.push('native'); return [clip]; } },
+    mediaResolver: { enabled: true, cacheTtlMs: 60000, async resolve(_, opts) {
+      f.calls.push(opts.cacheOnly ? 'cached' : 'capture');
+      return { url: 'https://example.org/clip.mp4' };
+    } },
+  });
+  assert.equal((await f.run()).mode, 'media');
+  assert.deepEqual(f.calls.splice(0), ['web', 'web', 'native', 'capture']);
+  assert.equal((await f.run()).mode, 'media');
+  assert.deepEqual(f.calls, ['cached']);
+});
+
+test('抖音精选移动作品页与站内结果按作品 ID 去重，新增证据可以复核，用户排除仍生效', async () => {
+  const mobile = { ...clip, url: 'https://jingxuan.douyin.com/m/video/123456789' };
+  assert.equal(watchKey(mobile.url), watchKey(clip.url));
+  const f = setup({ request: { ...task, preferredPlatform: 'douyin', strict: true },
+    webSearch: { async search() { return { results: [mobile, clip] }; } },
+    chatClient: { async complete(_, input) {
+      const rows = JSON.parse(input).candidates;
+      f.calls.push([rows.length, rows[0].origin, rows[0].author]);
+      return rows[0].author ? hit : miss;
+    } },
+    nativeSearch: { async search() { return [{ ...clip, author: '作者' }]; } },
+  });
+  assert.equal((await f.run()).mode, 'media');
+  assert.deepEqual(f.calls.splice(0), [[1, 'web', ''], [1, 'douyin', '作者'], clip.url]);
+  f.opts.rejected = [watchKey(clip.url)];
+  assert.equal((await f.run()).status, 'not-found');
+  assert.deepEqual(f.calls, []);
+});
+
+test('抖音索引异常仍用站内结果，已核实的索引作品抓取失败则保留链接', async () => {
+  const request = { ...task, preferredPlatform: 'douyin', strict: true };
+  const f = setup({ request,
+    webSearch: { async search() { throw Error('timeout'); } },
+    nativeSearch: { async search() { f.calls.push('native'); return [clip]; } },
+  });
+  assert.equal((await f.run()).mode, 'media');
+  assert.deepEqual(f.calls.splice(0), ['native', clip.url]);
+  f.opts.webSearch.search = async () => ({ results: [clip] });
+  f.opts.mediaResolver.resolve = async () => { throw Error('timeout'); };
+  const reply = await f.run();
+  assert.equal(reply.sourceUrl, clip.url);
+  assert.equal(reply.status, 'capture-failed');
+  assert.deepEqual(f.calls, []);
+});
+
+test('抖音截图找片可核对索引候选，抽帧失败仍保留站内封面核对机会', async () => {
+  const f = setup({ request: { ...task, preferredPlatform: 'douyin', strict: true, visual: true },
+    imageBlocks: [{ type: 'image_url', image_url: { url: 'input' } }],
+    webSearch: { async search() { return { results: [clip] }; } },
+    mediaResolver: { enabled: true, async resolve() { return { url: 'https://example.org/result.mp4', mediaId: 'clip' }; },
+      async getMediaFile() { f.calls.push('sample'); return null; } },
+    nativeSearch: { async search() { return [{ ...clip, cover: 'cover' }]; },
+      async cover() { f.calls.push('cover'); return 'data:image/jpeg;base64,AA=='; } },
+    chatClient: { async complete(_, blocks) {
+      const row = JSON.parse(blocks[0].text).candidates[0];
+      if (row.can_sample) return JSON.stringify({ sample_id: row.id });
+      return blocks.length === 4 ? hit : miss;
+    } },
+  });
+  assert.equal((await f.run()).mode, 'media');
+  assert.deepEqual(f.calls, ['sample', 'cover']);
+});
+
 test('首轮规划损坏时仅恢复有效动作，不放宽禁搜且不取未选择历史图', async () => {
   const seen = [];
   const planner = new ReplyTurnPlanner({ chatClient: { isConfigured: true, async complete(_, body, options) {
@@ -190,10 +296,13 @@ test('首轮规划损坏时仅恢复有效动作，不放宽禁搜且不取未�
   assert.deepEqual(seen, ['reply-turn-plan', 'video-retrieval-intent']);
 });
 
-test('站内缓存到期后刷新，验证页短暂冷却，正常空结果可以重查', async t => {
+test('站内缓存到期后刷新；抖音人工通过验证后可立即重试', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1000 });
-  let calls = 0;
-  const client = createProviderVideoSearch({ DOUYIN_PROVIDER_URL: 'http://localhost:9001' }, async () => {
+  let calls = 0, manualCheck = true;
+  const client = createProviderVideoSearch({ DOUYIN_PROVIDER_URL: 'http://localhost:9001' }, async url => {
+    if (String(url).endsWith('/login-status')) {
+      return Response.json({ browser_ready: true, state: manualCheck ? 'challenge' : 'unknown', manual_check: manualCheck });
+    }
     calls++;
     return Response.json(calls === 2 ? { status: 'failed', code: 'challenge' } : { status: 'success', results: [] });
   });
@@ -204,9 +313,31 @@ test('站内缓存到期后刷新，验证页短暂冷却，正常空结果可�
   await assert.rejects(client.search('douyin', '1'), /challenge/);
   await assert.rejects(client.search('douyin', '2'), /challenge/);
   assert.equal(calls, 2);
-  t.mock.timers.tick(90001);
+  manualCheck = false;
   await client.search('douyin', '2');
   assert.equal(calls, 3);
+});
+
+test('抖音验证状态不可用、需登录或仍在验证时维持冷却，过期后才允许普通请求', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  let calls = 0, state;
+  const client = createProviderVideoSearch({ DOUYIN_PROVIDER_URL: 'http://localhost:9001' }, async url => {
+    if (url.pathname === '/login-status') {
+      if (!state) throw Error('offline');
+      return Response.json({ browser_ready: true, manual_check: false, ...state });
+    }
+    calls++;
+    return Response.json(calls === 1 ? { status: 'failed', code: 'challenge' } : { status: 'success', results: [] });
+  });
+  await assert.rejects(client.search('douyin', '1'), /challenge/);
+  for (state of [null, {}, { state: 'login_required' }, { state: 'challenge' },
+    { state: 'unknown', browser_ready: false }, { state: 'unknown', manual_check: true }]) {
+    await assert.rejects(client.search('douyin', '2'), /challenge/);
+  }
+  assert.equal(calls, 1);
+  t.mock.timers.tick(90001);
+  await client.search('douyin', '2');
+  assert.equal(calls, 2);
 });
 
 test('按画面找片只准备模型指名的一条，抽帧后复用同一份抓取结果', async () => {
@@ -355,7 +486,8 @@ test('239375116 只在直接找片时放行三站，普通分享和别的群不�
   for (const [site, item] of Object.entries(sites)) {
     request = { ...task, preferredPlatform: site, strict: true };
     assert.equal((await service.handleMessage({ ...addressed, text: '去指定站找 ' + site })).mode, 'media');
-    assert.deepEqual(f.calls.splice(0), [site, item.url]);
+    assert.deepEqual(f.calls.splice(0), site === 'douyin'
+      ? ['web', 'web', site, item.url] : [site, item.url]);
   }
   request = { ...task, strict: true };
   const linked = await service.handleMessage({ ...addressed, text: '把这条视频发来 ' + video.url, media_share: true });

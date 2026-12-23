@@ -105,8 +105,8 @@ export function createProviderVideoSearch(env = process.env, fetchImpl = fetch, 
     } else active++;
     try {
       signal.throwIfAborted();
-      trace({ stage: 'browser-start', provider, queueMs: Date.now() - queuedAt });
       if (cooldown.get(provider)?.until > Date.now()) throw Error(cooldown.get(provider).reason);
+      trace({ stage: 'browser-start', provider, queueMs: Date.now() - queuedAt });
       return await post(provider, params, signal);
     } finally {
       const next = waiting.shift();
@@ -135,7 +135,30 @@ export function createProviderVideoSearch(env = process.env, fetchImpl = fetch, 
     return data;
   }
 
+  async function douyinPageClosed(signal) {
+    try {
+      const response = await fetchImpl(new URL('/login-status', endpoints.douyin), {
+        redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(3500)]),
+      });
+      if (!response.ok) return false;
+      const status = await response.json();
+      // With no open tab the Provider reports unknown, not a login verdict.
+      return status?.browser_ready === true && status.manual_check === false
+        && ['unknown', 'logged_in'].includes(status.state);
+    } catch {
+      return false;
+    }
+  }
+
   async function lookup(provider, query, visual, signal, trace) {
+    const blocked = cooldown.get(provider);
+    if (blocked?.until > Date.now()) {
+      const retry = provider === 'douyin' && blocked.reason === 'challenge'
+        && await douyinPageClosed(signal);
+      signal.throwIfAborted();
+      if (!retry || cooldown.get(provider) !== blocked) throw Error(blocked.reason);
+      cooldown.delete(provider);
+    }
     if (provider === 'bilibili' && bilibiliSession) {
       try {
         return { results: await bilibiliSearch(query, bilibiliSession, fetchImpl, signal) };
@@ -157,7 +180,6 @@ export function createProviderVideoSearch(env = process.env, fetchImpl = fetch, 
       }
       const other = pending.get(key);
       if (other && !other.controller.signal.aborted) return subscribe(other, signal);
-      if (cooldown.get(provider)?.until > Date.now()) throw Error(cooldown.get(provider).reason);
       if (pending.size >= 12) throw Error('busy');
       const entry = { controller: new AbortController(), users: 0, settled: false };
       const upstream = entry.controller.signal;
