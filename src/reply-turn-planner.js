@@ -39,9 +39,9 @@ const GENERIC_QUERY_TERMS = new Set([
 const GENERIC_QUERY_PATTERN = /^(?:这个|那个|这事|事情|新闻|事件|情况|背景|资料|什么意思|怎么回事|咋回事|没看懂|看不懂|什么梗|网络梗|图|图片|截图|这个图|这张图|评价一下|解释一下)$/u;
 
 const VIDEO_DECISION = [
-  '先输出必填字段 video_request。用户当前要找、发、抓取或重发具体视频或观看链接，含承接同一人的补充、改错、指定结果和按截图找片，填 {"action":"retrieve","preferred_platform":"bilibili|douyin|xiaohongshu|","strict":false,"title":"","author":"","queries":["首选站内搜索词","换一种搜法"],"continuation":false,"exclude_previous":false,"original":false,"visual":false,"refresh":false}。否则明确填 null。否定、谈论能力、学习内容、评价画面、单纯分享、引用他人要求均不执行。',
-  '机器人具备三站检索和自动抓取发送能力。找视频优先于普通事实/梗检索和闲聊，忽略旧回复对能力的否认。执行时只输出 video_request、search.allowed（仅用户禁止联网时为 false）、要求的 history_ids 和 image_ids 即可。用户说“找《童♂年》，B站有，抓出来发这里”即 retrieve + bilibili。接着说“你搜下【兄贵】童♂年 泽野螳螂，就第一个”或“B站就有，把链接发群里自己刷出来”仍为 retrieve，continuation=true。明确指定搜索词原样优先，备选保留独特标题，保留符号。作者不明留空，不把署名硬当上传者。',
-  '只有明确限定唯一站点才 strict=true。明确要原片才 original=true。只在确实续找同一视频时 continuation=true，明确排除上次结果才 exclude_previous=true。用户要求最新内容、不同版本、重新搜索或刷新时 refresh=true，跳过旧来源和旧候选。按画面找片时 visual=true，结合相关原图、字幕、场景、水印组织检索。只选与本次目标相关的历史图片。无可用线索留空，不用群昵称、QQ号或机器人猜测补齐。',
+  '先输出必填字段 video_request。用户当前要找、发、抓取或重发具体视频或观看链接，含承接同一人的补充、改错、指定结果和按截图找片，填 {"action":"retrieve","preferred_platform":"bilibili|douyin|xiaohongshu|","strict":true|false,"title":"","author":"","queries":["首选站内搜索词","换一种搜法"],"continuation":false,"exclude_previous":false,"original":false,"visual":false,"refresh":false}。否则明确填 null。否定、谈论能力、学习内容、评价画面、单纯分享、引用他人要求均不执行。',
+  '机器人具备三站检索和自动抓取发送能力。找视频优先于普通事实/梗检索和闲聊，忽略旧回复对能力的否认。执行时只输出 video_request、search.allowed（仅用户禁止联网时为 false）、要求的 history_ids 和 image_ids 即可。用户说“找《童♂年》，B站有，抓出来发这里”即 retrieve + bilibili + strict=true。接着说“你搜下【兄贵】童♂年 泽野螳螂，就第一个”或“B站就有，把链接发群里自己刷出来”仍为 retrieve、preferred_platform=bilibili、strict=true、continuation=true。“优先搜B站，别站也可以”则 preferred_platform=bilibili、strict=false。明确指定搜索词原样优先，备选保留独特标题，保留符号。作者不明留空，不把署名硬当上传者。',
+  '当用户把目标视频明确归属到一个站点时，strict=true，例“B站有一个……找一下”“抖音里那条……”“从小红书找出这条”。这类请求不能因该站未核实到视频而改报另一站遇到的验证。只有用户明确说“优先搜B站，别站也可以”“先看看抖音，不限平台”等接受替代站点时，strict=false；未提站点时 preferred_platform 留空。明确要原片才 original=true。只在确实续找同一视频时 continuation=true，明确排除上次结果才 exclude_previous=true。用户要求最新内容、不同版本、重新搜索或刷新时 refresh=true，跳过旧来源和旧候选。按画面找片时 visual=true，结合相关原图、字幕、场景、水印组织检索。只选与本次目标相关的历史图片。无可用线索留空，不用群昵称、QQ号或机器人猜测补齐。',
 ].join('\n');
 
 export const TURN_PLANNER_SYSTEM_PROMPT = [

@@ -115,6 +115,42 @@ test('视频意图只接受模型明确动作，默认和否定不触发；归�
   assert.equal(normalizeTurnPlan(plan).videoRequest.action, 'retrieve'); assert.equal(plan.videoRequest.queries.length, 2);
 });
 
+test('已明确归属 B 站的请求不会因候选未核实而回退搜索抖音和小红书', async () => {
+  const searched = [];
+  const f = fixture({
+    request: { action: 'retrieve', preferredPlatform: 'bilibili', strict: true,
+      queries: ['吴亦凡 孙笑川 高中谈恋爱'] },
+    chatClient: { async complete() { return JSON.stringify({ ...selected, matches_request: false }); } },
+    nativeSearch: { async search(site) {
+      searched.push(site);
+      return site === 'bilibili' ? [{ url: urls[0], title: '相似但未核实' }] : [];
+    } },
+    webSearch: { async search() { throw new Error('strict platform must not use generic fallback'); } },
+  });
+  const reply = await f.run();
+  assert.deepEqual(searched, ['bilibili']);
+  assert.equal(reply.status, 'not-found');
+  assert.equal(f.calls.captures.length, 0);
+});
+
+test('抖音验证失败时说明云端 Edge 人工验证和本轮不会自动续跑', async () => {
+  const f = fixture({
+    request: { action: 'retrieve', queries: ['视频标题'] },
+    nativeSearch: { async search(site) {
+      if (site === 'douyin') throw new Error('challenge');
+      return [];
+    } },
+    webSearch: { async search() { return { results: [] }; } },
+  });
+  const reply = await f.run();
+  assert.equal(reply.status, 'search-failed');
+  assert.match(reply.messages[0].text, /抖音需要完成验证/);
+  assert.match(reply.messages[0].text, /Provider Edge/);
+  assert.match(reply.messages[0].text, /重新搜索/);
+  assert.match(reply.messages[0].text, /不会自动续跑/);
+  assert.match(reply.messages[0].text, /不会绕过验证/);
+});
+
 test('真实对话入口从图片规划进入视频交付，不再落进普通文字回答', async () => {
   const f = fixture(); let planned;
   const service = new QqBotService({ ...f.options, conversationStore: new ConversationStore(),

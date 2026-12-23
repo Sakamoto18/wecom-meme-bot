@@ -458,6 +458,13 @@ async function retrieve({ request, questionEvidence, imageBlocks = [], history =
       const names = { bilibili: 'B站', douyin: '抖音', xiaohongshu: '小红书' };
       const reason = { challenge: '需要完成验证', login_required: '需要登录', timeout: '搜索超时', busy: '搜索繁忙' };
       const denied = [...accessFailures].map(([site, code]) => names[site] + reason[code]).join('，');
+      const challengeSites = [...accessFailures].filter(([, code]) => code === 'challenge');
+      if (challengeSites.length) {
+        const siteHelp = challengeSites.some(([site]) => site === 'douyin')
+          ? '请在云服务器桌面的 Provider Edge 窗口按抖音提示人工完成验证，再重新搜索；本轮不会自动续跑，也不会绕过验证。'
+          : '请在相应平台按提示人工完成验证，再重新搜索；本轮不会自动续跑，也不会绕过验证。';
+        return textReply('search-failed', denied + '，暂时没法确认视频来源。' + siteHelp);
+      }
       return textReply('search-failed', denied + '，暂时没法确认视频来源。');
     }
     if (failed) return textReply('search-failed', '这次有搜索渠道未能完成，暂时没法确认视频来源。');

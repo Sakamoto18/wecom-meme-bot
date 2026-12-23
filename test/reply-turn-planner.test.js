@@ -2,11 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ReplyTurnPlanner,
+  TURN_PLANNER_SYSTEM_PROMPT,
   buildTurnPlanPrompt,
   isConcretePlannerQuery,
   normalizeTurnPlan,
   parseTurnPlan,
 } from '../src/reply-turn-planner.js';
+
+test('explicit video source is restricted to that site unless the user accepts alternatives', () => {
+  assert.match(TURN_PLANNER_SYSTEM_PROMPT, /把目标视频明确归属到一个站点时，strict=true/);
+  assert.match(TURN_PLANNER_SYSTEM_PROMPT, /“B站有一个……找一下”/);
+  assert.match(TURN_PLANNER_SYSTEM_PROMPT, /“优先搜B站，别站也可以”/);
+});
 
 test('相同口语在不同日期有不同日历依据，规划不靠关键词触发', async () => {
   const contexts = [];
