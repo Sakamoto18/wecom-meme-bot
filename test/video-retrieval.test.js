@@ -125,12 +125,54 @@ test('已明确归属 B 站的请求不会因候选未核实而回退搜索抖�
       searched.push(site);
       return site === 'bilibili' ? [{ url: urls[0], title: '相似但未核实' }] : [];
     } },
-    webSearch: { async search() { throw new Error('strict platform must not use generic fallback'); } },
+    webSearch: { async search(query, options) {
+      assert.equal(query, '吴亦凡 孙笑川 高中谈恋爱');
+      assert.deepEqual(options.includeDomains, ['bilibili.com']);
+      return { results: [] };
+    } },
   });
   const reply = await f.run();
   assert.deepEqual(searched, ['bilibili']);
   assert.equal(reply.status, 'not-found');
   assert.equal(f.calls.captures.length, 0);
+});
+
+test('候选核对允许视频内歌词或正文与标题不同，并在 B 站候选未确认时继续查同站公开索引', async () => {
+  const searchOrder = [], evidence = [];
+  const f = fixture({
+    request: { action: 'retrieve', preferredPlatform: 'bilibili', strict: true,
+      queries: ['A路人 なぜは司马顔してる'] },
+    questionEvidence: { userText: 'A路人的なぜは司马顔してる' },
+    nativeSearch: { async search(site) {
+      searchOrder.push('native:' + site);
+      return [{ url: 'https://www.bilibili.com/video/BV1YJ411u7RT',
+        title: '日语版年少有为翻唱', author: '葉月墨' }, { url: urls[0], author: 'A路人', title: '另一首歌' }];
+    } },
+    webSearch: { async search(query, options) {
+      searchOrder.push('index');
+      assert.equal(query, 'A路人 なぜは司马顔してる');
+      assert.deepEqual(options.includeDomains, ['bilibili.com']);
+      return { results: [{ url: urls[1], title: '不在指定平台' }, {
+        url: 'https://www.bilibili.com/video/BV124411m7Ry/',
+        title: '年少有为魔改日语版', author: 'A路人',
+        description: '日语版的年少有为《ラースーゼンデニュウピー》，以“司馬顔”为主题',
+      }] };
+    } },
+    chatClient: { async complete(_, input, settings) {
+      const { candidates } = JSON.parse(input);
+      evidence.push({ candidates, prompt: settings.systemPrompt });
+      const match = candidates.find(c => c.author === 'A路人' && c.description.includes('司馬顔'));
+      return JSON.stringify(match ? { ...selected, id: match.id } : { ...selected, matches_request: false });
+    } },
+  });
+  const reply = await f.run();
+  assert.equal(evidence.length, 2);
+  assert.match(evidence[0].prompt, /候选标题不需要逐字包含用户描述/);
+  assert.deepEqual(evidence[1].candidates.map(c => c.provider), ['bilibili']);
+  assert.equal(f.calls.captures.length, 1);
+  assert.equal(reply.mode, 'media');
+  assert.deepEqual(searchOrder, ['native:bilibili', 'index']);
+  assert.equal(f.calls.captures[0].candidate.url, 'https://www.bilibili.com/video/BV124411m7Ry/');
 });
 
 test('抖音验证失败时说明云端 Edge 人工验证和本轮不会自动续跑', async () => {

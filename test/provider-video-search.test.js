@@ -40,7 +40,7 @@ test('首选平台允许一次换词，然后才查询其他站，三站均无�
     'douyin童♂年', 'xiaohongshu童♂年', 'web', 'web']);
   const g = setup({ request: { ...task, strict: true }, chatClient: { async complete() { return miss; } } });
   assert.equal((await g.run()).status, 'not-found');
-  assert.deepEqual(g.calls, ['bilibili' + exact, 'bilibili童♂年']);
+  assert.deepEqual(g.calls, ['bilibili' + exact, 'bilibili童♂年', 'web', 'web']);
 });
 
 test('未指定平台时三站并发，局部不可用不吞成功的小红书签名视频', async () => {
@@ -95,6 +95,66 @@ test('图搜保留多张原图和字幕，再比较封面和一次抽帧，模�
   });
   assert.equal((await f.run()).sourceUrl, video.url);
   assert.deepEqual(f.calls, [['bilibili', 'server-only'], video.url]);
+});
+
+test('纯文字描述画面时也会对照封面和提名候选的抽帧，无需用户截图', async () => {
+  const userText = '只记得一只橘猫领着游客穿过雪地，最后跳到民宿门口';
+  const f = setup({ request: { ...task, strict: true, visual: true, queries: ['雪地 橘猫 领路 民宿'] },
+    questionEvidence: { userText },
+    nativeSearch: {
+      async search(site, q, visual) {
+        f.calls.push([site, visual]);
+        return [{ ...video, title: '今天又出门了', cover: 'cover', sampleId: 'opaque' }];
+      },
+      async cover() { return 'thumbnail'; },
+      async sample(site, id) { f.calls.push([site, id]); return ['cat-at-door']; },
+    },
+    chatClient: { async complete(h, blocks) {
+      const data = JSON.parse(blocks[0].text);
+      assert.equal(data.questionEvidence.userText, userText);
+      assert.equal(blocks[2].image_url.url, 'thumbnail');
+      assert.equal(data.candidates[0].can_sample, blocks.length === 3);
+      return blocks.at(-1).image_url.url === 'cat-at-door' ? hit : '{"sample_id":"1"}';
+    } },
+  });
+  assert.equal((await f.run()).sourceUrl, video.url);
+  assert.deepEqual(f.calls, [['bilibili', true], ['bilibili', 'opaque'], video.url]);
+});
+
+test('同一 BV 的站内作者和索引台词合在一起核对，保留原链接，排除项两侧都生效', async () => {
+  const rounds = [];
+  const f = setup({ request: { ...task, strict: true, queries: ['冰箱里住着一列火车', '冰箱 火车'] },
+    questionEvidence: { userText: '找小明那条说冰箱里住着一列火车的视频' },
+    nativeSearch: { async search() { return [{ ...video, title: '厨房日记', author: '小明' }]; } },
+    webSearch: { async search() { return { results: [{ url: video.url + '/', title: '厨房日记',
+      description: '冰箱里住着一列火车' }] }; } },
+    chatClient: { async complete(_, input) {
+      const { candidates } = JSON.parse(input);
+      rounds.push(candidates);
+      return candidates[0].author === '小明' && candidates[0].indexEvidence?.description === '冰箱里住着一列火车' ? hit : miss;
+    } },
+  });
+  assert.equal((await f.run()).sourceUrl, video.url);
+  assert.deepEqual(rounds.map(rows => rows.length), [1, 1]);
+  assert.deepEqual(f.calls.splice(0), [video.url]);
+  f.opts.rejected = [watchKey(video.url)];
+  assert.equal((await f.run()).status, 'not-found');
+  assert.equal(rounds.length, 2);
+  assert.deepEqual(f.calls, []);
+});
+
+test('站内结果为空时仍从指定平台查找内容线索，禁用平台不能参与核对', async () => {
+  const domains = [];
+  const f = setup({ request: { ...task, strict: true, queries: ['我听见雨滴落在青青草地'] },
+    nativeSearch: { async search() { return []; } },
+    webSearch: { async search(q, options) {
+      domains.push(options.includeDomains);
+      return { results: [clip, video] };
+    } },
+  });
+  assert.equal((await f.run()).sourceUrl, video.url);
+  assert.deepEqual(domains, [['bilibili.com']]);
+  assert.deepEqual(f.calls, [video.url]);
 });
 
 test('被拒视频换参数仍排除，新任务不沿用旧站点和排除项', async () => {
@@ -368,10 +428,10 @@ test('搜索列表、非观看页、图文不进入选择，核对失败不发�
     { ...video, contentKind: 'gallery' },
   ]; } }, request: { ...task, strict: true } });
   assert.equal((await f.run()).status, 'not-found');
-  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.calls, ['web', 'web']);
   const bad = setup({ request: { ...task, strict: true }, chatClient: { async complete() { return 'invalid'; } } });
   assert.equal((await bad.run()).status, 'verification-failed');
-  assert.equal(bad.calls.length, 2);
+  assert.deepEqual(bad.calls, ['bilibili' + exact, 'bilibili童♂年', 'web', 'web']);
 });
 
 test('无平台片名先查三站，先到的精准命中无需等慢站，后到失败不触发站外', async () => {
