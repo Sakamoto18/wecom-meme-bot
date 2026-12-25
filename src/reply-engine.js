@@ -172,9 +172,17 @@ function buildMultimodalUserContent(modelInput, imageBlocks = [], videoBlocks = 
 export function removeInternalReplyMetadata(value) {
   return String(value ?? '')
     .replace(
-      /(^|\n)\s*(?:>\s*)?(?:[-*]\s*)?【机器人群聊回复记录】\s*(?=\n|$)/gu,
+      /(^|\n)\s*(?:>\s*)?(?:[-*]\s*)?【(?:机器人群聊回复记录|群聊机器人回复记录)】\s*(?=\n|$)/gu,
       '$1',
     )
+    .replace(
+      /(^|\n)\s*@[^\s\n，。！？!?：:]{1,60}\s*【(?:机器人群聊回复记录|群聊机器人回复记录)】\s*/gu,
+      '$1',
+    )
+    // The model may copy the same historical label after a mention or other
+    // text. Remove the label wherever it appears, while leaving surrounding
+    // user-visible text intact.
+    .replace(/【(?:机器人群聊回复记录|群聊机器人回复记录)】/gu, '')
     // The QQ-id line is part of the historical disambiguation envelope. Older
     // sanitization only matched “本轮回复对象：” and let this second line leak
     // into user-visible replies when the model copied the envelope.
@@ -2372,12 +2380,18 @@ async function generateConversationReplyDraft(options) {
     imageCultureMode,
     plannedAttack,
     speechAct: turnPlan?.speechAct || '',
+    correction: interactionContext?.isCorrectionOfPreviousReply === true
+      || turnPlan?.topicRelation === 'correction'
+      || turnPlan?.speechAct === 'correction_with_banter',
     retrievalRequested: factSearchAttempted || cultureSearchAttempted,
   };
   const personaDemonstration = !attackStyle
     && turnPlan?.personaDemonstration === true;
   const dialogueReviewContext = {
     interactionContext, currentQuestion, recordSummary, history, familyBanterAllowed,
+    correction: interactionContext?.isCorrectionOfPreviousReply === true
+      || turnPlan?.topicRelation === 'correction'
+      || turnPlan?.speechAct === 'correction_with_banter',
     // Repeating the previous answer is only a hard failure when the user is
     // correcting the bot. Otherwise short acknowledgements and peer-bot turns
     // could trigger an unnecessary second model call.
@@ -2687,6 +2701,7 @@ async function generateConversationReplyDraft(options) {
               cultureReviewRequired,
               cultureGroundingRequired,
               cultureEvidenceAvailable: Boolean(cultureCardUsed || cultureSearchResult.context || memeKnowledgeEntry),
+              correction: dialogueReviewContext.correction,
               shortDefinitionQuestion,
               styleSignals,
               shortChat,

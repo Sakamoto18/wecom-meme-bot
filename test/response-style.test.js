@@ -610,6 +610,30 @@ test('正常事实回答和内容吐槽直接通过，不因缺少骂人词而�
   assert.ok(reviewNormalReply('能记住，你🐎的族谱我都刻盘里了。').issues.includes('family-attack-in-normal-mode'));
 });
 
+test('事实纠正保留角色化接法，拦截模板式承认', () => {
+  const options = {
+    correction: true,
+    interactionContext: { isCorrectionOfPreviousReply: true },
+  };
+  for (const answer of [
+    '行，你说是就是。远古鱼龙是游戏里的精灵，别把这当事实。',
+    '我认了，这俩不是一回事。',
+    '经核实，远古鱼龙是游戏里的精灵。',
+  ]) {
+    assert.ok(reviewNormalReply(answer, { ...options, hardOnly: true })
+      .issues.includes('correction-meta-language'), answer);
+  }
+  assert.deepEqual(
+    reviewNormalReply('这俩不是一回事，远古鱼龙是游戏里的精灵，别硬给龙图人格续设定。', options),
+    { valid: true, issues: [] },
+  );
+  assert.match(buildNormalReplyStablePrompt(options), /事实纠正的角色化接法/);
+  assert.match(
+    buildNormalReplyRetryPrompt('远古鱼龙是龙图人格吗', '行，你说是就是。', ['correction-meta-language'], options),
+    /不是认错流程/,
+  );
+});
+
 test('普通群聊硬复核保留事实边界，同时继续拦截高置信 AI 腔', () => {
   const styleVariants = [
     '您好，这个方案目前可以落地，但上线前记得先备份数据。',
@@ -639,6 +663,8 @@ test('普通群聊硬复核保留事实边界，同时继续拦截高置信 AI �
   );
 
   assert.ok(reviewNormalReply('成员-abcdef 说这个方案能上。', { hardOnly: true })
+    .issues.includes('internal-metadata-leak'));
+  assert.ok(reviewNormalReply('@无夕日 【群聊机器人回复记录】', { hardOnly: true })
     .issues.includes('internal-metadata-leak'));
   assert.ok(reviewNormalReply('最早出自 2024 年某个 B 站视频。', { hardOnly: true })
     .issues.includes('unsupported-provenance'));

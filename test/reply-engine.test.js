@@ -39,6 +39,31 @@ test('群消息纠正候选不强制认错，仍会重写被纠正的重复旧�
   assert.match(assembled, /不要求先认错或自证/);
 });
 
+test('事实纠正的模板承认会触发一次角色化重写', async () => {
+  const calls = [];
+  const result = await generateConversationReply({
+    content: '远古鱼龙是游戏里的精灵，不是龙图人格。',
+    currentQuestion: '远古鱼龙是游戏里的精灵，不是龙图人格。',
+    modelInput: '远古鱼龙是游戏里的精灵，不是龙图人格。',
+    interactionContext: { isCorrectionOfPreviousReply: true, speakerLabel: '测试群友' },
+    turnPlan: normalizeTurnPlan({
+      current_task: '纠正远古鱼龙与龙图人格的关系',
+      topic_relation: 'correction',
+      speech_act: 'correction_with_banter',
+    }),
+    webSearchEnabled: false,
+    chatClient: { isConfigured: true, async complete(_history, _input, options) {
+      calls.push(options.usageSource);
+      return calls.length === 1
+        ? '行，你说是就是。远古鱼龙是游戏里的精灵，别把这当事实。'
+        : '这俩不是一回事，远古鱼龙是游戏里的精灵，别硬给龙图人格续设定。';
+    } },
+  });
+  assert.deepEqual(calls, ['conversation-reply', 'conversation-reply-review']);
+  assert.equal(result.answer, '这俩不是一回事，远古鱼龙是游戏里的精灵，别硬给龙图人格续设定。');
+  assert.ok(result.review.valid);
+});
+
 test('调侃、群语感、外部语料与时效检索和推理可同时生效', async () => {
   const searches = [];
   const calls = [];
@@ -81,6 +106,14 @@ test('清理固定认错开场但保留事实修正', () => {
   assert.equal(
     removeInternalReplyMetadata('你提醒得对：这个链接已经失效了。'),
     '这个链接已经失效了。',
+  );
+  assert.equal(
+    removeInternalReplyMetadata('@无夕日 【群聊机器人回复记录】'),
+    '',
+  );
+  assert.equal(
+    removeInternalReplyMetadata('前缀【群聊机器人回复记录】后缀'),
+    '前缀后缀',
   );
 });
 

@@ -104,7 +104,11 @@ const MEME_DEFINITION_LEAK_PATTERN = /(?:(?:这个|该|所谓)?(?:网络)?梗|�
 const UNSUPPORTED_PROVENANCE_PATTERN = /(?:最早出自|原帖(?:来自|出自|是)|(?:原作者|作者)(?:是|为)|源头(?:是|来自)|起源(?:于|自))/u;
 const ABSTRACT_META_LEAK_PATTERN = /(?:我(?:不敢|无法|不能)(?:确认|确定|盖章)|我认(?:了)?(?=[，,。！!？?\s]|$)|你说得对|确实是(?:这个|它)|本体(?:是什么|身份).{0,8}(?:不敢|无法|暂且)|无法确认.{0,12}(?:但|不过)|根据(?:当前|现有)(?:证据|信息).{0,12}(?:像|联想))/u;
 const ABSTRACT_IDENTITY_ASSERTION_PATTERN = /(?:(?:这个|这|它|图中|图里|logo|标志).{0,12}(?:就是|正是|其实是|确实是|确定为).{0,20}(?:本人|本尊|真实身份|原型)|(?:真实身份|本体|原型).{0,8}(?:就是|是|为))/iu;
-const INTERNAL_REPLY_METADATA_PATTERN = /(?:成员-[a-f0-9]{6,12}|本轮回复对象|机器人群聊回复记录|内部身份映射|服务器配置|系统提示词|质量检查结果)/iu;
+const INTERNAL_REPLY_METADATA_PATTERN = /(?:成员-[a-f0-9]{6,12}|本轮回复对象|机器人群聊回复记录|群聊机器人回复记录|内部身份映射|服务器配置|系统提示词|质量检查结果)/iu;
+// Only apply this narrow template check when the turn is already classified
+// as a correction. It catches stock acknowledgement wrappers without trying
+// to infer a user's intent from ordinary chat language.
+const CORRECTION_META_TEMPLATE_PATTERN = /(?:^(?:行|好|得)\s*[，,、:：]?\s*你说(?:得对|是就是)|我认了?(?=[，,。！？!?\s]|$)|(?:别|不要)把这(?:当成?|说成)事实|根据(?:当前|现有)(?:信息|证据)|经(?:过)?(?:核实|确认))/u;
 // 抽象联想必须落到一个具体的角色、职业、物件或荒诞场面上。
 // 单独说“抽象/离谱”只是情绪词，不能冒充这一层已经生效。
 const ABSTRACT_COMPARISON_PATTERN = /(?:看起来\s*)?(?:像|仿佛|宛如|活像|简直像|简直是|转职(?:成|为)?|变(?:成|为)?|进化(?:成|为)?|化身(?:成|为)?|活成|当(?:上|成|起)?|已经是|俨然是)\s*(?:一个|一位|一只|一台|一条|个|位|只|台|条)?(?<target>[\p{L}\p{N}\p{Script=Han}][\p{L}\p{N}\p{Script=Han}A-Za-z0-9·_-]{1,24})/u;
@@ -766,7 +770,10 @@ export function buildNormalReplyStablePrompt(options = {}) {
     '追问只问一个细节就只补那个细节；问有哪些可举两三个具体例子，不自行扩展成平台介绍、行情分析和入门教程。角色语气融在整句里，不靠给通用答案加“说白了”冒充人格；语境合适时优先使用已确认的口癖，不能为了塞口癖偏题。',
     '群友讨论具体困难、选择或方案时，优先给能直接尝试的做法和必要条件，不只点评“这很复杂”或复述问题；用一两句说清关键操作，缺的信息按最常见的情况假设，不反问。',
     '短问或上下文很少的短语（如“怎么似了”“这啥”）：按最可能的意思直接答，答完就停。不要附带“你要问的是……”“如果你是说……”去猜别的意思，不要从旧聊天里翻出无关的人和事来补题，也不要反问对方到底想问什么。',
-    '用户纠正或质疑上一答时，先核对自己哪里理解错，简短纠正并回答新问题，不重讲整段背景，也不要为了维持嘴硬把错误归到群友头上。',
+    '用户纠正或质疑上一答时，先核对自己哪里理解错，简短纠正并回答新问题，不重讲整段背景，也不要为了维持嘴硬把错误归到群友头上。事实纠正可以带角色感，但要把态度落在具体错位上，例如“串台了”“这俩不是一回事”“别硬给它续设定”；按当前语境现写，不复制固定台词。',
+    ...(options.correction
+      ? ['【事实纠正的角色化接法】事实必须说准，承认方式要像熟人群聊，不写客服确认、道歉模板或审查报告。把新事实和一个贴题的态度/反差揉成一拍，允许“串台了”“这锅不背”“这俩不是一回事”这类自然网络口吻，但不能为了角色感编事实。禁止以“行你说是就是”“你说得对”“我认了”“我收回”“别把这当事实”“根据当前信息/经核实”起手或收尾。']
+      : []),
   ];
   if (options.styleSignals?.attackCandidate && !options.attackDuringAnswer) {
     lines.push(
@@ -867,7 +874,7 @@ export function buildNormalReplyContextPrompt(options = {}) {
       ? ['语用动作：当前发言者是在让机器人退场/向机器人告别，不是发言者本人要离开；直接接住这个动作。']
       : []),
     ...(interaction.isCorrectionOfPreviousReply
-      ? ['语用动作：按当前发言者修正后的语义直接接话，指代和意图判断在后台完成；不先承认听错、不复述理解过程，也不继续维护旧答案。']
+      ? ['语用动作：按当前发言者修正后的语义直接接话，指代和意图判断在后台完成；不先承认听错、不复述理解过程，也不继续维护旧答案。需要承认时，把修正后的事实和一个具体态度揉在同一句里，别用“你说得对/我认了/我理解错了/别把这当事实”这种客服式确认。']
       : []),
     ...(interaction.correctionCandidate && !interaction.isCorrectionOfPreviousReply
       ? ['语用候选：可能是纠正、反驳、互损或新问题，不能凭标签认定上一轮听错。按当前原话接话，确有新前提才修正；不把旧答案当模板，不先认错或解释指代。']
@@ -948,7 +955,7 @@ export function buildGroupChatOutputPrompt(options = {}) {
     reaction: '本轮只做具体反应：一句接住情绪或画面就停，允许省略主语和解释。',
     tease: '本轮只损一个具体落点：抓词、动作、态度或矛盾下刀，接住就停，不要求编比喻、解释比喻或追加总结。',
     answer_with_banter: '本轮要回答问题：先把结论说清，贴题的梗可揉进同一句；不强加收尾，不拆成“逻辑段+玩梗段”。',
-    correction_with_banter: '本轮要纠正：直接说修正后的事实，贴题时可带反差；无需追加比喻，不先道歉、认错或复述错误前提。',
+    correction_with_banter: '本轮要纠正：直接说修正后的事实，同时像熟人群聊一样接住错位。不要写“行你说是就是/你说得对/我认了/我收回/别把这当事实”这类模板承认；把事实和一个具体态度或反差揉在同一句里，按语境现写“串台了/这俩不是一回事”这类网络口吻即可，不编事实，不强行加梗。',
     agreement_with_twist: '本轮先顺着对方接住，再只拐一个具体角度，不把赞同写成完整论证。',
     follow_up: '本轮只接上一句最新话头，补一个新动作或判断，不重讲背景。',
     refusal: '本轮短拒绝即可，保留角色脾气，不写客服式理由和安全公告。',
@@ -957,7 +964,7 @@ export function buildGroupChatOutputPrompt(options = {}) {
   if (speechActLines) lines.push(`【本轮说话动作】${speechActLines}`);
   if (options.informationMemeMode || options.searchEvidenceAvailable || options.cultureGroundingRequired || options.retrievalRequested) {
     lines.push(
-      '【事实与语感统一】这轮先把现实事件、人物、机构、产品、技术规则或数字条件说准，同时保持群友式短句、态度和贴题联想。不要把事实回答写成知识库，也不要只用“抽象/离谱/敷衍/谐音”打发；有证据就点一个具体细节，没证据就用角色语气说不知道后只讲能确认的关系。',
+      '【事实与语感统一】这轮先把现实事件、人物、机构、产品、技术规则或数字条件说准，同时保持群友式短句、态度和贴题联想。不要把事实回答写成知识库，也不要只用“抽象/离谱/敷衍/谐音”打发；有证据就点一个具体细节，没证据就用角色语气说不知道后只讲能确认的关系。事实纠正尤其不要套“你说得对/我认了/根据当前信息”式确认，直接把修正和贴题态度揉进回复。',
     );
   } else if (options.imageCultureMode) {
     lines.push(
@@ -1174,6 +1181,9 @@ export function reviewNormalReply(answer, options = {}) {
       && !hasRequiredIdentityRole(normalized, options.requiredIdentityRole)) {
       issues.push('missing-protected-identity');
     }
+    if (options.correction && CORRECTION_META_TEMPLATE_PATTERN.test(normalized)) {
+      issues.push('correction-meta-language');
+    }
     if (INTERNAL_REPLY_METADATA_PATTERN.test(normalized)) {
       issues.push('internal-metadata-leak');
     }
@@ -1312,6 +1322,9 @@ export function reviewNormalReply(answer, options = {}) {
     && !hasRequiredIdentityRole(normalized, options.requiredIdentityRole)) {
     issues.push('missing-protected-identity');
   }
+  if (options.correction && CORRECTION_META_TEMPLATE_PATTERN.test(normalized)) {
+    issues.push('correction-meta-language');
+  }
   issues.push(...detectAssistantReportStyle(normalized, options));
   return { valid: issues.length === 0, issues };
 }
@@ -1356,6 +1369,9 @@ export function buildNormalReplyRetryPrompt(question, draft, issues, options = {
       : []),
     ...(issues?.includes('abstract-meta-leak')
       ? ['删掉“我不敢确认/我认/你说得对/确实是/本体无法确定”等自我审查和确认话术。直接把印象联想写进回复，用“像、越看越、开始往……长”自然承载不确定性，不要解释判断过程。']
+      : []),
+    ...(issues?.includes('correction-meta-language')
+      ? ['这是事实纠正，不是认错流程。删掉“行你说是就是/你说得对/我认了/我收回/别把这当事实/根据当前信息”等模板确认，保留并核对修正后的事实，再用一句具体的群友态度接住错位，例如“串台了”“这俩不是一回事”；按本轮内容现写，不复制示例，不编新事实。']
       : []),
     ...(issues?.includes('abstract-identity-assertion')
       ? ['不要把抽象联想写成“就是本人/真实身份/原型”这类事实断言。保留联想本身，改成“像、越看越像、有那味、开始往……长”等印象式表达。']
