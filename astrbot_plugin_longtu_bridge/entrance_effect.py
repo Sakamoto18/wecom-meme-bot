@@ -1,4 +1,4 @@
-"""Opt-in OneBot greetings after a continuous period without a group message."""
+"""Welcome a member on first speech and after subsequent periods of silence."""
 import asyncio
 import base64
 from io import BytesIO
@@ -17,7 +17,7 @@ from .reply_activity import track_reply
 COMMANDS = {'/进场添加', '/进场文案', '/进场冷却', '/进场换图', '/进场删除', '/进场列表', '/进场预览'}
 USAGE = (
     '超管私聊 · 进场特效\n'
-    '/进场添加 群号 QQ号 30m 欢迎词（同条附 GIF，覆盖会重新计时）\n'
+    '/进场添加 群号 QQ号 30m 欢迎词（同条附 GIF，首次发言立即欢迎，覆盖会重新计时）\n'
     '/进场文案 群号 QQ号 新欢迎词\n'
     '/进场冷却 群号 QQ号 30m\n'
     '/进场换图 群号 QQ号（同条附 GIF）\n'
@@ -109,8 +109,14 @@ class Entrances:
         validate_gif(gif)
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO rules VALUES (?,?,?,?,?)', (*key, seconds, caption, gif))
-            self.db.execute('INSERT OR REPLACE INTO activity VALUES (?,?,?,?)', (*key, int(now), ''))
+            # Empty last_id means the member has never spoken since enrollment.
+            # A full overwrite restarts the timer without granting another first greeting.
+            self.db.execute('INSERT INTO activity (gid,uid,last_at,last_id) VALUES (?,?,?,?) '
+                            'ON CONFLICT(gid,uid) DO UPDATE SET last_at=excluded.last_at',
+                            (*key, int(now), ''))
+            last_id, = self.db.execute('SELECT last_id FROM activity WHERE gid=? AND uid=?', key).fetchone()
         self.targets.add(key)
+        return not last_id
 
     def remove(self, key):
         with self.db:
@@ -129,12 +135,20 @@ class Entrances:
             self.db.execute('BEGIN IMMEDIATE')
             row = self.db.execute('SELECT last_at,last_id,seconds FROM activity JOIN rules USING(gid,uid) '
                                   'WHERE gid=? AND uid=?', key).fetchone()
-            if not row or timestamp <= row[0] or row[1] == message_id:
+            if not row:
+                return None
+            last_at, last_id, seconds = row
+            first = not last_id
+            # QQ times have second precision. A real first message can have the
+            # same timestamp as enrollment. History must not consume that first.
+            if timestamp < last_at or (not first and (timestamp == last_at or last_id == message_id)):
+                return None
+            fresh = now - timestamp <= 60
+            if first and not fresh:
                 return None
             self.db.execute('UPDATE activity SET last_at=?,last_id=? WHERE gid=? AND uid=?',
                             (timestamp, message_id, *key))
-            # Delayed backlog updates the clock but must not cause a stale greeting.
-            if timestamp - row[0] >= row[2] and now - timestamp <= 60:
+            if fresh and (first or timestamp - last_at >= seconds):
                 return self.content(key)
         return None
 
@@ -169,11 +183,11 @@ class Entrances:
         self.db.close()
 
     async def handle(self, bridge, event, text, logger):
-        try:
-            self.observe(bridge, event, logger)
-        except Exception as error:
-            logger.warning(f'进场计时失败，继续处理聊天：{type(error).__name__}')
         if not text or text.split(maxsplit=1)[0] not in COMMANDS:
+            try:
+                self.observe(bridge, event, logger)
+            except Exception as error:
+                logger.warning(f'进场计时失败，继续处理聊天：{type(error).__name__}')
             return False
         try:
             if event.is_private_chat() and str(event.get_sender_id()) != str(event.get_self_id()):
@@ -254,8 +268,9 @@ class Entrances:
             seconds = interval_seconds(args[0])
             validate_caption(args[1])
             data = await attached_gif(bridge, event)
-            self.configure(key, seconds, args[1], data, time.time())
-            return f'已设置群 {group} 中 QQ {user} 的进场特效。连续沉默 {seconds // 60} 分钟后首次发言触发。'
+            first_pending = self.configure(key, seconds, args[1], data, time.time())
+            timing = '首次发言立即欢迎，之后' if first_pending else '已重新计时，'
+            return f'已设置群 {group} 中 QQ {user} 的进场特效。{timing}连续沉默 {seconds // 60} 分钟后再发言触发。'
         if command in ('/进场文案', '/进场冷却', '/进场换图'):
             if not self.db.execute('SELECT 1 FROM rules WHERE gid=? AND uid=?', key).fetchone():
                 return '未找到这条进场特效，请先用 /进场添加 设置。'

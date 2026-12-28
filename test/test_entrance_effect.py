@@ -54,6 +54,7 @@ class EntranceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_every_message_restarts_window_and_exact_boundary_is_inclusive(self):
         last = self.t - 1800
+        self.assertEqual(self.store.record(PAIR, last, 'first', last), (CAPTION, self.gif))
         for i, gap in enumerate([1740, 60, 1740, 1799, 10, 1, 1799]):
             last += gap
             self.assertIsNone(self.store.record(PAIR, last, str(i), last))
@@ -164,8 +165,12 @@ class EntranceTests(unittest.IsolatedAsyncioTestCase):
             self.event.message_obj.raw_message['time'] -= 1
             self.assertTrue(await self.store.handle(self.bridge, self.event, cmd, self.logger))
             self.assertIn(PAIR, self.store.targets)
+            self.assertFalse(self.store.tasks)
             self.bridge._send_onebot_segments.assert_not_awaited()
             self.assertFalse(await self.store.handle(self.bridge, self.event, '看看 ' + cmd, self.logger))
+            await asyncio.gather(*self.store.tasks)
+            self.bridge._send_onebot_segments.assert_awaited_once()
+            self.bridge._send_onebot_segments.reset_mock()
             self.event.is_private_chat = lambda: True
             self.assertTrue(await self.store.handle(self.bridge, self.event, cmd, self.logger))
             self.assertNotIn(PAIR, self.store.targets)
@@ -298,3 +303,50 @@ class EntranceTests(unittest.IsolatedAsyncioTestCase):
             result = await self.store.manage(self.bridge, self.event, '/进场列表')
         self.assertIn('/进场预览 10001 20002', result)
         self.bridge._send_onebot_segments.assert_awaited_once()
+
+    async def test_new_private_rule_welcomes_immediately_then_requires_rolling_silence(self):
+        self.store.remove(PAIR)
+        with patch('astrbot_plugin_longtu_bridge.entrance_effect.time.time', return_value=self.t):
+            reply = await self.private_command('/进场添加 10001 20002 30m 欢迎 {at}')
+        self.assertIn('首次发言立即', reply)
+        self.assertIn('30 分钟', reply)
+        self.assertIsNone(self.store.record(PAIR, self.t - 1, 'older', self.t))
+        self.assertEqual(self.store.record(PAIR, self.t, 'first', self.t), ('欢迎 {at}', self.gif))
+        for gap, mid in [(0, 'first'), (0, 'burst'), (1740, 'second'), (1800, 'third'), (3599, 'fourth')]:
+            self.assertIsNone(self.store.record(PAIR, self.t + gap, mid, self.t + gap))
+        self.assertIsNotNone(self.store.record(PAIR, self.t + 5399, 'fifth', self.t + 5399))
+
+    async def test_pending_first_survives_restart_edit_and_delayed_history(self):
+        self.store.remove(PAIR)
+        self.store.configure(PAIR, 1800, CAPTION, self.gif, self.t)
+        await self.private_command('/进场文案 10001 20002 新欢迎词')
+        await self.private_command('/进场冷却 10001 20002 3h')
+        await self.store.close()
+        self.store = Entrances(self.path)
+        self.assertIsNone(self.store.record(PAIR, self.t + 1, 'late', self.t + 80))
+        self.assertIsNone(self.store.record(PAIR, self.t + 81, '', self.t + 81))
+        self.assertEqual(self.store.record(PAIR, self.t + 82, 'live', self.t + 82), ('新欢迎词', self.gif))
+        await self.store.close()
+        self.store = Entrances(self.path)
+        self.assertIsNone(self.store.record(PAIR, self.t + 83, 'next', self.t + 83))
+
+    async def test_overwrite_does_not_rearm_first_but_delete_and_readd_does(self):
+        self.assertIsNotNone(self.store.record(PAIR, self.t, 'first', self.t))
+        with patch('astrbot_plugin_longtu_bridge.entrance_effect.time.time', return_value=self.t + 120):
+            result = await self.private_command('/进场添加 10001 20002 30m 新欢迎词')
+        self.assertNotIn('首次发言立即', result)
+        self.assertIsNone(self.store.record(PAIR, self.t + 1800, 'still-cooling', self.t + 1800))
+        self.store.remove(PAIR)
+        self.store.configure(PAIR, 1800, CAPTION, self.gif, self.t + 1801)
+        self.assertIsNotNone(self.store.record(PAIR, self.t + 1802, 'again', self.t + 1802))
+
+    async def test_pending_first_is_unique_across_connections_and_scoped_to_pair(self):
+        other = ('99999', PAIR[1])
+        self.store.configure(other, 3600, '另一个群', self.gif, self.t)
+        second = Entrances(self.path)
+        try:
+            self.assertIsNotNone(second.record(PAIR, self.t - 1799, 'one', self.t - 1799))
+            self.assertIsNone(self.store.record(PAIR, self.t - 1798, 'two', self.t - 1798))
+            self.assertEqual(self.store.record(other, self.t + 1, 'other', self.t + 1), ('另一个群', self.gif))
+        finally:
+            await second.close()

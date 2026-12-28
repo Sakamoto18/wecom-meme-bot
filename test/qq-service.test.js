@@ -209,6 +209,7 @@ test('/指令只对超管返回完整斜杠指令清单', async () => {
   for (const command of ['添加', '文案', '冷却', '换图', '预览', '列表', '删除']) {
     assert.ok(allowed.messages[0].text.includes(`/进场${command} `));
   }
+  assert.match(allowed.messages[0].text, /进场添加.*首次发言立即.*覆盖/);
   assert.match(allowed.messages[0].text, /进场文案.*私聊.*\{at\}/);
   assert.match(allowed.messages[0].text, /进场冷却.*上次发言/);
   assert.match(allowed.messages[0].text, /进场列表.*私聊.*原 GIF.*第2页/);

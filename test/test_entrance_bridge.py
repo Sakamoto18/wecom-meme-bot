@@ -22,7 +22,7 @@ class EntranceBridgeTests(unittest.IsolatedAsyncioTestCase):
                 bridge = create_bridge(mode)
                 bridge.entrances = Entrances(Path(tmp) / 'db')
                 now = int(time.time())
-                bridge.entrances.configure(PAIR, 1800, CAPTION, picture(), now - 1800)
+                bridge.entrances.configure(PAIR, 1800, CAPTION, picture(), now)
                 started, release = asyncio.Event(), asyncio.Event()
 
                 async def send(*args, **kwargs):
