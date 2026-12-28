@@ -90,8 +90,19 @@ class EntranceBridgeTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(call.args, ('send_private_msg',))
                         self.assertEqual(call.kwargs['user_id'], 44444)
                         self.assertIn('已更新', call.kwargs['message'][0]['data']['text'])
-                    self.assertEqual(event.bot.call_action.await_count, 3)
-                    self.assertEqual(event.stop_event.call_count, 3)
+                    event.message_str = '进场列表'
+                    event.message_obj.raw_message['message'] = [{'type': 'text', 'data': {'text': '/进场列表'}}]
+                    self.assertEqual([v async for v in bridge.on_qq_message(event)], [])
+                    call = event.bot.call_action.call_args
+                    self.assertEqual(call.args, ('send_private_msg',))
+                    self.assertEqual(call.kwargs['user_id'], 44444)
+                    parts = call.kwargs['message']
+                    self.assertEqual([p['type'] for p in parts], ['text', 'image'])
+                    self.assertIn('群 10001 · QQ 20002 · 15 分钟', parts[0]['data']['text'])
+                    self.assertIn('欢迎 {at} 归来！', parts[0]['data']['text'])
+                    self.assertEqual(base64.b64decode(parts[1]['data']['file'][9:]), replacement)
+                    self.assertEqual(event.bot.call_action.await_count, 4)
+                    self.assertEqual(event.stop_event.call_count, 4)
                     bridge._request_backend.assert_not_awaited()
                     bridge._image_base64s.assert_awaited_once()
                     self.assertEqual(bridge.entrances.record(PAIR, now + 300, 'next', now + 300),

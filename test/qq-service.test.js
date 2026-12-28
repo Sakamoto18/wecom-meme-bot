@@ -211,6 +211,7 @@ test('/指令只对超管返回完整斜杠指令清单', async () => {
   }
   assert.match(allowed.messages[0].text, /进场文案.*私聊.*\{at\}/);
   assert.match(allowed.messages[0].text, /进场冷却.*上次发言/);
+  assert.match(allowed.messages[0].text, /进场列表.*私聊.*原 GIF.*第2页/);
   assert.match(allowed.messages[0].text, /进场换图.*同条附.*GIF/);
   assert.match(allowed.messages[0].text, /\/crazy-thursday-add/);
   assert.match(allowed.messages[0].text, /未列出的 \/ 开头内容会被静默拦截/);

@@ -125,7 +125,8 @@ class EntranceTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, LONGTU_QQ_ADMIN_USERS='999, 20002'):
             self.assertIn('未开启', await run(cmd.replace('10001', '10002')))
             self.assertIn('30 分钟', await run(cmd))
-            self.assertIn('30003', await run('/进场列表 10001'))
+            self.assertEqual(await run('/进场列表 10001'), '')
+            self.assertIn('30003', self.bridge._send_onebot_segments.call_args.args[1][0]['data']['text'])
             self.assertIn('360 分钟', await run(cmd.replace('30m', '6h')))
             self.assertEqual(await run('/进场预览 10001 30003'), '')
             parts = self.bridge._send_onebot_segments.call_args.args[1]
@@ -255,3 +256,45 @@ class EntranceTests(unittest.IsolatedAsyncioTestCase):
         self.bridge._image_base64s.side_effect = download
         self.assertIn('已删除', await self.private_command('/进场换图 10001 20002'))
         self.assertIsNone(self.snapshot())
+
+    async def test_list_shows_matching_originals_in_private_without_real_mentions_or_writes(self):
+        before = self.snapshot()
+        other = picture(color='green')
+        self.store.configure(('10002', '30003'), 600, '欢迎 {at}', other, self.t)
+        self.event.is_private_chat = lambda: True
+        self.event.stop_event = Mock()
+        with patch.dict(os.environ, LONGTU_QQ_ADMIN_USERS=PAIR[1]):
+            await self.store.handle(self.bridge, self.event, '/进场列表', self.logger)
+        calls = self.bridge._send_onebot_segments.call_args_list
+        self.assertEqual(len(calls), 2)
+        for call, label, data in zip(calls, ['群 10001 · QQ 20002 · 30 分钟\n' + CAPTION,
+                                              '群 10002 · QQ 30003 · 10 分钟\n欢迎 {at}'], [self.gif, other]):
+            event, msg = call.args
+            self.assertTrue(event.is_private_chat())
+            self.assertEqual([p['type'] for p in msg], ['text', 'image'])
+            self.assertEqual(msg[0]['data']['text'], label + '\n')
+            self.assertEqual(base64.b64decode(msg[1]['data']['file'].split('://')[1]), data)
+        self.assertIn('30003', await self.private_command('/进场列表 10002'))
+        self.assertIn('没有进场', await self.private_command('/进场列表 88888'))
+        self.assertIn('只有超级管理员', await self.private_command('/进场列表', admin=False))
+        self.assertEqual(self.snapshot(), before)
+
+    async def test_list_pages_and_filtered_next_command(self):
+        for i in range(6):
+            self.store.configure(('10002', str(30000 + i)), 600, str(i), self.gif, self.t)
+        self.event.is_private_chat = lambda: True
+        with patch.dict(os.environ, LONGTU_QQ_ADMIN_USERS=PAIR[1]):
+            self.assertIn('/进场列表 10002 第2页', await self.store.manage(
+                self.bridge, self.event, '/进场列表 10002'))
+            self.assertEqual(self.bridge._send_onebot_segments.await_count, 5)
+            self.assertIn('30005', await self.private_command('/进场列表 10002 第2页'))
+            self.assertIn('这一页没有', await self.private_command('/进场列表 第3页'))
+            self.assertIn('超管私聊', await self.private_command('/进场列表 第0页'))
+
+    async def test_list_unconfirmed_image_offers_preview_without_resending(self):
+        self.event.is_private_chat = lambda: True
+        self.bridge._send_onebot_segments.side_effect = asyncio.TimeoutError()
+        with patch.dict(os.environ, LONGTU_QQ_ADMIN_USERS=PAIR[1]):
+            result = await self.store.manage(self.bridge, self.event, '/进场列表')
+        self.assertIn('/进场预览 10001 20002', result)
+        self.bridge._send_onebot_segments.assert_awaited_once()

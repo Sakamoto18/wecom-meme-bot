@@ -21,10 +21,11 @@ USAGE = (
     '/进场文案 群号 QQ号 新欢迎词\n'
     '/进场冷却 群号 QQ号 30m\n'
     '/进场换图 群号 QQ号（同条附 GIF）\n'
-    '/进场列表 [群号]\n/进场预览 群号 QQ号\n/进场删除 群号 QQ号\n'
+    '/进场列表 [群号] [第N页]（含动图）\n/进场预览 群号 QQ号\n/进场删除 群号 QQ号\n'
     '单项修改保留上次发言时间。欢迎词中可用一次 {at} 指定艾特位置。'
 )
 MAX_GIF = 10 * 1024 * 1024
+LIST_PAGE_SIZE = 5
 
 
 def interval_seconds(text):
@@ -65,10 +66,14 @@ def validate_gif(data):
         raise ValueError('没有读到多帧 GIF，请发送原动图，旧设置已保留。') from error
 
 
+def gif_segment(gif):
+    return {'type': 'image', 'data': {'file': 'base64://' + base64.b64encode(gif).decode('ascii')}}
+
+
 def segments(user, caption, gif, *, preview=False):
     before, marker, after = caption.partition('{at}')
     message = [
-        {'type': 'image', 'data': {'file': 'base64://' + base64.b64encode(gif).decode('ascii')}},
+        gif_segment(gif),
         {'type': 'text', 'data': {'text': '\n' + before + ('' if marker else '\n')}},
         {'type': 'text', 'data': {'text': '@' + user}} if preview else {'type': 'at', 'data': {'qq': user}},
     ]
@@ -184,6 +189,42 @@ class Entrances:
             event.stop_event()
         return True
 
+    async def send_list(self, bridge, event, args):
+        page = 1
+        if args and (match := re.fullmatch(r'第([1-9][0-9]{0,5})页', args[-1])):
+            page = int(match[1])
+            args = args[:-1]
+        if len(args) > 1 or (args and not re.fullmatch('[1-9][0-9]{0,18}', args[0])):
+            return USAGE
+        selected = args[0] if args else None
+        offset = (page - 1) * LIST_PAGE_SIZE
+        # Page keys first. Do not hold a DB cursor or a collection of large GIFs
+        # across network awaits. Each image travels with its own rule.
+        keys = self.db.execute(
+            'SELECT gid,uid FROM rules WHERE (? IS NULL OR gid=?) ORDER BY gid,uid LIMIT ? OFFSET ?',
+            (selected, selected, LIST_PAGE_SIZE + 1, offset)).fetchall()
+        if not keys:
+            return '没有进场特效。' if page == 1 else '这一页没有进场特效。'
+        status = []
+        for key in keys[:LIST_PAGE_SIZE]:
+            group, user = key
+            row = self.db.execute('SELECT seconds,caption,gif FROM rules WHERE gid=? AND uid=?', key).fetchone()
+            if not row:
+                continue
+            seconds, caption, gif = row
+            text = f'群 {group} · QQ {user} · {seconds // 60} 分钟\n{caption}'
+            parts = [{'type': 'text', 'data': {'text': text + '\n'}}, gif_segment(gif)]
+            try:
+                result = await asyncio.wait_for(bridge._send_onebot_segments(event, parts), 20)
+                if delivery_receipt(result).outcome == 'success':
+                    continue
+            except Exception:
+                pass
+            status.append(f'{text}\n动图未确认送达，可用 /进场预览 {group} {user} 查看。')
+        if len(keys) > LIST_PAGE_SIZE:
+            status.append('查看下一页，请发送 ' + ' '.join(['/进场列表', *args, f'第{page + 1}页']))
+        return '\n'.join(status)
+
     async def manage(self, bridge, event, text):
         sender = str(event.get_sender_id())
         admins = {s.strip() for s in os.getenv('LONGTU_QQ_ADMIN_USERS', '').split(',') if s.strip()}
@@ -192,11 +233,7 @@ class Entrances:
         parts = text.strip().split(maxsplit=3)
         command = parts[0]
         if command == '/进场列表':
-            if len(parts) > 2:
-                return USAGE
-            rows = self.db.execute('SELECT gid,uid,seconds,caption FROM rules ORDER BY gid,uid')
-            return '\n'.join(f'群 {g} · QQ {u} · {s // 60} 分钟 · {c}' for g, u, s, c in rows
-                              if len(parts) == 1 or g == parts[1]) or '没有进场特效。'
+            return await self.send_list(bridge, event, parts[1:])
         takes_value = command in ('/进场添加', '/进场文案', '/进场冷却')
         if command not in COMMANDS or len(parts) != (4 if takes_value else 3):
             return USAGE
