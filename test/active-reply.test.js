@@ -953,3 +953,35 @@ test('梗密集的普通聊天由共享模型决定接话或保持安静', async
     assert.match(calls[0].options.sharedContext, /赛博做法/);
   }
 });
+
+test('点名其他机器人仅低频补充，热聊、同一发起人和明确问句都不能绕过抽样与复核', async () => {
+  let now = 1_000_000, sample = .15, verdict = 'speak';
+  const calls = [];
+  const decider = new ActiveReplyDecider({ enabled: true, now: () => now, random: () => sample,
+    semanticValueGateEnabled: false, chatClient: { isConfigured: true, async complete(_h, input, options) {
+      calls.push({ input, options });
+      if (verdict instanceof Error) throw verdict;
+      return verdict;
+    } } });
+  const payload = groupPayload({ addressedToOtherBot: true, mentions: [{ userId: 'other' }],
+    text: '你觉得这张图怎么样？', quotedAuthor: { userId: 'bot' } });
+  const decide = () => decider.shouldReply({ payload, history: [] });
+  decider.openEngagement(groupPayload());
+  for (let i = 0; i < 6; i++) decider.recordIncomingMessage(groupPayload({ userId: 'u' + i }), now);
+  assert.equal((await decide()).reason, 'other-bot-sample');
+  assert.equal(calls.length, 0);
+  sample = .10;
+  for (verdict of ['skip', 'must', 'followup', 'help', new Error('timeout')]) {
+    assert.equal((await decide()).reply, false);
+  }
+  verdict = 'speak';
+  const concurrent = await Promise.all([decide(), decide()]);
+  assert.deepEqual(concurrent.map(r => r.reason), ['other-bot-supplement', 'other-bot-cooldown']);
+  assert.ok(calls.every(c => c.options.usageSource === 'active-value-gate'));
+  assert.equal(decider.getEngagement(payload).replyCount, 0);
+  now += 299_999;
+  assert.equal((await decide()).reason, 'other-bot-cooldown');
+  now += 1;
+  assert.equal((await decide()).reply, true);
+  assert.equal(decider.hourlyOptionalReplies.get('g1').length, 2);
+});

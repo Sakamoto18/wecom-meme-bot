@@ -42,6 +42,7 @@ async function setup(t, blockedStage) {
   const chatClient = { isConfigured: true, async complete(history, input, options) {
     const source = options.usageSource;
     calls.push({ source, history, input, options });
+    if (source === 'reply-followup-relevance') return 'merge';
     if (source === 'image-understanding') {
       await block('vision');
       const index = input[0].text.match(/第 (\d+) 张图片/u)[1];

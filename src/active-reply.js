@@ -259,6 +259,7 @@ export class ActiveReplyDecider {
     this.messagesSinceBotReply = new Map();
     this.lastBotReplyAt = new Map();
     this.lastOptionalReplyAt = new Map();
+    this.lastOtherBotSupplementAt = new Map();
     this.hourlyOptionalReplies = new Map();
     this.engagements = new Map();
     this.groupPauses = new Map();
@@ -704,7 +705,51 @@ export class ActiveReplyDecider {
     }
   }
 
+  async evaluateOtherBotMention({ payload, history, prepareImages }) {
+    const { groupId } = payload;
+    const now = this.now();
+    const last = this.lastOtherBotSupplementAt.get(groupId);
+    const lastOptional = this.lastOptionalReplyAt.get(groupId);
+    const hourly = (this.hourlyOptionalReplies.get(groupId) ?? []).filter(t => now - t < HOUR_MS);
+    if (payload.isPeerBot || !this.isEligible({ ...payload, hasImage: false })
+      || this.isGroupPaused(groupId, now)
+      || this.getGroupEngagement(groupId, now)?.mutedUserIds.has(payload.userId)) {
+      return { reply: false, reason: 'other-bot-ineligible' };
+    }
+    // A turn addressed elsewhere can only be a rare optional contribution.
+    // Never upgrade it to must/help/followup, even in an open engagement.
+    if ((last != null && now - last < 5 * 60_000)
+      || (lastOptional != null && now - lastOptional < this.cooldownMs)
+      || hourly.length >= this.maxRepliesPerHour) {
+      return { reply: false, reason: 'other-bot-cooldown' };
+    }
+    if (this.random() >= 0.15) return { reply: false, reason: 'other-bot-sample' };
+    try {
+      const blocks = payload.hasImage ? await prepareImages() : [];
+      if (payload.hasImage && !blocks.length) return { reply: false, reason: 'other-bot-unreadable' };
+      const context = JSON.stringify({ recent: recentTranscript(history, this.contextMessages),
+        sender: payload.userId, recipients: payload.mentions, text: payload.text,
+        quote: { author: payload.quotedAuthor, text: payload.quotedText } });
+      const answer = await this.chatClient.complete([], blocks.length
+        ? [{ type: 'text', text: context }, ...blocks] : context, {
+        systemPrompt: [ACTIVE_REPLY_CACHE_PREFIX,
+          '这条只点名了别的机器人。让对方主答。只有能额外补充明确遗漏、独立有用的纠正或特别贴题且不重复的梗才输出 speak。',
+          '仅仅能回答、同样能认图、有人已经答过、要代对方表态、内容不足或拿不准都输出 skip。只输出 speak 或 skip。'].join('\n'),
+        usageSource: 'active-value-gate', timeoutMs: this.timeoutMs, temperature: 0,
+        maxTokens: 4, thinking: { type: 'disabled' },
+      });
+      if (parseOptionalValue(answer) !== 'speak') return { reply: false, reason: 'other-bot-skip' };
+    } catch {
+      return { reply: false, reason: 'other-bot-review-error' };
+    }
+    const acceptedAt = this.now();
+    this.lastOtherBotSupplementAt.set(groupId, acceptedAt);
+    this.recordOptionalReply(groupId, acceptedAt, hourly);
+    return { reply: true, reason: 'other-bot-supplement' };
+  }
+
   async evaluate(input) {
+    if (input.payload.addressedToOtherBot) return this.evaluateOtherBotMention(input);
     const { payload } = input;
     const groupId = payload.groupId;
     const now = this.now();

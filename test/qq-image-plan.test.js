@@ -162,3 +162,27 @@ test('引用图及转发图仍先筛选相关前文，再结合前文读图', as
     assert.match(calls[1].input[0].text, /展览的相关前文/);
   }
 });
+
+test('新图与上轮原图能按关联性合并，空选时正文只收到新图', async () => {
+  for (const ids of [[0], []]) {
+    const calls = [];
+    const chatClient = { isConfigured: true, async complete(history, input, options) {
+      calls.push({ source: options.usageSource, history, input });
+      if (options.usageSource === 'image-understanding') return '{"description":"第二版设计图"}';
+      if (options.usageSource === 'reply-turn-plan') return JSON.stringify({
+        mode: 'banter', video_request: null, history_ids: [], image_ids: ids });
+      return '这次用的颜色更深。';
+    } };
+    const service = new QqBotService({ chatClient, conversationStore: new ConversationStore(), logger: {},
+      imageOcrEnabled: false, replyTurnPlanner: new ReplyTurnPlanner({ chatClient, logger: {} }) });
+    service.rememberContextImages('group:g', [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + other } }],
+      { items: [{ description: '第一版设计图' }] }, { msgid: 'old', from: { userid: 'u' } },
+      { asker: 'u', question: '上一版怎么样', answer: '旧版是绿色的' });
+    await service.handleMessage({ ...group, message_id: 'new', mentions: [{ user_id: 'bot' }],
+      image_base64: mine, text: ids.length ? '跟之前的对比一下' : '新话题' });
+    const urls = source => originalUrls(calls.find(c => c.source === source).input).map(x => x.split(',')[1]);
+    assert.deepEqual(urls('image-understanding'), [mine]);
+    assert.deepEqual(urls('reply-turn-plan'), [mine, other]);
+    assert.deepEqual(urls('conversation-reply'), ids.length ? [other, mine] : [mine]);
+  }
+});

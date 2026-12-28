@@ -5426,6 +5426,7 @@ test('官方和 NapCat 先 @ 后发问题无需再次 @，生成中补充会抑�
     const original = service.chatClient.complete.bind(service.chatClient);
     let blocked = false;
     service.chatClient.complete = async (...args) => {
+      if (args[2].usageSource === 'reply-followup-relevance') return 'merge';
       if (!blocked) { blocked = true; started(); await gate; }
       return original(...args);
     };
@@ -5497,6 +5498,8 @@ test('连续补充立即中止旧模型请求，队列最后一条继承前台�
       return Response.json({ choices: [{ message: { content: '条件都收到，答案只有一份。' }, finish_reason: 'stop' }] });
     } });
   const { service } = createService({ chatClient });
+  // Exercise synchronous supersession after the relevance verdict is known.
+  service.followupTurns.judge = () => true;
   const base = { message_type: 'group', group_id: 'g', user_id: 'u', bot_user_id: 'bot' };
   const send = (id, text, direct) => withReplyPriority(direct, () => service.handleMessage({
     ...base, text, message_id: id, observe_only: !direct, mentions: direct ? [{ user_id: 'bot' }] : [],
@@ -5628,7 +5631,8 @@ test('跨图主动回复按本轮取证，点名别的 bot 不抢答，不能把
   assert.equal(plans[0].options.usageSource, 'reply-turn-plan');
   assert.match(plans[0].options.sharedContext, /其他机器人/);
   assert.match(plans[0].options.sharedContext, /纯陪吃饭/);
-  assert.deepEqual(plans[0].input.filter(b => b.type === 'image_url').map(b => b.image_url.url.split(',')[1]), [screen]);
+  // Both sources reach the selector, but only the current screenshot reaches the answer.
+  assert.deepEqual(plans[0].input.filter(b => b.type === 'image_url').map(b => b.image_url.url.split(',')[1]), [screen, dog]);
   const final = calls.at(-1);
   assert.deepEqual(final.history, []);
   assert.match(JSON.stringify(final.modelInput), /纯陪吃饭/);
@@ -5703,4 +5707,115 @@ test('主动回复规划空选或异常不回填错误匹配的话题、摘要�
     assert.deepEqual(calls.at(-1).history, []);
     assert.doesNotMatch(JSON.stringify(calls.at(-1)), /不能回填/);
   }
+});
+
+test('点名其他机器人可偶尔接梗，引用原图交给复核，不开连续话题，同时点名自己正常回答', async () => {
+  const image = (await createPng()).toString('base64');
+  const calls = [];
+  const chatClient = { isConfigured: true, async complete(history, input, options) {
+    calls.push({ history, input, options });
+    if (options.usageSource === 'active-value-gate') return 'speak';
+    if (options.usageSource === 'image-understanding') return '{"description":"白狗戴粉色头圈"}';
+    return '这圈还能顺便当个卫星锅。';
+  } };
+  const decider = new ActiveReplyDecider({ enabled: true, chatClient, random: () => .1 });
+  const { service } = createService({ chatClient, activeReplyDecider: decider, peerBotUsers: ['other'] });
+  const base = { message_type: 'group', group_id: 'g', user_id: 'u', bot_user_id: 'bot',
+    mentions: [{ user_id: 'other' }], text: '这是雄狮吗', observe_only: true, quoted_user_id: 'author',
+    quoted_message_id: 'dog', quoted_image_base64s: [image] };
+  const first = await service.handleMessage({ ...base, message_id: 'one' });
+  assert.equal(first.active_reply_reason, 'other-bot-supplement');
+  assert.equal(first.active_reply_priority, 'may');
+  assert.ok(first.messages.length);
+  assert.equal(calls[0].options.usageSource, 'active-value-gate');
+  assert.ok(calls[0].input.some(b => b.image_url?.url.endsWith(image)));
+  assert.match(calls.at(-1).options.additionalSystemPrompt, /让对方主答/);
+  assert.equal(decider.getGroupEngagement('g'), null);
+  const count = calls.length;
+  const second = await service.handleMessage({ ...base, message_id: 'two', user_id: 'another' });
+  assert.equal(second.messages.length, 0);
+  assert.equal(calls.length, count);
+  const both = await service.handleMessage({ ...base, message_id: 'both', observe_only: false,
+    mentions: [...base.mentions, { user_id: 'bot' }] });
+  assert.ok(both.messages.length);
+  assert.equal(calls.filter(c => c.options.usageSource === 'active-value-gate').length, 1);
+});
+
+test('待答问题只在模型确认关联后合并，前后两张图和引用都参与判断', async () => {
+  const images = await Promise.all([0x11ff00ff, 0x123456ff].map(async c =>
+    (await createPng(32, 32, c)).toString('base64')));
+  for (const verdict of ['merge', 'separate', 'invalid', 'timeout']) {
+    const seen = [];
+    const { service } = createService({ chatClient: { isConfigured: true, async complete(_h, input, options) {
+      seen.push({ input, options });
+      if (verdict === 'timeout') throw Error('timeout');
+      return verdict;
+    } } });
+    const base = { message_type: 'group', group_id: 'g', user_id: 'u', bot_user_id: 'bot',
+      mentions: [{ user_id: 'bot' }] };
+    const item = (i, text) => normalizeQqPayload({ ...base, message_id: String(i),
+      text, image_base64s: [images[i]], quoted_message_id: 'quote-' + i, quoted_text: '资料' + i });
+    const first = service.followupTurns.accept(item(0, '这个怎么装'), { direct: true });
+    const second = item(1, '这个呢');
+    const next = await service.followupTurns.accept(second, { direct: true });
+    assert.equal(seen[0].options.usageSource, 'reply-followup-relevance');
+    assert.deepEqual(seen[0].input.filter(b => b.image_url).map(b => b.image_url.url.split(',')[1]), images);
+    assert.match(JSON.stringify(seen[0].input), /资料0.*资料1/);
+    assert.equal(first.stale(), verdict === 'merge');
+    assert.equal(second.text, verdict === 'merge' ? '这个怎么装\n这个呢' : '这个呢');
+    first.finish(); next.finish();
+  }
+});
+
+test('主动回答生成中收到补充，只有关联才合并，保持主动身份且无关消息不顶掉原答', async () => {
+  for (const related of [true, false]) {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers(), reviewed = Promise.withResolvers();
+    const calls = [];
+    let decisions = 0;
+    const { service } = createService({
+      activeReplyDecider: { shouldReply: async () => ({ reply: ++decisions === 1, reason: 'ai-help' }) },
+      chatClient: { isConfigured: true, async complete(_h, input, options) {
+        if (options.usageSource === 'reply-followup-relevance') {
+          reviewed.resolve();
+          return related ? 'merge' : 'separate';
+        }
+        calls.push({ input, source: options.usageSource });
+        if (calls.length === 1) { entered.resolve(); await release.promise; }
+        return '画框挂在客厅就行。';
+      } },
+    });
+    const base = { message_type: 'group', group_id: 'g', user_id: 'u', bot_user_id: 'bot', observe_only: true };
+    const first = service.handleMessage({ ...base, message_id: 'one', text: '画框挂哪里呢' });
+    await entered.promise;
+    const next = service.handleMessage({ ...base, message_id: 'two', text: related ? '客厅没窗户' : '今晚去吃面' });
+    await reviewed.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    release.resolve();
+    const [previous, current] = await Promise.all([first, next]);
+    assert.equal(previous.mode === 'superseded', related);
+    assert.equal(previous.messages.length, related ? 0 : 1);
+    assert.equal(current.messages.length, related ? 1 : 0);
+    assert.equal(calls.at(-1).source, 'active-reply');
+    const final = JSON.stringify(calls.at(-1).input);
+    assert.match(final, /画框挂哪里呢/);
+    assert.equal(final.includes('客厅没窗户'), related);
+    assert.doesNotMatch(final, /今晚去吃面|真实 @ 关系已确认/);
+    assert.equal(service.followupTurns.turns.size, 0);
+  }
+});
+
+test('合并不同引用的关联图保留原作者和原消息编号', async () => {
+  const { service } = createService();
+  service.followupTurns.judge = () => true;
+  const make = async (n, color) => normalizeQqPayload({ message_type: 'group', group_id: 'g', user_id: 'u',
+    bot_user_id: 'bot', mentions: [{ user_id: 'bot' }], message_id: 'question' + n, text: '比较两张',
+    quoted_message_id: 'pic' + n, quoted_user_id: 'owner' + n,
+    quoted_image_base64s: [(await createPng(32, 32, color)).toString('base64')] });
+  const first = service.followupTurns.accept(await make(1, 0x11ff00ff), { direct: true });
+  const next = await make(2, 0x123456ff);
+  const merged = service.followupTurns.accept(next, { direct: true });
+  service.rememberPayloadContextImages('group:g', next, buildQqCompatibleMessage(next));
+  assert.deepEqual(service.contextImageCandidates('group:g').map(c => [c.messageId, c.senderUserId]),
+    [['pic1', 'owner1'], ['pic2', 'owner2']]);
+  first.finish(); merged.finish();
 });

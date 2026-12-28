@@ -469,12 +469,16 @@ export class ReplyTurnPlanner {
       const prompt = '现在输出本轮 JSON 战术卡。';
       const images = combined && input.recentImageContext
         ? replyImageCandidates(input.recentImageContext, input.speakerUserId) : null;
-      const media = images?.blocks ?? (Array.isArray(input.imageBlocks) ? input.imageBlocks : []);
+      const current = Array.isArray(input.imageBlocks) ? input.imageBlocks : [];
+      const media = [...current, ...(images?.blocks ?? [])];
       const raw = await this.chatClient.complete([], media.length ? [{ type: 'text', text: prompt }, ...media] : prompt, {
         systemPrompt: [TURN_PLANNER_SYSTEM_PROMPT, combined ? [
           REPLY_HISTORY_SELECTION_PROMPT, REPLY_HISTORY_FOLLOWUP_PROMPT,
           ...(images ? [REPLY_IMAGE_SELECTION_PROMPT,
-            '所附图片仅是群聊历史候选，本轮没有新附件。战术卡增加 image_ids 数组，填写 image_candidates 中选中的整数 id，每个 id 对应同一次发图。与 history_ids 分开选择。未选的图片不得影响规划。无关或无法确认时返回 image_ids:[]。'] : []),
+            current.length
+              ? '前面标为当前消息的图片属于本轮。后面标为候选的图片是此前讨论的原图，只有当前任务确实承接或比较它们时才选。当前图片始终保留，不填入 image_ids。'
+              : '所附图片仅是群聊历史候选，本轮没有新附件。',
+            '战术卡增加 image_ids 数组，填写 image_candidates 中选中的整数 id，每个 id 对应同一次发图。与 history_ids 分开选择。未选的图片不得影响规划。无关或无法确认时返回 image_ids:[]。'] : []),
           '本次同时完成上下文筛选和回合规划，不另发ids对象。在同一个战术卡JSON中增加history_ids数组（最多6个整数候选ID）。先依据当前请求选出相关完整问答，再只依据选中历史规划；其余候选不是本轮背景。没有相关历史返回history_ids:[]。',
         ].join('\n') : ''].filter(Boolean).join('\n'),
         sharedContext: [buildPlannerContext(combined ? { ...input, history: [] } : input),
