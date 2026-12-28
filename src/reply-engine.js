@@ -1159,16 +1159,18 @@ async function generateConversationReplyDraft(options) {
   });
   // The global persona treats group members as friends who trade kin memes.
   // Pull that back only when the user is hurting or asks to stop.
-  const familyBanterAllowed = !recordSummary
+  const correctingReply = turnPlan?.topicRelation === 'correction'
+    || interactionContext.isCorrectionOfPreviousReply === true;
+  const familyBanterAllowed = !recordSummary && !correctingReply
     && !turnSignals.sensitiveSupport
     && !turnSignals.deescalationRequested;
-  const lexicalAttackStyle = !recordSummary && shouldUseAttackStyle(content, history, {
+  const lexicalAttackStyle = !correctingReply && !recordSummary && shouldUseAttackStyle(content, history, {
     ...interactionContext,
     activeReply,
     hasImageContext,
     hasQuotedContent,
   });
-  const plannedAttackCard = turnPlan?.attack && typeof turnPlan.attack === 'object'
+  const plannedAttackCard = !correctingReply && turnPlan?.attack && typeof turnPlan.attack === 'object'
     ? {
       decision: ['none', 'content', 'reply', 'target', 'mixed'].includes(String(turnPlan.attack.decision))
         ? String(turnPlan.attack.decision) : 'none',
@@ -1215,7 +1217,7 @@ async function generateConversationReplyDraft(options) {
       ? { ...plannedAttackCard, intensity: Math.max(plannedAttackCard.intensity, 0.82) }
       : plannedAttackCard);
   const effectiveTurnPlan = turnPlan && typeof turnPlan === 'object'
-    ? { ...turnPlan, attack: plannedAttack || turnPlan.attack }
+    ? { ...turnPlan, attack: correctingReply ? null : plannedAttack || turnPlan.attack }
     : turnPlan;
   // Keep the existing relation-aware lexical route as the hard signal. A
   // direct insult in a quote authored by someone else must not be promoted
@@ -1242,7 +1244,8 @@ async function generateConversationReplyDraft(options) {
     POLITICAL_NAME_AVOIDANCE_PROMPT,
     attackStyle ? personaContextForAttack : personaContext,
   ].filter(Boolean).join('\n\n');
-  const styleSignals = turnSignals;
+  // A surface insult must not re-enable a counterattack after semantic correction.
+  const styleSignals = correctingReply ? { ...turnSignals, attackCandidate: false } : turnSignals;
   const cultureRecall = buildCultureRecallContext({
     content,
     currentQuestion,
@@ -1386,7 +1389,7 @@ async function generateConversationReplyDraft(options) {
     hasThirdPartyTarget: interactionContext.hasThirdPartyTarget,
     attackStyle, requiredIdentityRole,
     answerRequired: turnPlan?.answerRequired === true,
-    correction: turnPlan?.topicRelation === 'correction' || turnPlan?.speechAct === 'correction_with_banter',
+    correction: correctingReply || turnPlan?.speechAct === 'correction_with_banter',
   }) && turnPlan?.personaDemonstration !== true) {
     let mentionReply;
     try {
@@ -2380,18 +2383,14 @@ async function generateConversationReplyDraft(options) {
     imageCultureMode,
     plannedAttack,
     speechAct: turnPlan?.speechAct || '',
-    correction: interactionContext?.isCorrectionOfPreviousReply === true
-      || turnPlan?.topicRelation === 'correction'
-      || turnPlan?.speechAct === 'correction_with_banter',
+    correction: correctingReply || turnPlan?.speechAct === 'correction_with_banter',
     retrievalRequested: factSearchAttempted || cultureSearchAttempted,
   };
   const personaDemonstration = !attackStyle
     && turnPlan?.personaDemonstration === true;
   const dialogueReviewContext = {
     interactionContext, currentQuestion, recordSummary, history, familyBanterAllowed,
-    correction: interactionContext?.isCorrectionOfPreviousReply === true
-      || turnPlan?.topicRelation === 'correction'
-      || turnPlan?.speechAct === 'correction_with_banter',
+    correction: correctingReply || turnPlan?.speechAct === 'correction_with_banter',
     // Repeating the previous answer is only a hard failure when the user is
     // correcting the bot. Otherwise short acknowledgements and peer-bot turns
     // could trigger an unnecessary second model call.

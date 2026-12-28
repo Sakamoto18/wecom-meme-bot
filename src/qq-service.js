@@ -100,14 +100,33 @@ const DEFAULT_ABSTRACT_FEEDBACK_TTL_MS = 5 * 60 * 1_000;
 const ABSTRACT_NEGATIVE_FEEDBACK_PATTERN = /(?:不是(?:这个|它|这种)|不对(?:吧|啊)?|不像|完全不像|根本不像|没(?:有)?那(?:个)?味|哪跟哪|硬蹭|硬凑|太牵强|瞎说|胡扯|什么鬼|别乱联想|猜错)/u;
 const ABSTRACT_POSITIVE_FEEDBACK_PATTERN = /(?:就是(?:这个|这味|这个味)|有(?:那|这个)味|确实(?:是|像|有)|对啊|对呀|对，|^对[。！!]?$|没绷住|绷不住|笑死|哈哈哈|太像了|越看越像|还真是|懂了|继续(?:整|来)|再来(?:一个|点)|多来点|[😂🤣😆💀])/u;
 
+// Keep both the setup and the last response when a chat screenshot is long.
+function dialogueExcerpt(item, limit) {
+  const rows = item.dialogueRoles?.map(({ speaker, utterance }) => `${speaker}：${utterance}`);
+  if (!rows?.length) return '';
+  const whole = rows.join('；');
+  if (whole.length <= limit) return whole;
+  const width = Math.floor((limit + 1) / rows.length) - 1;
+  if (width >= 8) {
+    return rows.map(row => row.length <= width ? row : row.slice(0, width - 1) + '…').join('；');
+  }
+  const half = Math.floor((limit - 3) / 2);
+  return rows[0].slice(0, half) + '；…；' + rows.at(-1).slice(0, half);
+}
+
 function buildStoredUserTurn(content, imageAnalysis, message, memberAliases = {}) {
   const quote = extractMessageText(message?.quote).replace(/\s+/gu, ' ').trim().slice(0, 300);
-  const imageSummary = (imageAnalysis?.items?.length ? imageAnalysis.items : [imageAnalysis])
-    .filter(Boolean)
-    .map((item) => [
-      String(item.description ?? '').trim(),
-      Array.isArray(item.visibleText) ? item.visibleText.slice(0, 2).join('、') : '',
-    ].filter(Boolean).join('：'))
+  const items = (imageAnalysis?.items?.length ? imageAnalysis.items : [imageAnalysis]).filter(Boolean);
+  const hasDialogue = items.some(item => item.dialogueRoles?.length);
+  const budget = hasDialogue ? Math.max(14, Math.floor(420 / items.length) - 1) : 420;
+  const imageSummary = items
+    .map((item, index) => {
+      const dialogue = dialogueExcerpt(item, budget - 6);
+      if (dialogue) return `图${index + 1}对白：${dialogue}`;
+      return [String(item.description ?? '').trim(),
+        Array.isArray(item.visibleText) ? item.visibleText.slice(0, 2).join('、') : '',
+      ].filter(Boolean).join('：').slice(0, budget);
+    })
     .filter(Boolean)
     .join('；')
     .slice(0, 420);
@@ -573,6 +592,7 @@ function imageBlockEntries(imageBlocks) {
 
 function contextImageSummary(item = {}) {
   return [
+    dialogueExcerpt(item, 520),
     item.description,
     item.sceneRelation ? `主体/事件关系：${item.sceneRelation}` : '',
     item.impliedPoint ? `表达重点：${item.impliedPoint}` : '',
@@ -775,7 +795,10 @@ function mergeImageCandidates(context, entries) {
   const images = [...(context?.images ?? [])];
   const fromBridge = new Set(images.map(image => image.messageId));
   for (const entry of entries) {
-    const messageId = entry.messageId || `local-image:${entry.id}`;
+    // A bridge thumbnail or upload with the same message ID is not the set
+    // of screenshots previously read inside the quoted record.
+    const sourceId = entry.messageId || `local-image:${entry.id}`;
+    const messageId = entry.recordAsker ? `record:${sourceId}` : sourceId;
     const index = messages.findIndex(row => row.messageId === messageId);
     if (index < 0) {
       messages.push({ messageId, userId: entry.senderUserId,
@@ -798,14 +821,30 @@ async function prepareRecentImageBlocks(selectedRecallImages, recall, speakerUse
   const recentImages = selectedRecallImages.length
     ? await prepareImageBlocks({ imageBase64s: selectedRecallImages.map(image => image.base64) }, logger)
     : { blocks: [] };
-  return recentImages.blocks.map(block => block.type !== 'text' ? block : {
+  const items = [];
+  const blocks = recentImages.blocks.map(block => block.type !== 'text' ? block : {
     ...block,
     text: block.text.replace(/当前消息图片 (\d+)/gu, (_match, index) => {
       const image = selectedRecallImages[Number(index) - 1];
       const source = recall.messages.find(row => row.messageId === image?.messageId);
+      const entry = image?.entry;
+      items.push(historicalImageFacts(entry));
+      if (entry?.recordAsker) return `群聊历史图片 ${index}（此前已引用的${entry.label}，图中发言人不等于转发人）`;
       return `群聊历史图片 ${index}（${source?.userId === speakerUserId ? '当前提问人自己的图片，优先回答' : '其他成员的相关参考图片，不替换提问对象'}；之前由${source?.senderName || '群友'}发送）`;
     }),
   });
+  return { blocks, items };
+}
+
+function historicalImageFacts(entry) {
+  return {
+    sourceLabel: entry ? `上下文历史图片 ${entry.candidateIndex}（${entry.label}）` : '群聊历史图片',
+    description: entry?.summary || '',
+    visibleText: entry?.summary ? [entry.summary] : [],
+    dialogueRoles: entry?.dialogueRoles || [],
+    failed: !entry?.summary,
+    keywords: [], scene: entry?.summary || '', searchQueries: [],
+  };
 }
 
 export async function prepareImageBlocks(payload, logger = console) {
@@ -3141,8 +3180,9 @@ export class QqBotService {
     return valid;
   }
 
-  contextImageCandidates(conversationId = '') {
+  contextImageCandidates(conversationId = '', recordAsker = '') {
     return this.pruneContextImageHistory(conversationId)
+      .filter(entry => !entry.recordAsker || entry.recordAsker === recordAsker)
       .slice(-this.contextImageMaxItems)
       .map((entry, index) => ({
         index: index + 1,
@@ -3151,6 +3191,7 @@ export class QqBotService {
         senderUserId: entry.senderUserId,
         messageId: entry.messageId,
         label: entry.label,
+        recordAsker: entry.recordAsker,
         summary: entry.summary,
         discussion: entry.discussion,
         hasRawImage: Boolean(entry.block),
@@ -3161,7 +3202,7 @@ export class QqBotService {
   contextImageCandidatesForTurn(conversationId = '', options = {}) {
     const candidates = Array.isArray(options.candidates)
       ? options.candidates
-      : this.contextImageCandidates(conversationId);
+      : this.contextImageCandidates(conversationId, options.recordAsker);
     if (options.quotedBot) {
       // QQ's outgoing text message id is not the id of the user's photo.
       // Offer only images actually used in a previous turn, never a random
@@ -3170,9 +3211,10 @@ export class QqBotService {
         .map((candidate, index) => ({ ...candidate, index: index + 1 }));
     }
     if (options.quotedMessageId || options.quotedUserId) {
-      const quoted = candidates.filter(candidate => options.quotedMessageId
+      // Quoting some other message by the same sender cannot reopen a record.
+      const quoted = candidates.filter(candidate => !candidate.recordAsker && (options.quotedMessageId
         ? candidate.messageId === options.quotedMessageId
-        : candidate.senderUserId === options.quotedUserId);
+        : candidate.senderUserId === options.quotedUserId));
       return quoted.map((candidate, index) => ({ ...candidate, index: index + 1 }));
     }
     // These are candidates, not selected evidence. No word/name matching here.
@@ -3206,7 +3248,7 @@ export class QqBotService {
     return selected;
   }
 
-  rememberContextImages(conversationId, imageBlocks, analysis, message = null, discussion = null) {
+  rememberContextImages(conversationId, imageBlocks, analysis, message = null, discussion = null, recordAsker = '') {
     const key = String(conversationId ?? '').trim();
     if (!key) return 0;
     const entries = imageBlockEntries(imageBlocks);
@@ -3223,6 +3265,11 @@ export class QqBotService {
     const sourceItems = Array.isArray(analysis?.items) ? analysis.items : [];
     let added = 0;
     for (const [entryIndex, item] of entries.entries()) {
+      // Only retain pixels already read from an explicitly addressed quote.
+      // Never open a record here or expose it to passive/other-speaker turns.
+      const fromRecord = item.label.startsWith('引用合并转发图片 ');
+      if (item.label.startsWith('合并转发图片 ') || (fromRecord && !recordAsker)) continue;
+      const scope = fromRecord ? recordAsker : '';
       const bytes = Math.ceil(item.base64.length * 0.75);
       if (bytes > this.contextImageMaxItemBytes) continue;
       const hash = createHash('sha256').update(item.base64).digest('hex');
@@ -3232,13 +3279,16 @@ export class QqBotService {
       const origin = message?.imageOrigins?.[quoted ? 'quotedImageBase64s' : 'imageBase64s']?.[Number(index) - 1];
       const imageOwner = origin ? origin.userId || '' : quoted ? String(message?.quote?.from?.userid || '') : senderUserId;
       const imageSender = origin ? origin.name || '' : quoted ? String(message?.quote?.from?.name || '') : sender;
-      const messageId = origin ? origin.messageId || '' : String(quoted ? message?.quote?.msgid || '' : message?.msgid || '');
+      const quotedId = message?.quote?.msgid || (fromRecord ? message?.msgid : '');
+      const messageId = origin ? origin.messageId || '' : String((quoted ? quotedId : message?.msgid) || '');
       const existing = current.find((candidate) => candidate.hash === hash
+        && candidate.recordAsker === scope && (!scope || candidate.label === item.label)
         && candidate.senderUserId === imageOwner && candidate.messageId === messageId);
       const sourceItem = sourceItems[entryIndex] ?? null;
       const summary = contextImageSummary(sourceItem ?? {});
       const stored = existing ?? {
-        id: `${now}-${hash.slice(0, 16)}-${imageOwner}-${messageId}`,
+        id: JSON.stringify([now, hash, imageOwner, messageId, scope, item.label]),
+        recordAsker: scope,
         hash,
         block: item.block,
         label: item.label,
@@ -3253,6 +3303,7 @@ export class QqBotService {
       stored.sender = imageSender || stored.sender;
       stored.senderUserId = imageOwner || stored.senderUserId;
       stored.summary = summary || stored.summary || '';
+      if (sourceItem?.dialogueRoles?.length) stored.dialogueRoles = sourceItem.dialogueRoles;
       if (discussion) stored.discussion = discussion;
       stored.expiresAt = now + this.contextImageTtlMs;
       if (!existing) {
@@ -3423,6 +3474,7 @@ export class QqBotService {
             memeClaim: String(item.memeClaim ?? item.meme_claim ?? '').trim(),
             textClaims: Array.isArray(item.textClaims) ? item.textClaims : [],
             visibleText: Array.isArray(item.visibleText) ? item.visibleText : [],
+            dialogueRoles: item.dialogueRoles ?? [],
             keywords: Array.isArray(item.keywords) ? item.keywords : [],
             scene: String(item.scene ?? '').trim(),
             subject: String(item.subject ?? item.主体 ?? '').trim(),
@@ -3647,6 +3699,7 @@ export class QqBotService {
               .slice(0, Math.max(0, MAX_MODEL_IMAGE_COUNT - imageBlocks.filter(b => b.type === 'image_url').length))
             : options.contextImageCandidates,
           quotedBot,
+          recordAsker: options.recordAsker,
           quotedMessageId: String(message.quote?.msgid || ''),
           quotedUserId: String(message.quote?.from?.userid || ''),
         }) : [];
@@ -3767,39 +3820,20 @@ export class QqBotService {
       ]);
       // Images were selected by source identity and image relevance before
       // preparation. Never gate the entire batch on a shared “[图片]” string.
-      let recalledImageBlocks = await prepareRecentImageBlocks(
-        selectedRecallImages, recall, speakerUserId, this.logger);
-      if (historicalContextImageBlocks.length > 0 || recalledImageBlocks.length > 0) hasImageContext = true;
-      // A follow-up may contain no new pixels but still explicitly refer to a
-      // recently selected image. Reuse its short visual summary as search
-      // evidence; otherwise the image reaches DeepSeek but silently skips the
-      // same information-density and source lookup gates used for new images.
-      const summaryEntries = [...historicalContextImageEntries,
-        ...selectedRecallImages.map(image => image.entry).filter(Boolean)];
-      const historicalImageAnalysis = summaryEntries.length > 0
-        ? {
-          items: summaryEntries.map((entry) => ({
-            sourceLabel: `上下文历史图片 ${entry.candidateIndex}（${entry.label}）`,
-            description: entry.summary,
-            visibleText: entry.summary ? [entry.summary] : [],
-            keywords: [],
-            scene: entry.summary,
-            searchQueries: [],
-          })),
-        }
-        : null;
-      const searchImageAnalysis = imageAnalysis ?? historicalImageAnalysis;
-      const searchImageInformationPolicy = imageAnalysis
-        ? imageInformationPolicy
-        : classifyImageAnalysis(historicalImageAnalysis);
+      let recalled = await prepareRecentImageBlocks(selectedRecallImages, recall, speakerUserId, this.logger);
+      if (historicalContextImageBlocks.length || recalled.blocks.length) hasImageContext = true;
+      // The joint planner selects images after the initial evidence is built.
+      // Always rebuild in pixel order, including empty slots for bridge-only images.
+      const historyFacts = () => [...recalled.items, ...historicalContextImageEntries.map(historicalImageFacts)];
+      const currentAnalysis = () => imageAnalysis ?? (hasImageContext ? { items: historyFacts() } : null);
       currentReplySignal()?.throwIfAborted();
       // One tactical card per actual model-generation turn. Deterministic
       // branches (commands, repeats, pure character art, record summaries and
       // pure mentions) have already returned above or are explicitly skipped.
       const getQuestionEvidence = () => buildQuestionEvidence({ message, question: options.imageQuestion ?? content,
         quotedText: quotedQuestionContext, recordContext,
-        imageAnalysis: { items: [...(historicalImageAnalysis?.items || []), ...(imageAnalysis?.items || (imageAnalysis ? [imageAnalysis] : []))] },
-        imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
+        imageAnalysis: { items: [...historyFacts(), ...(imageAnalysis?.items || (imageAnalysis ? [imageAnalysis] : []))] },
+        imageBlocks: [...recalled.blocks, ...historicalContextImageBlocks, ...imageBlocks],
       });
       let questionEvidence = getQuestionEvidence();
       const videoKey = JSON.stringify([conversationId, speakerUserId]);
@@ -3828,15 +3862,15 @@ export class QqBotService {
           activeReplyPriority: options.activeReplyPriority,
           hasQuotedContent: Boolean(message?.quote || recordContext),
           quotedText: extractMessageText(message?.quote),
-          imageAnalysis: searchImageAnalysis,
-          imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
-          imageInformationPolicy: searchImageInformationPolicy,
+          imageAnalysis: currentAnalysis(),
+          imageBlocks: [...recalled.blocks, ...historicalContextImageBlocks, ...imageBlocks],
+          imageInformationPolicy: imageAnalysis ? imageInformationPolicy : classifyImageAnalysis(currentAnalysis()),
         });
         currentReplySignal()?.throwIfAborted();
         if (recentImageContext) {
           selectedRecallImages = imagesFromSources(recall, turnPlan?.selectedImageSources ?? []);
-          recalledImageBlocks = await prepareRecentImageBlocks(selectedRecallImages, recall, speakerUserId, this.logger);
-          hasImageContext ||= recalledImageBlocks.length > 0;
+          recalled = await prepareRecentImageBlocks(selectedRecallImages, recall, speakerUserId, this.logger);
+          hasImageContext ||= recalled.blocks.length > 0;
           questionEvidence = getQuestionEvidence();
           this.logger.log?.(`QQ 合并历史图片选择：group=${message.chatid} candidates=${recall.images.length} selected=${selectedRecallImages.length}`);
         }
@@ -3893,7 +3927,7 @@ export class QqBotService {
           nativeSearch: this.providerVideoSearch, signal: currentReplySignal(),
           stopped: () => options.stopRequested?.() || options.followupStale?.(),
           trace: event => this.logger.log?.('QQ 视频检索 ' + JSON.stringify(event)),
-          imageBlocks: [...recalledImageBlocks, ...historicalContextImageBlocks, ...imageBlocks],
+          imageBlocks: [...recalled.blocks, ...historicalContextImageBlocks, ...imageBlocks],
           chatClient: this.chatClient, webSearch: this.webSearch,
           searchEnabled: turnPlan.search?.allowed !== false
             && this.searchEnabledForMessage(message, { directBotMention: options.directBotMention }),
@@ -3927,6 +3961,8 @@ export class QqBotService {
       const imageInformationPrompt = hasImageContext
         ? '图片信息分类仅用于诊断，不限制解读、检索或表达；按当前完整任务使用图片内容。'
         : '';
+      const searchImageAnalysis = currentAnalysis();
+      const searchImageInformationPolicy = imageAnalysis ? imageInformationPolicy : classifyImageAnalysis(searchImageAnalysis);
       let imageSearchPlan = recordSummary || turnPlan ? [] : hasImageContext
         ? buildImageSearchPlan(searchImageAnalysis, imageSearchQuestion) : undefined;
       const imageRealityAnchor = primaryImageRealityAnchor(searchImageAnalysis);
@@ -3943,7 +3979,7 @@ export class QqBotService {
       // Every addressed image reaches the answer; task wording cannot discard pixels.
       const replyImageBlocks = imageBlocks;
       const mergedReplyImageBlocks = [
-        ...recalledImageBlocks,
+        ...recalled.blocks,
         ...historicalContextImageBlocks,
         ...replyImageBlocks,
       ];
@@ -3971,7 +4007,7 @@ export class QqBotService {
           )),
         ].join('\n')
         : '';
-      const imageRoleBoundary = imageAnalysisContext ? [
+      const imageRoleBoundary = hasImageContext ? [
         '【图片角色边界】',
         '图片内部的老师、我、学生、评论者、作者等只属于图片叙事，不是当前 QQ 发言人、引用作者、被 @ 成员或机器人。',
         '当前回复对象只按本轮 QQ 发言人、引用作者、@关系和对话上下文判断；不得把图片内角色自动映射成现实群成员或攻击目标。',
@@ -4034,7 +4070,7 @@ export class QqBotService {
         imageSearchQueries,
         imageSearchPlan,
         explicitImageSearch,
-        imageInformationPolicy,
+        imageInformationPolicy: searchImageInformationPolicy,
         imageInformationPrompt,
         imageRealityAnchor,
         imageInformationKind,
@@ -4395,8 +4431,9 @@ export class QqBotService {
       // image. This is candidate evidence only, including when quoting us.
       const discussion = { asker: speakerUserId, question: extractMessageText(message).slice(0, 300),
         answer: answer.slice(0, 420) };
-      if (!recordContext && imageBlocks.length) {
-        this.rememberContextImages(conversationId, imageBlocks, imageAnalysis, message, discussion);
+      if (imageBlocks.length && (!recordContext || options.recordAsker)) {
+        this.rememberContextImages(conversationId, imageBlocks, imageAnalysis, message, discussion,
+          options.quotedRecord ? options.recordAsker : '');
       }
       // Bridge-only sources may disappear from the next history window.
       // Preserve the original message/owner, never attribute them to the asker.
@@ -4405,6 +4442,8 @@ export class QqBotService {
           { msgid: entry.messageId, from: { userid: entry.senderUserId, name: entry.sender } }, discussion);
       }
       for (const image of selectedRecallImages) {
+        // Keep the original quote scope, order and expiry across follow-ups.
+        if (image.entry?.recordAsker) continue;
         const source = recall.messages.find(row => row.messageId === image.messageId);
         if (!source) continue;
         const mime = imageMimeTypeFromBase64(image.base64);
@@ -6447,7 +6486,11 @@ export class QqBotService {
 
     const parallelGroupReply = payload.messageType === 'group' && !peerBotMessage;
     const turnSnapshot = parallelGroupReply ? this.groupTurnSnapshot(conversationId, history) : undefined;
-    const contextImageCandidates = parallelGroupReply ? this.contextImageCandidates(conversationId) : undefined;
+    const directBotMention = this.isDirectHumanMentionTrigger(payload);
+    const directHumanEngagement = this.isDirectHumanEngagementTrigger(payload);
+    const recordAsker = payload.messageType === 'private' || directHumanEngagement ? payload.userId : '';
+    const contextImageCandidates = parallelGroupReply
+      ? this.contextImageCandidates(conversationId, recordAsker) : undefined;
     if (parallelGroupReply) advanceGroup?.();
     const preparedImages = await prepareImageBlocks(payload, this.logger);
     currentReplySignal()?.throwIfAborted();
@@ -6471,9 +6514,12 @@ export class QqBotService {
         parallelGroupReply,
         turnSnapshot,
         contextImageCandidates,
+        recordAsker,
+        quotedRecord: Boolean(payload.quotedForwardedText && payload.quotedForwardImageBase64s.length
+          && (payload.messageType === 'private' || directBotMention)),
         pureBotMention: payload.pureBotMention,
-        directBotMention: this.isDirectHumanMentionTrigger(payload),
-        directHumanEngagement: this.isDirectHumanEngagementTrigger(payload),
+        directBotMention,
+        directHumanEngagement,
         recentGroupContext: payload.recentGroupContext,
         skipImageRecall: payload.quotedBotGeneratedImage || payload.hasImage,
         topicContext,

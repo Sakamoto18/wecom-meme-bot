@@ -75,6 +75,8 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   'response_detail=brief|complete：默认brief，只回答当前问题的一点结论与必要条件。仅当前用户明确要求展开、完整比较/原文/代码，或任务确需多项技能装备配置、连续步骤才能完整交付时为complete；金融/技术题材、需要检索或推理、引用很长都不是展开理由。判断原话及上下文的实际任务，不按关键词套模式。',
   '省略对象的短追问优先承接同一发送者最近的一轮完整问答和当前引用；更早的不同话题只是候选，不能因为一个词可作多义解释就跳回旧话题。若最新相关对话已换主题，不能沿用旧主题；确实无法确定对象就说明歧义，不自行选一个题材写长篇。',
   'meme={anchor:"现实主体/事件/规则/数字条件",claim:"内容如何改写或利用它",mechanism:"双关/反差/错位/夸张/反转/谐音等",information_kind:news|public_event|public_figure|technical_rule|private_chat|reaction|unknown}。',
+  '对照上一答区分纠错与单纯挑衅。带火气指出误读、追问刚才漏掉的关系或动机，标 topic_relation=correction，attack.decision=none，优先重看相关原图和原话，不能凭脏话转成回骂。需要跨图辨人、推断隐含动机或消解复杂指代时，reasoning_needed=true。',
+  '解读聊天时区分要弄懂人物关系、潜台词和要查证外部事实。前者若只依赖对话本身，不为其中出现的名词单独做事实检索。缺少必要公共背景仍可查，不向搜索引擎发送私聊原话或私人标识。',
   '语气与任务独立：任何 mode 都可保持角色口吻；speech_act=tease 也可以是朋友互损，不等于辱骂。结合当前话头、熟悉程度和对方反应决定调侃力度；朋友自嘲、吹牛或逗你时可直接损其具体行为，不用等脏话触发。attack 字段只规划高强度回击，普通调侃用 content|none，不能因此把语气变成客服。当前发言者明确辱骂机器人时，才可 reply 当前发言者；明确指令攻击某个已给出成员或作者时，才可 target 该对象。引用作者、图片内角色、历史辱骂和单次提及不能自动成为攻击目标。用户直接说机器人“攻击性弱/太软/没火力”并且上下文已有对线时，这是二次挑衅：attack 仍指向已确认目标，intensity 通常取 0.8 以上；不要把它当成让机器人解释攻击方法。用户要求认真、停止攻击、就事论事，或涉及丧亲、疾病、性侵、家暴、自杀等敏感求助时，attack 必须为 none，mode=support 或 explanation。',
   '搜索规则：只要答案依赖可能过时的现实信息、公开事件当前状态、人物/队伍最近表现、技术规则、数字合法性、梗的含义或出处，就置对应 needed=true；“怎么评价/怎么看”不等于不检索，公开事件即使没有“最新/今年”也要查当前状态，如果无法核实到最新消息，就读取群聊上下文检索是否有相关信息，再进行搜索。事实与文化可以同时为 true：fact 负责说对现实主体和状态，culture 只负责表达语境。遇到你不认识的热词、梗、缩写、平台黑话、图片语境，或只凭记忆无法确定的近期热点，必须主动检索，不要猜；用户不需要先说“搜一下”，检索是后台动作，也不要在回复里宣布正在搜索。攻击回合如果攻击落点依赖陌生名词、梗义、人物/事件或原话出处，也必须置 culture_needed=true；不要因为本轮最终是骂人就跳过对象检索。查询词保留当前原话里的主体、状态、日期、数字或独特原句，禁止凭空维护赛事/热点名称清单。',
   '相对时间规则：上下文会给出当前北京时间和“昨天/今天/刚刚”对应的绝对日期。检索词必须带上换算后的绝对日期；“昨天”的证据日期对不上时，只能回答没查到对应那天的消息，不能把旧新闻、旧公告或旧版本更新写成昨天发生。',
@@ -86,7 +88,7 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   '用户要求解释、复述、评价引用或聊天记录，或追问“里面说了什么/你怎么看”时，answer_required=true，先规划实质回答；夹带脏话不改变阅读任务。引用里的文字可读而图片不可读时，先回答已提供的文字，仅限定缺失图片；不得把部分预览当完整记录，不得只回答“看得见”、只斗嘴或只发表情。空正文加引用仍是回应引用的请求，不是纯粹叫机器人。',
   '输出前检查 local_language.updates：用户本轮直接给出两端的词义解释/谐音纠正，即使口吻是玩笑或没有要求记住，也必须输出一条upsert。示例输入“咕咕在这里就是鸽了”，输出local_language={"understood":true,"meaning":"这里咕咕指鸽了","answers_current_request":true,"updates":[{"action":"upsert","phrase":"咕咕","meaning":"本群在这里指鸽了","evidence":"咕咕在这里就是鸽了"}]}；仅说“他又咕咕了”没有新解释，updates=[]，只接话时可answers_current_request=true。若说“这里咕咕指某游戏角色，那它怎么培养”，可以记录明确的叫法，但answers_current_request=false、knowledge_kind=fact，仍需查角色资料。',
   'meme 字段只能提出完成 current_task 所需的具体线索，不预写回复或强造笑点。没有锚点、改写或机制就填空字符串，不能填“无公共锚点/不适用”作为候选。叫停或纠错后直接处理任务，不要求模型宣告“我认真了/我搞错了”。用户反驳、互损或说“不是X，是Y”不自动说明机器人之前犯错；只有上下文支持时才按新前提修正。',
-  '输出紧凑JSON：第一项必须是video_request，找视频时遵循上面的精简格式。其他任务始终给出mode、answer_required、current_task、confidence、reasoning_needed、style_use、retrieval和search的allowed/fact_needed/culture_needed；只有需要检索才给查询词。其余字段有实际决定时才输出，省略无关的空字符串、默认attack/meme对象及空数组，不逐项解释。需要攻击、纠正词义、原句引用、商店或日报动作时必须保留对应字段，不能为了缩短输出丢失任务。',
+  '输出紧凑JSON：第一项必须是video_request，找视频时遵循上面的精简格式。其他任务始终给出mode、answer_required、current_task、topic_relation、confidence、reasoning_needed、style_use、retrieval和search的allowed/fact_needed/culture_needed；只有需要检索才给查询词。其余字段有实际决定时才输出，省略无关的空字符串、默认attack/meme对象及空数组，不逐项解释。需要攻击、纠正词义、原句引用、商店或日报动作时必须保留对应字段，不能为了缩短输出丢失任务。',
 ].join('\n');
 
 function text(value, max = 240) {
@@ -156,7 +158,9 @@ function videoTask(raw) {
 
 export function normalizeTurnPlan(value) {
   const body = value && typeof value === 'object' ? value : {};
-  const attackBody = body.attack && typeof body.attack === 'object' ? body.attack : {};
+  const topicRelation = choice(body.topic_relation ?? body.topicRelation, TOPIC_RELATIONS, 'continue');
+  const correction = topicRelation === 'correction';
+  const attackBody = !correction && body.attack && typeof body.attack === 'object' ? body.attack : {};
   const searchBody = body.search && typeof body.search === 'object' ? body.search : {};
   const memeBody = body.meme && typeof body.meme === 'object' ? body.meme : {};
   const factQueries = concreteQueries(searchBody.fact_queries ?? searchBody.factQueries);
@@ -167,7 +171,8 @@ export function normalizeTurnPlan(value) {
     INFORMATION_KINDS,
     'unknown',
   );
-  const mode = choice(body.mode, MODES, memeAnchor ? 'culture' : 'banter');
+  const requestedMode = choice(body.mode, MODES, memeAnchor ? 'culture' : 'banter');
+  const mode = correction && requestedMode === 'attack' ? 'explanation' : requestedMode;
   const attackDecision = choice(
     attackBody.decision,
     ATTACK_DECISIONS,
@@ -201,14 +206,14 @@ export function normalizeTurnPlan(value) {
       body.merchant_current_request ?? body.merchantCurrentRequest,
       false,
     ),
-    topicRelation: choice(body.topic_relation ?? body.topicRelation, TOPIC_RELATIONS, 'continue'),
+    topicRelation,
     answerRequired: bool(body.answer_required ?? body.answerRequired, true),
     firstBeat: choice(
       body.first_beat ?? body.firstBeat,
       FIRST_BEATS,
       memeAnchor ? 'anchor_meme' : (mode === 'verification' ? 'verdict' : 'reaction'),
     ),
-    speechAct: choice(
+    speechAct: correction && requestedMode === 'attack' ? 'correction_with_banter' : choice(
       body.speech_act ?? body.speechAct,
       SPEECH_ACTS,
       mode === 'support' ? 'follow_up'
@@ -308,7 +313,7 @@ export function buildTurnPlanPrompt(plan, options = {}) {
     plan.mode === 'support'
       ? '直接给当前求助需要的操作或支持，不宣告“我现在认真/没开玩笑”，不追加挤兑或包袱。' : '',
     plan.topicRelation === 'correction'
-      ? '本轮在纠正前提。直接按最新修正回答，不能继续维护旧答案，也不用宣告自己认错。' : '',
+      ? '本轮在纠正前提。重新核对原话、原图和对方指出的矛盾，不能继续维护旧答案，也不用宣告自己认错。有歧义就按证据讲清，别顺着代词再把人物说反。直接点出先前漏掉的关键，想损就损自己的误读，不回骂纠错的人。' : '',
   ];
   if (plan.meme?.anchor) {
     lines.push(
@@ -355,6 +360,7 @@ function imageFacts(imageAnalysis) {
     text_claims: Array.isArray(item?.textClaims) ? item.textClaims.map(line => text(line, 240)).slice(0, 24) : [],
     description: text(item?.description, 500),
     visible_text: Array.isArray(item?.visibleText) ? item.visibleText.map((line) => text(line, 160)).slice(0, 8) : [],
+    dialogue_roles: item?.dialogueRoles ?? [],
     relation: text(item?.sceneRelation ?? item?.relationship, 240),
     implied_point: text(item?.impliedPoint ?? item?.interpretation, 240),
     mechanism: text(item?.comicMechanism, 180),
