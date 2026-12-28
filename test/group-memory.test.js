@@ -533,3 +533,20 @@ test('旧 QQ 记忆可回填群事件、成员映射、引用作者和机器人�
     clock.memory.close();
   });
 });
+
+test('无附言图片各自建立引用锚点，直接回退只读消息抵达前的群聊', () => {
+  const memory = new QqGroupMemory({ databaseFilePath: ':memory:', enabledGroups: ['g'] });
+  try {
+    const add = (messageId, extra = {}) => memory.recordEvent({ groupId: 'g', userId: 'same',
+      messageId, kind: 'image', imageOnly: true, text: '[图片]', ...extra });
+    const first = add('a');
+    const second = add('b');
+    assert.notEqual(first.topicId, second.topicId);
+    assert.equal(second.status, 'ambiguous');
+    const linked = add('reply', { quotedMessageId: 'a', text: '上面那只呢', imageOnly: false });
+    assert.equal(linked.topicId, first.topicId);
+    const context = memory.resolveReplyContext({ groupId: 'g', messageId: 'b', allowDirectFallback: true });
+    assert.equal(context.history.length, 1);
+    assert.doesNotMatch(JSON.stringify(context.history), /上面那只/);
+  } finally { memory.close(); }
+});

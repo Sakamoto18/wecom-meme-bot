@@ -675,7 +675,7 @@ export class QqGroupMemory {
       `).get(groupId, row.quoted_message_id);
       exactTopicId = quoted?.topic_id ? Number(quoted.topic_id) : null;
     }
-    if (!exactTopicId && row.quoted_text) {
+    if (!exactTopicId && !event.imageOnly && row.quoted_text) {
       const quoted = database.prepare(`
         SELECT topic_id FROM qq_group_events
         WHERE group_id = ? AND topic_id IS NOT NULL AND quoted_text = ''
@@ -687,8 +687,11 @@ export class QqGroupMemory {
     if (exactTopicId) {
       return this.attachEventToTopic(eventId, exactTopicId, 1);
     }
-    const topics = this.candidateTopics(groupId, createdAt);
-    const eventTerms = keywordTerms(row.text);
+    // A captionless upload has no lexical evidence. Keep a separate anchor
+    // so an explicit reply to this exact image can still resume its thread.
+    if (event.imageOnly) this.closeStaleTopics(groupId, createdAt);
+    const topics = event.imageOnly ? [] : this.candidateTopics(groupId, createdAt);
+    const eventTerms = event.imageOnly ? [] : keywordTerms(row.text);
     const rowUser = String(row.user_id ?? '').trim();
     const ftsBoosts = this.topicFtsBoost(
       groupId,
@@ -954,12 +957,12 @@ export class QqGroupMemory {
     const rows = database.prepare(`
       SELECT id, user_id, sender_name, quoted_text, text, author_type, created_at, topic_id
       FROM qq_group_events
-      WHERE group_id = ?
+      WHERE group_id = ? AND id < ?
       ORDER BY id DESC
       LIMIT ?
-    `).all(normalizedGroupId, this.directContextMessages).reverse();
+    `).all(normalizedGroupId, state.eventId, this.directContextMessages).reverse();
     const history = fitEventRows(
-      rows.filter((row) => Number(row.id) !== Number(state.eventId)),
+      rows,
       this.directContextMessages,
       this.directContextCharacters,
     )

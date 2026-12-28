@@ -74,3 +74,21 @@ test('空消息、纯艾特催促和旁观转发不抢占已有答案，真实�
   second.finish();
   assert.equal(turns.turns.size, 0);
 });
+
+test('同人换图、改引用或转问别的机器人时不拼接旧任务，原回答仍可发送', () => {
+  for (const next of [{ imageBase64s: ['other'], hasImage: true }, { quotedMessageId: 'another' },
+    { addressedToOtherBot: true, mentions: [{ userId: 'elsewhere' }] }]) {
+    const turns = new QqFollowupTurns();
+    const prior = turns.accept(payload({ text: '这是白狗吗', messageId: '1', hasImage: true,
+      imageBase64s: ['dog'], quotedMessageId: 'owner' }), { direct: true });
+    const fresh = payload({ text: '新话题', messageId: '2', ...next });
+    const current = turns.accept(fresh, { direct: !next.addressedToOtherBot });
+    assert.equal(prior.stale(), false);
+    assert.equal(fresh.text, '新话题');
+    assert.deepEqual(fresh.imageBase64s, next.imageBase64s ?? []);
+    prior.finish();
+    assert.equal(turns.turns.size, current ? 1 : 0);
+    current?.finish();
+    assert.equal(turns.accept(payload({ text: '普通后续', messageId: '3' })), null);
+  }
+});

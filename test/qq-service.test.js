@@ -5579,3 +5579,128 @@ test('同群已在学习的视频被再次直接提问时仍有回复', async ()
   assert.equal(result.mode, 'learning-pending');
   assert.ok(result.messages.some(message => message.type === 'text' && message.text.trim()));
 });
+
+test('跨图主动回复按本轮取证，点名别的 bot 不抢答，不能把白狗问题套到文字截图上', async (t) => {
+  let now = 1_000_000;
+  const groupMemory = new QqGroupMemory({ databaseFilePath: ':memory:', enabledGroups: ['g'],
+    referenceBotsByGroup: new Map([['g', ['reference']]]), now: () => now });
+  t.after(() => groupMemory.close());
+  groupMemory.buildStylePrompt = () => '基于当前画面自然接话';
+  const dog = (await createPng(32, 32, 0xffffffff)).toString('base64');
+  const screen = (await createPng(32, 32, 0x111111ff)).toString('base64');
+  const decisions = [], plans = [];
+  const planner = new ReplyTurnPlanner({ chatClient: { isConfigured: true, async complete(_h, input, options) {
+    plans.push({ input, options });
+    return JSON.stringify({ history_ids: [], image_ids: [], video_request: null });
+  } } });
+  const conversationStore = new QqMemoryStore({ databaseFilePath: ':memory:', now: () => now });
+  t.after(() => conversationStore.close());
+  const { service, calls } = createService({ now: () => now, groupMemory, conversationStore, replyTurnPlanner: planner,
+    peerBotUsers: ['peer'], activeReplyDecider: {
+      isEligible: () => true,
+      async shouldReply(input) {
+        decisions.push(input);
+        return { reply: Boolean(input.payload.passiveImageText), reason: 'ai-help' };
+      },
+    } });
+  service.preparePassiveImage = async payload => ({
+    prepared: await prepareImageBlocks(payload), text: '纯陪吃饭的文字截图',
+    analysis: { items: [{ index: 1, description: payload.messageId === 'dog' ? '戴着粉色圈的白狗' : '纯陪吃饭的文字截图' }] },
+  });
+  const send = (message_id, extra) => service.handleMessage({ message_type: 'group', group_id: 'g',
+    bot_user_id: 'bot', user_id: 'asker', observe_only: true, message_id, ...extra });
+  await send('dog', { user_id: 'owner', image_base64s: [dog] });
+  const first = groupMemory.getEventState('g', 'dog');
+  calls.length = decisions.length = plans.length = 0;
+  for (const id of ['reference', 'peer']) {
+    const asked = await send(id, { text: '这是雄狮吗', mentions: [{ user_id: id }],
+      quoted_message_id: 'dog', quoted_user_id: 'owner', quoted_image_base64s: [dog] });
+    assert.equal(asked.messages.length, 0);
+    assert.equal(groupMemory.getEventState('g', id).topicId, null);
+  }
+  assert.equal(decisions.length + calls.length + plans.length, 0);
+  now += 36_000;
+  const response = await send('screen', { image_base64s: [screen] });
+  assert.equal(response.active_reply, true);
+  assert.notEqual(groupMemory.getEventState('g', 'screen').topicId, first.topicId);
+  assert.deepEqual(decisions.at(-1).contextImageCandidates, []);
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0].options.usageSource, 'reply-turn-plan');
+  assert.match(plans[0].options.sharedContext, /其他机器人/);
+  assert.match(plans[0].options.sharedContext, /纯陪吃饭/);
+  assert.deepEqual(plans[0].input.filter(b => b.type === 'image_url').map(b => b.image_url.url.split(',')[1]), [screen]);
+  const final = calls.at(-1);
+  assert.deepEqual(final.history, []);
+  assert.match(JSON.stringify(final.modelInput), /纯陪吃饭/);
+  assert.doesNotMatch(JSON.stringify(final), /雄狮|戴着粉色圈的白狗|请结合画面线索和可核实/);
+  assert.deepEqual(final.modelInput.filter(b => b.type === 'image_url').map(b => b.image_url.url.split(',')[1]), [screen]);
+  const both = await send('both', { observe_only: false, text: '你们怎么看', mentions: [
+    { user_id: 'reference' }, { user_id: 'bot' }] });
+  assert.ok(both.messages.length);
+});
+
+test('主动追问和引用机器人上一答都能选回原图，穿插同人、他人新图也不会换图', async () => {
+  let now = 1_000_000, output = 'select';
+  const original = (await createPng(32, 32, 0x111100ff)).toString('base64');
+  const intervening = (await createPng(32, 32, 0xffff00ff)).toString('base64');
+  const plans = [];
+  const planner = new ReplyTurnPlanner({ chatClient: { isConfigured: true, async complete(_h, input, options) {
+    const data = JSON.parse(options.sharedContext.split('\n').at(-1));
+    plans.push({ input, ...data, context: options.sharedContext });
+    if (output === 'timeout') throw Error('timeout');
+    const image = data.image_candidates?.find(c => c.messageId === 'original');
+    return JSON.stringify({ history_ids: [], video_request: null,
+      image_ids: output === 'invalid' ? [999] : output === 'select' && image ? [image.id] : [] });
+  } } });
+  const { service, calls } = createService({ now: () => now, replyTurnPlanner: planner,
+    activeReplyDecider: { shouldReply: async () => ({ reply: true, reason: 'engagement-followup-must' }) } });
+  const base = { message_type: 'group', group_id: 'g', user_id: 'asker', bot_user_id: 'bot' };
+  const first = await service.handleMessage({ ...base, message_id: 'first', text: '这个圈怎么戴的',
+    mentions: [{ user_id: 'bot' }], recent_group_context: { group_id: 'g',
+      messages: [{ message_id: 'original', user_id: 'owner', text: '[图片]' }],
+      images: [{ message_id: 'original', base64: original }] } });
+  const firstAnswer = first.messages[0].text;
+  now += 185_000;
+  for (const id of ['asker', 'other']) {
+    service.rememberContextImages('group:g', (await prepareImageBlocks({ imageBase64s: [intervening] })).blocks,
+      null, { msgid: id + '-new', from: { userid: id } });
+  }
+  const pixels = () => (Array.isArray(calls.at(-1).modelInput) ? calls.at(-1).modelInput : [])
+    .filter(b => b.type === 'image_url').map(b => b.image_url.url.split(',')[1]);
+  await service.handleMessage({ ...base, text: '那耳朵呢', message_id: 'next', observe_only: true });
+  assert.equal(plans.at(-1).image_candidates.length, 3);
+  const source = plans.at(-1).image_candidates.find(c => c.messageId === 'original');
+  assert.equal(source.userId, 'owner');
+  assert.equal(source.discussion.asker, 'asker');
+  assert.equal(source.discussion.answer, firstAnswer);
+  assert.deepEqual(pixels(), [original]);
+  for (output of ['select', 'empty', 'invalid', 'timeout']) {
+    await service.handleMessage({ ...base, message_id: 'quoted-' + output,
+      quoted_user_id: 'bot', quoted_message_id: 'outgoing-qq-id', quoted_text: firstAnswer, text: '你再看看耳朵' });
+    assert.deepEqual(plans.at(-1).image_candidates.map(c => c.messageId), ['original']);
+    assert.ok(plans.at(-1).context.includes(firstAnswer));
+    assert.deepEqual(pixels(), output === 'select' ? [original] : []);
+    assert.deepEqual(calls.at(-1).history, []);
+  }
+  now += 16 * 60_000;
+  assert.deepEqual(service.contextImageCandidates('group:g'), []);
+});
+
+test('主动回复规划空选或异常不回填错误匹配的话题、摘要或原始记录', async () => {
+  for (const output of ['{"history_ids":[]}', '{"history_ids":[999]}', null]) {
+    const planner = new ReplyTurnPlanner({ chatClient: { isConfigured: true, async complete() {
+      if (output === null) throw Error('timeout');
+      return output;
+    } } });
+    const { service, calls } = createService({ replyTurnPlanner: planner });
+    const message = buildQqCompatibleMessage(normalizeQqPayload({
+      message_type: 'group', group_id: 'g', user_id: 'asker', text: '这个新问题怎么看',
+    }));
+    const history = [{ role: 'user', content: '旧问题不能回填' }];
+    await service.replyConversation(message, '这个新问题怎么看', '群友', { activeReply: true,
+      turnSnapshot: { history, summary: '旧摘要不能回填' },
+      topicContext: { status: 'matched', history, prompt: '旧话题不能回填' } });
+    assert.deepEqual(calls.at(-1).history, []);
+    assert.doesNotMatch(JSON.stringify(calls.at(-1)), /不能回填/);
+  }
+});
