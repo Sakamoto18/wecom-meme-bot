@@ -1,0 +1,201 @@
+"""Opt-in OneBot greetings after a continuous period without a group message."""
+import asyncio
+import base64
+from io import BytesIO
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+
+from PIL import Image
+
+from .adapters.types import delivery_receipt
+from .reply_activity import track_reply
+
+
+COMMANDS = {'/进场添加', '/进场删除', '/进场列表', '/进场预览'}
+USAGE = '私聊发送 /进场添加 群号 QQ号 30m 欢迎词 并附一张动图。可用 {at} 指定艾特位置。\n/进场列表 [群号]\n/进场预览 群号 QQ号\n/进场删除 群号 QQ号'
+MAX_GIF = 10 * 1024 * 1024
+
+
+def validate_gif(data):
+    if not data or len(data) > MAX_GIF:
+        raise ValueError('请附一张不超过 10 MB 的 GIF 动图。')
+    try:
+        with Image.open(BytesIO(data), formats=['GIF']) as image:
+            if not image.is_animated:
+                raise ValueError
+            image.seek(1)
+            image.load()
+    except Exception as error:
+        raise ValueError('没有读到多帧 GIF，请发送原动图，旧设置已保留。') from error
+
+
+def segments(user, caption, gif, *, preview=False):
+    before, marker, after = caption.partition('{at}')
+    message = [
+        {'type': 'image', 'data': {'file': 'base64://' + base64.b64encode(gif).decode('ascii')}},
+        {'type': 'text', 'data': {'text': '\n' + before + ('' if marker else '\n')}},
+        {'type': 'text', 'data': {'text': '@' + user}} if preview else {'type': 'at', 'data': {'qq': user}},
+    ]
+    if after:
+        message.append({'type': 'text', 'data': {'text': after}})
+    return message
+
+
+class Entrances:
+    def __init__(self, path='data/plugin_data/longtu_entrance.sqlite'):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path, timeout=0.2)
+        # Keep frequently updated timestamps separate from the original GIF bytes.
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS rules (
+                gid TEXT, uid TEXT, seconds INTEGER NOT NULL, caption TEXT NOT NULL,
+                gif BLOB NOT NULL, PRIMARY KEY(gid, uid));
+            CREATE TABLE IF NOT EXISTS activity (
+                gid TEXT, uid TEXT, last_at INTEGER NOT NULL, last_id TEXT NOT NULL,
+                PRIMARY KEY(gid, uid));
+        """)
+        self.targets = set(self.db.execute('SELECT gid, uid FROM rules'))
+        self.refresh_at = time.monotonic() + 5
+        self.version = self.db.execute('PRAGMA data_version').fetchone()
+        self.tasks = set()
+
+    def configure(self, key, seconds, caption, gif, now):
+        if not all(re.fullmatch('[1-9][0-9]{0,18}', x) for x in key):
+            raise ValueError('群号和 QQ 号应为数字。')
+        if not 60 <= seconds <= 365 * 86400 or not 0 < len(caption.strip()) <= 500 or caption.count('{at}') > 1:
+            raise ValueError('请填写有效间隔和 1～500 字的欢迎词，{at} 最多出现一次。')
+        validate_gif(gif)
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO rules VALUES (?,?,?,?,?)', (*key, seconds, caption, gif))
+            self.db.execute('INSERT OR REPLACE INTO activity VALUES (?,?,?,?)', (*key, int(now), ''))
+        self.targets.add(key)
+
+    def remove(self, key):
+        with self.db:
+            self.db.execute('DELETE FROM rules WHERE gid=? AND uid=?', key)
+            self.db.execute('DELETE FROM activity WHERE gid=? AND uid=?', key)
+        self.targets.discard(key)
+
+    def content(self, key):
+        return self.db.execute('SELECT caption, gif FROM rules WHERE gid=? AND uid=?', key).fetchone()
+
+    def record(self, key, timestamp, message_id, now):
+        """Advance the silence window on every message, before any network await."""
+        if key not in self.targets or not message_id:
+            return None
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            row = self.db.execute('SELECT last_at,last_id,seconds FROM activity JOIN rules USING(gid,uid) '
+                                  'WHERE gid=? AND uid=?', key).fetchone()
+            if not row or timestamp <= row[0] or row[1] == message_id:
+                return None
+            self.db.execute('UPDATE activity SET last_at=?,last_id=? WHERE gid=? AND uid=?',
+                            (timestamp, message_id, *key))
+            # Delayed backlog updates the clock but must not cause a stale greeting.
+            if timestamp - row[0] >= row[2] and now - timestamp <= 60:
+                return self.content(key)
+        return None
+
+    def observe(self, bridge, event, logger):
+        if event.is_private_chat():
+            return
+        # An operator may import a GIF through the same store while the bot runs.
+        # Poll only the SQLite change counter on incoming traffic, never the GIFs.
+        if time.monotonic() >= self.refresh_at:
+            self.refresh_at = time.monotonic() + 5
+            version = self.db.execute('PRAGMA data_version').fetchone()
+            if version != self.version:
+                self.targets = set(self.db.execute('SELECT gid, uid FROM rules'))
+                self.version = version
+        key = str(event.get_group_id()), str(event.get_sender_id())
+        if key not in self.targets or key[1] == str(event.get_self_id()) or not bridge._group_is_allowed(event):
+            return
+        raw = event.message_obj.raw_message
+        if raw.get('post_type') != 'message' or raw.get('message_type') != 'group':
+            return
+        now = int(time.time())
+        sent = min(int(raw.get('time') or now), now)
+        content = self.record(key, sent, str(event.message_obj.message_id or ''), now)
+        if content:
+            task = asyncio.create_task(_send_greeting(bridge, event, logger, key, content))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    async def close(self):
+        if self.tasks:
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+        self.db.close()
+
+    async def handle(self, bridge, event, text, logger):
+        try:
+            self.observe(bridge, event, logger)
+        except Exception as error:
+            logger.warning(f'进场计时失败，继续处理聊天：{type(error).__name__}')
+        if not text or text.split(maxsplit=1)[0] not in COMMANDS:
+            return False
+        try:
+            if event.is_private_chat() and str(event.get_sender_id()) != str(event.get_self_id()):
+                try:
+                    result = await self.manage(bridge, event, text)
+                except ValueError as error:
+                    result = str(error)
+                if result:
+                    await bridge._send_onebot_segments(event, [{'type': 'text', 'data': {'text': result}}])
+        except Exception as error:
+            logger.warning(f'进场管理失败：{type(error).__name__}')
+        finally:
+            event.stop_event()
+        return True
+
+    async def manage(self, bridge, event, text):
+        sender = str(event.get_sender_id())
+        admins = {s.strip() for s in os.getenv('LONGTU_QQ_ADMIN_USERS', '').split(',') if s.strip()}
+        if sender not in admins:
+            return '只有超级管理员可以设置进场特效。'
+        parts = text.split(maxsplit=4)
+        command = parts[0]
+        if command == '/进场列表' and len(parts) <= 2:
+            rows = self.db.execute('SELECT gid,uid,seconds,caption FROM rules ORDER BY gid,uid')
+            return '\n'.join(f'群 {g} · QQ {u} · {s // 60} 分钟 · {c}' for g, u, s, c in rows
+                              if len(parts) == 1 or g == parts[1]) or '没有进场特效。'
+        if len(parts) != (5 if command == '/进场添加' else 3):
+            return USAGE
+        group, user = parts[1:3]
+        key = (group, user)
+        if command == '/进场删除':
+            if key not in self.targets:
+                return '未找到这条进场特效。'
+            self.remove(key)
+            return f'已删除群 {group} 中 QQ {user} 的进场特效。'
+        groups = bridge._allowed_groups()
+        if groups and group not in groups:
+            return '该群未开启机器人。'
+        if command == '/进场添加':
+            match = re.fullmatch(r'([1-9][0-9]{0,5})(m|h|分钟|小时)', parts[3])
+            if not match or user == str(event.get_self_id()):
+                return USAGE
+            seconds = int(match[1]) * (60 if match[2] in ('m', '分钟') else 3600)
+            images = await bridge._image_base64s(event.get_messages(), limit=2)
+            if len(images) != 1:
+                return '请把一张 GIF 动图和添加指令放在同一条私聊消息中。'
+            data = base64.b64decode(images[0], validate=True)
+            self.configure(key, seconds, parts[4], data, time.time())
+            return f'已设置群 {group} 中 QQ {user} 的进场特效。连续沉默 {seconds // 60} 分钟后首次发言触发。'
+        content = self.content(key)
+        if not content:
+            return '未找到这条进场特效。'
+        await asyncio.wait_for(bridge._send_onebot_segments(event, segments(user, *content, preview=True)), 20)
+        return ''
+
+
+@track_reply
+async def _send_greeting(bridge, event, logger, key, content):
+    try:
+        result = await asyncio.wait_for(bridge._send_onebot_segments(event, segments(key[1], *content)), 20)
+        receipt = delivery_receipt(result)
+        logger.info(f'进场特效 group={key[0]} outcome={receipt.outcome} receipt={receipt.message_id}')
+    except Exception as error:
+        logger.warning(f'进场特效未确认送达，不重发 group={key[0]} {type(error).__name__}')

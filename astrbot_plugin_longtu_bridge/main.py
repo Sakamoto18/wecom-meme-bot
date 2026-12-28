@@ -19,6 +19,7 @@ from .qq_sticker import QqSticker
 from .crazy_thursday import generate_crazy_thursday_copy, nearby_holiday_context, parse_crazy_thursday_entry_command
 from .group_context import fetch_recent_group_context
 from .reply_activity import activity_for, track_reply
+from .entrance_effect import Entrances
 
 import aiohttp
 from aiohttp import web
@@ -247,6 +248,11 @@ class LongtuQqBridge(Star):
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=timeout_seconds),
         )
+        try:
+            self.entrances = Entrances()
+            logger.info(f'进场特效已加载 {len(self.entrances.targets)} 条')
+        except Exception as error:
+            logger.warning(f'进场特效不可用，继续处理聊天：{type(error).__name__}')
         await self._start_internal_send_server()
         if self._daily_report_enabled():
             self.report_task = asyncio.create_task(
@@ -3315,6 +3321,9 @@ class LongtuQqBridge(Star):
     async def on_qq_message(self, event: AstrMessageEvent):
         """回复唤醒消息，并静默观察允许群中的普通消息。"""
         merchant_text = (self._raw_text(event) or event.message_str or '').strip()
+        entrances = getattr(self, 'entrances', None)
+        if entrances and await entrances.handle(self, event, merchant_text, logger):
+            return
         if merchant_text == '/远行商人':
             try:
                 if str(event.get_sender_id()) != str(event.get_self_id()):
@@ -3868,6 +3877,8 @@ class LongtuQqBridge(Star):
             event.stop_event()
 
     async def terminate(self):
+        if getattr(self, 'entrances', None):
+            await self.entrances.close()
         if getattr(self, 'video_delivery_cache', None):
             await self.video_delivery_cache.close()
         self.report_stop.set()

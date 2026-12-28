@@ -1,0 +1,172 @@
+"""No QQ traffic. Exercise the real sliding clock, original GIF and OneBot segments."""
+import asyncio
+import base64
+from io import BytesIO
+import os
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from PIL import Image
+
+from astrbot_plugin_longtu_bridge.entrance_effect import Entrances, segments
+
+
+PAIR = ('10001', '20002')
+CAPTION = '热烈欢迎回来！'
+
+
+def picture(animated=True):
+    buffer = BytesIO()
+    first = Image.new('RGB', (8, 8), 'red')
+    first.save(buffer, format='GIF', save_all=animated,
+               append_images=[Image.new('RGB', (8, 8), 'blue')] if animated else [],
+               loop=0, duration=100)
+    return buffer.getvalue()
+
+
+class EntranceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / 'test.sqlite'
+        self.store = Entrances(self.path)
+        self.t = int(time.time())
+        self.gif = picture()
+        self.store.configure(PAIR, 1800, CAPTION, self.gif, self.t - 1800)
+        self.logger = Mock()
+        self.bridge = SimpleNamespace(
+            _group_is_allowed=lambda e: True, _allowed_groups=lambda: {PAIR[0]},
+            _image_base64s=AsyncMock(return_value=[base64.b64encode(self.gif).decode()]),
+            _send_onebot_segments=AsyncMock(return_value={'message_id': 123}))
+        self.event = SimpleNamespace(
+            get_self_id=lambda: '50005', is_private_chat=lambda: False,
+            get_group_id=lambda: PAIR[0], get_sender_id=lambda: PAIR[1], get_messages=lambda: [],
+            message_obj=SimpleNamespace(message_id='7', raw_message={
+                'post_type': 'message', 'message_type': 'group', 'time': self.t,
+                'message': [{'type': 'image', 'data': {}}]}))
+
+    async def asyncTearDown(self):
+        await self.store.close()
+        self.tmp.cleanup()
+
+    def test_every_message_restarts_window_and_exact_boundary_is_inclusive(self):
+        last = self.t - 1800
+        for i, gap in enumerate([1740, 60, 1740, 1799, 10, 1, 1799]):
+            last += gap
+            self.assertIsNone(self.store.record(PAIR, last, str(i), last))
+        last += 1800
+        self.assertEqual(self.store.record(PAIR, last, '8', last), (CAPTION, self.gif))
+        self.assertIsNone(self.store.record(PAIR, last + 1, '9', last + 1))
+        self.assertIsNone(self.store.record(PAIR, last + 1800, '10', last + 1800))
+        self.assertIsNotNone(self.store.record(PAIR, last + 3600, '11', last + 3600))
+
+    def test_duplicate_old_newer_and_delayed_events(self):
+        self.assertIsNotNone(self.store.record(PAIR, self.t, 'a', self.t))
+        self.assertIsNone(self.store.record(PAIR, self.t + 1800, 'a', self.t + 1800))
+        self.assertIsNone(self.store.record(PAIR, self.t - 4000, 'old', self.t))
+        self.assertIsNone(self.store.record(PAIR, self.t + 100, 'b', self.t + 100))
+        self.assertIsNone(self.store.record(PAIR, self.t + 2000, 'c', self.t + 2120))
+        self.assertIsNone(self.store.record(PAIR, self.t + 2121, 'd', self.t + 2121))
+
+    async def test_configured_member_only_and_restart(self):
+        self.assertIsNone(self.store.record(('10000', PAIR[1]), self.t - 5, 'other', self.t))
+        self.assertIsNone(self.store.record((PAIR[0], '30003'), self.t - 5, 'other', self.t))
+        self.assertIsNotNone(self.store.record(PAIR, self.t, 'first', self.t))
+        await self.store.close()
+        self.store = Entrances(self.path)
+        self.assertIsNone(self.store.record(PAIR, self.t + 1799, 'next', self.t + 1799))
+        self.assertEqual(self.store.record(PAIR, self.t + 3599, 'later', self.t + 3599), (CAPTION, self.gif))
+
+    async def test_image_only_and_burst_send_one_original_gif_caption_and_one_real_at(self):
+        for i in range(5):
+            self.event.message_obj.message_id = str(i)
+            self.store.observe(self.bridge, self.event, self.logger)
+        await asyncio.gather(*self.store.tasks)
+        self.bridge._send_onebot_segments.assert_awaited_once()
+        event, parts = self.bridge._send_onebot_segments.call_args.args
+        self.assertIs(event, self.event)
+        self.assertEqual([p['type'] for p in parts], ['image', 'text', 'at'])
+        self.assertEqual(base64.b64decode(parts[0]['data']['file'].split('://')[1]), self.gif)
+        self.assertEqual(parts[1]['data']['text'], '\n' + CAPTION + '\n')
+        self.assertEqual(parts[2]['data']['qq'], PAIR[1])
+
+    async def test_failed_send_is_not_retried_and_activity_finishes(self):
+        self.bridge._send_onebot_segments.side_effect = asyncio.TimeoutError()
+        self.store.observe(self.bridge, self.event, self.logger)
+        await asyncio.gather(*self.store.tasks)
+        self.store.observe(self.bridge, self.event, self.logger)
+        self.bridge._send_onebot_segments.assert_awaited_once()
+        self.logger.warning.assert_called_once()
+        self.assertEqual(self.bridge._reply_activity.active, 0)
+
+    async def test_nonmessage_self_private_and_disabled_group_do_not_move_clock(self):
+        raw = self.event.message_obj.raw_message
+        raw['post_type'] = 'notice'
+        self.store.observe(self.bridge, self.event, self.logger)
+        raw['post_type'] = 'message'
+        for change in [dict(get_self_id=lambda: PAIR[1]), dict(is_private_chat=lambda: True)]:
+            with patch.multiple(self.event, **change):
+                self.store.observe(self.bridge, self.event, self.logger)
+        self.bridge._group_is_allowed = lambda e: False
+        self.store.observe(self.bridge, self.event, self.logger)
+        self.assertFalse(self.store.tasks)
+        self.assertIsNotNone(self.store.record(PAIR, self.t, 'msg', self.t))
+
+    async def test_management_admin_permissions_allowlist_and_preview(self):
+        self.event.is_private_chat = lambda: True
+        run = lambda text: self.store.manage(self.bridge, self.event, text)
+        cmd = '/进场添加 10001 30003 30m 你好 {at} 欢迎！'
+        with patch.dict(os.environ, LONGTU_QQ_ADMIN_USERS='999'):
+            self.assertIn('只有超级管理员', await run(cmd))
+            self.bridge._image_base64s.assert_not_awaited()
+        with patch.dict(os.environ, LONGTU_QQ_ADMIN_USERS='999, 20002'):
+            self.assertIn('未开启', await run(cmd.replace('10001', '10002')))
+            self.assertIn('30 分钟', await run(cmd))
+            self.assertIn('30003', await run('/进场列表 10001'))
+            self.assertIn('360 分钟', await run(cmd.replace('30m', '6h')))
+            self.assertEqual(await run('/进场预览 10001 30003'), '')
+            parts = self.bridge._send_onebot_segments.call_args.args[1]
+            self.assertEqual(''.join(p['data']['text'] for p in parts[1:]), '\n你好 @30003 欢迎！')
+            self.assertNotIn('at', [p['type'] for p in parts])
+            self.assertIn('已删除', await run('/进场删除 10001 30003'))
+            self.assertNotIn(('10001', '30003'), self.store.targets)
+            self.assertIsNone(self.store.content(('10001', '30003')))
+
+    def test_explicit_at_position_and_no_loss_from_invalid_replacement(self):
+        parts = segments(PAIR[1], '欢迎 {at} 归来', self.gif)
+        self.assertEqual([p['type'] for p in parts], ['image', 'text', 'at', 'text'])
+        for gif in (picture(False), b'not a gif'):
+            with self.assertRaises(ValueError):
+                self.store.configure(PAIR, 1800, 'replacement', gif, self.t)
+        with self.assertRaises(ValueError):
+            self.store.configure(PAIR, 1800, '{at} {at}', self.gif, self.t)
+        self.assertEqual(self.store.content(PAIR), (CAPTION, self.gif))
+        self.assertIsNotNone(self.store.record(PAIR, self.t, 'new', self.t))
+
+    async def test_external_import_refreshes_on_group_traffic_without_restart(self):
+        self.store.remove(PAIR)
+        importer = Entrances(self.path)
+        importer.configure(PAIR, 1800, CAPTION, self.gif, self.t - 1800)
+        await importer.close()
+        self.store.refresh_at = 0
+        self.assertFalse(await self.store.handle(self.bridge, self.event, '在吗', self.logger))
+        await asyncio.gather(*self.store.tasks)
+        self.bridge._send_onebot_segments.assert_awaited_once()
+
+    async def test_management_is_consumed_only_as_a_command_and_never_runs_in_group(self):
+        self.event.stop_event = Mock()
+        cmd = '/进场删除 10001 20002'
+        with patch.dict(os.environ, LONGTU_QQ_ADMIN_USERS=PAIR[1]):
+            self.event.message_obj.raw_message['time'] -= 1
+            self.assertTrue(await self.store.handle(self.bridge, self.event, cmd, self.logger))
+            self.assertIn(PAIR, self.store.targets)
+            self.bridge._send_onebot_segments.assert_not_awaited()
+            self.assertFalse(await self.store.handle(self.bridge, self.event, '看看 ' + cmd, self.logger))
+            self.event.is_private_chat = lambda: True
+            self.assertTrue(await self.store.handle(self.bridge, self.event, cmd, self.logger))
+            self.assertNotIn(PAIR, self.store.targets)
+            self.bridge._send_onebot_segments.assert_awaited_once()
+            self.assertEqual(self.event.stop_event.call_count, 2)
