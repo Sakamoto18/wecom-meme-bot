@@ -19,9 +19,9 @@ PAIR = ('10001', '20002')
 CAPTION = '热烈欢迎回来！'
 
 
-def picture(animated=True):
+def picture(animated=True, color='red'):
     buffer = BytesIO()
-    first = Image.new('RGB', (8, 8), 'red')
+    first = Image.new('RGB', (8, 8), color)
     first.save(buffer, format='GIF', save_all=animated,
                append_images=[Image.new('RGB', (8, 8), 'blue')] if animated else [],
                loop=0, duration=100)
@@ -170,3 +170,88 @@ class EntranceTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(PAIR, self.store.targets)
             self.bridge._send_onebot_segments.assert_awaited_once()
             self.assertEqual(self.event.stop_event.call_count, 2)
+
+    def snapshot(self):
+        return self.store.db.execute(
+            'SELECT caption, seconds, gif, last_at, last_id FROM rules JOIN activity USING(gid,uid) '
+            'WHERE gid=? AND uid=?', PAIR).fetchone()
+
+    async def private_command(self, text, admin=True):
+        self.event.is_private_chat = lambda: True
+        self.event.stop_event = Mock()
+        self.bridge._send_onebot_segments.reset_mock()
+        with patch.dict(os.environ, LONGTU_QQ_ADMIN_USERS=PAIR[1] if admin else '88888'):
+            self.assertTrue(await self.store.handle(self.bridge, self.event, text, self.logger))
+        self.event.stop_event.assert_called_once()
+        self.bridge._send_onebot_segments.assert_awaited_once()
+        return self.bridge._send_onebot_segments.call_args.args[1][0]['data']['text']
+
+    async def test_edit_text_and_duration_independently_from_actual_last_message(self):
+        self.store.record(PAIR, self.t, 'first', self.t)
+        caption = '欢迎 {at} 回来！\n一起  玩 👏🏻'
+        self.assertIn('已更新', await self.private_command('/进场文案 10001 20002 ' + caption))
+        self.assertEqual(self.snapshot(), (caption, 1800, self.gif, self.t, 'first'))
+        self.assertIn('60 分钟', await self.private_command('/进场冷却 10001 20002 1小时'))
+        self.assertEqual(self.snapshot(), (caption, 3600, self.gif, self.t, 'first'))
+        self.assertIsNone(self.store.record(PAIR, self.t + 1800, 'second', self.t + 1800))
+        self.assertIn('5 分钟', await self.private_command('/进场冷却 10001 20002 5m'))
+        self.assertEqual(self.snapshot(), (caption, 300, self.gif, self.t + 1800, 'second'))
+        self.assertEqual(self.store.record(PAIR, self.t + 2100, 'third', self.t + 2100),
+                         (caption, self.gif))
+        self.bridge._image_base64s.assert_not_awaited()
+
+    async def test_replace_gif_preserves_edits_and_activity_during_download(self):
+        other = picture(color='green')
+        self.assertNotEqual(other, self.gif)
+
+        async def download(*args, **kwargs):
+            self.store.record(PAIR, self.t, 'during', self.t)
+            await self.store.manage(self.bridge, self.event, '/进场文案 10001 20002 新文案')
+            await self.store.manage(self.bridge, self.event, '/进场冷却 10001 20002 2h')
+            return [base64.b64encode(other).decode()]
+
+        self.bridge._image_base64s.side_effect = download
+        self.assertIn('已更新动图', await self.private_command('/进场换图 10001 20002'))
+        self.assertEqual(self.snapshot(), ('新文案', 7200, other, self.t, 'during'))
+        await self.store.close()
+        self.store = Entrances(self.path)
+        self.assertEqual(self.snapshot(), ('新文案', 7200, other, self.t, 'during'))
+
+    async def test_invalid_edits_do_not_touch_rule_or_clock(self):
+        before = self.snapshot()
+        for cmd in ('/进场文案 10001 20002  ', '/进场文案 10001 20002 {at}{at}',
+                    '/进场文案 10001 20002 ' + '哈' * 501, '/进场冷却 10001 20002 0m',
+                    '/进场冷却 10001 20002 999999h', '/进场冷却 10001 20002 15m 多余参数',
+                    '/进场换图 10001 20002 不需要文字', '/进场列表 10001 20002'):
+            self.assertNotIn('已更新', await self.private_command(cmd))
+            self.assertEqual(self.snapshot(), before)
+        self.bridge._image_base64s.assert_not_awaited()
+        for images in ([], ['bad'], ['one', 'two'], [base64.b64encode(picture(False)).decode()]):
+            self.bridge._image_base64s.return_value = images
+            self.assertNotIn('已更新', await self.private_command('/进场换图 10001 20002'))
+            self.assertEqual(self.snapshot(), before)
+
+    async def test_edits_require_admin_private_existing_rule_and_enabled_group(self):
+        before = self.snapshot()
+        for cmd in ('/进场文案 10001 20002 新的文字', '/进场冷却 10001 20002 90分钟', '/进场换图 10001 20002'):
+            self.assertIn('只有超级管理员', await self.private_command(cmd, admin=False))
+            self.assertIn('未找到', await self.private_command(cmd.replace('20002', '30003')))
+            self.assertIn('未开启', await self.private_command(cmd.replace('10001', '40004')))
+            self.event.is_private_chat = lambda: False
+            self.event.message_obj.raw_message['time'] = self.t - 1800
+            self.bridge._send_onebot_segments.reset_mock()
+            with patch.dict(os.environ, LONGTU_QQ_ADMIN_USERS=PAIR[1]):
+                self.assertTrue(await self.store.handle(self.bridge, self.event, cmd, self.logger))
+            self.bridge._send_onebot_segments.assert_not_awaited()
+            self.assertEqual(self.snapshot(), before)
+        self.bridge._image_base64s.assert_not_awaited()
+        self.assertEqual(self.store.targets, {PAIR})
+
+    async def test_gif_download_does_not_recreate_a_deleted_rule(self):
+        async def download(*args, **kwargs):
+            self.store.remove(PAIR)
+            return [base64.b64encode(self.gif).decode()]
+
+        self.bridge._image_base64s.side_effect = download
+        self.assertIn('已删除', await self.private_command('/进场换图 10001 20002'))
+        self.assertIsNone(self.snapshot())

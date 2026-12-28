@@ -14,9 +14,42 @@ from .adapters.types import delivery_receipt
 from .reply_activity import track_reply
 
 
-COMMANDS = {'/进场添加', '/进场删除', '/进场列表', '/进场预览'}
-USAGE = '私聊发送 /进场添加 群号 QQ号 30m 欢迎词 并附一张动图。可用 {at} 指定艾特位置。\n/进场列表 [群号]\n/进场预览 群号 QQ号\n/进场删除 群号 QQ号'
+COMMANDS = {'/进场添加', '/进场文案', '/进场冷却', '/进场换图', '/进场删除', '/进场列表', '/进场预览'}
+USAGE = (
+    '超管私聊 · 进场特效\n'
+    '/进场添加 群号 QQ号 30m 欢迎词（同条附 GIF，覆盖会重新计时）\n'
+    '/进场文案 群号 QQ号 新欢迎词\n'
+    '/进场冷却 群号 QQ号 30m\n'
+    '/进场换图 群号 QQ号（同条附 GIF）\n'
+    '/进场列表 [群号]\n/进场预览 群号 QQ号\n/进场删除 群号 QQ号\n'
+    '单项修改保留上次发言时间。欢迎词中可用一次 {at} 指定艾特位置。'
+)
 MAX_GIF = 10 * 1024 * 1024
+
+
+def interval_seconds(text):
+    match = re.fullmatch(r'([1-9][0-9]{0,5})(m|h|分钟|小时)', text)
+    if not match:
+        raise ValueError('请填写时长，如 30m、30分钟、6h 或 6小时。')
+    seconds = int(match[1]) * (60 if match[2] in ('m', '分钟') else 3600)
+    if seconds > 365 * 86400:
+        raise ValueError('间隔最长为 365 天。')
+    return seconds
+
+
+def validate_caption(caption):
+    if not 0 < len(caption.strip()) <= 500 or caption.count('{at}') > 1:
+        raise ValueError('请填写 1～500 字的欢迎词，{at} 最多出现一次。')
+
+
+async def attached_gif(bridge, event):
+    images = await bridge._image_base64s(event.get_messages(), limit=2)
+    if len(images) != 1:
+        raise ValueError('请把一张 GIF 动图和指令放在同一条私聊消息中。')
+    try:
+        return base64.b64decode(images[0], validate=True)
+    except ValueError as error:
+        raise ValueError('动图读取失败，请重新发送原 GIF。') from error
 
 
 def validate_gif(data):
@@ -65,8 +98,9 @@ class Entrances:
     def configure(self, key, seconds, caption, gif, now):
         if not all(re.fullmatch('[1-9][0-9]{0,18}', x) for x in key):
             raise ValueError('群号和 QQ 号应为数字。')
-        if not 60 <= seconds <= 365 * 86400 or not 0 < len(caption.strip()) <= 500 or caption.count('{at}') > 1:
-            raise ValueError('请填写有效间隔和 1～500 字的欢迎词，{at} 最多出现一次。')
+        if not 60 <= seconds <= 365 * 86400:
+            raise ValueError('间隔应在 1 分钟至 365 天之间。')
+        validate_caption(caption)
         validate_gif(gif)
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO rules VALUES (?,?,?,?,?)', (*key, seconds, caption, gif))
@@ -155,13 +189,16 @@ class Entrances:
         admins = {s.strip() for s in os.getenv('LONGTU_QQ_ADMIN_USERS', '').split(',') if s.strip()}
         if sender not in admins:
             return '只有超级管理员可以设置进场特效。'
-        parts = text.split(maxsplit=4)
+        parts = text.strip().split(maxsplit=3)
         command = parts[0]
-        if command == '/进场列表' and len(parts) <= 2:
+        if command == '/进场列表':
+            if len(parts) > 2:
+                return USAGE
             rows = self.db.execute('SELECT gid,uid,seconds,caption FROM rules ORDER BY gid,uid')
             return '\n'.join(f'群 {g} · QQ {u} · {s // 60} 分钟 · {c}' for g, u, s, c in rows
                               if len(parts) == 1 or g == parts[1]) or '没有进场特效。'
-        if len(parts) != (5 if command == '/进场添加' else 3):
+        takes_value = command in ('/进场添加', '/进场文案', '/进场冷却')
+        if command not in COMMANDS or len(parts) != (4 if takes_value else 3):
             return USAGE
         group, user = parts[1:3]
         key = (group, user)
@@ -174,16 +211,37 @@ class Entrances:
         if groups and group not in groups:
             return '该群未开启机器人。'
         if command == '/进场添加':
-            match = re.fullmatch(r'([1-9][0-9]{0,5})(m|h|分钟|小时)', parts[3])
-            if not match or user == str(event.get_self_id()):
+            args = parts[3].split(maxsplit=1)
+            if len(args) != 2 or user == str(event.get_self_id()):
                 return USAGE
-            seconds = int(match[1]) * (60 if match[2] in ('m', '分钟') else 3600)
-            images = await bridge._image_base64s(event.get_messages(), limit=2)
-            if len(images) != 1:
-                return '请把一张 GIF 动图和添加指令放在同一条私聊消息中。'
-            data = base64.b64decode(images[0], validate=True)
-            self.configure(key, seconds, parts[4], data, time.time())
+            seconds = interval_seconds(args[0])
+            validate_caption(args[1])
+            data = await attached_gif(bridge, event)
+            self.configure(key, seconds, args[1], data, time.time())
             return f'已设置群 {group} 中 QQ {user} 的进场特效。连续沉默 {seconds // 60} 分钟后首次发言触发。'
+        if command in ('/进场文案', '/进场冷却', '/进场换图'):
+            if not self.db.execute('SELECT 1 FROM rules WHERE gid=? AND uid=?', key).fetchone():
+                return '未找到这条进场特效，请先用 /进场添加 设置。'
+            if command == '/进场文案':
+                value = parts[3]
+                validate_caption(value)
+                sql = 'UPDATE rules SET caption=? WHERE gid=? AND uid=?'
+                change = '欢迎词'
+            elif command == '/进场冷却':
+                value = interval_seconds(parts[3])
+                sql = 'UPDATE rules SET seconds=? WHERE gid=? AND uid=?'
+                change = f'冷却时长为 {value // 60} 分钟'
+            else:
+                value = await attached_gif(bridge, event)
+                validate_gif(value)
+                sql = 'UPDATE rules SET gif=? WHERE gid=? AND uid=?'
+                change = '动图'
+            # No write transaction across a GIF download. Update only the requested
+            # column, even if another admin edited the rule or someone spoke meanwhile.
+            with self.db:
+                if not self.db.execute(sql, (value, *key)).rowcount:
+                    return '这条进场特效已删除，未做修改。'
+            return f'群 {group} 中 QQ {user} 已更新{change}，保留上次发言时间。'
         content = self.content(key)
         if not content:
             return '未找到这条进场特效。'
