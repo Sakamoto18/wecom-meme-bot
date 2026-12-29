@@ -2,7 +2,7 @@
 // handles unrelated groups, so a malformed LZW stream must not stall it.
 import { parentPort, workerData } from 'node:worker_threads';
 import { GifReader } from 'omggif';
-import { Jimp } from 'jimp';
+import { encodePngRows } from './png.js';
 
 function background(bytes, transparent) {
   if (transparent || !(bytes[10] & 128)) return 0xddddddff;
@@ -82,23 +82,43 @@ function selectFrames(reader, bytes) {
 // Tesseract reads across the gutters of a grid. Stack the same frames in
 // one column for OCR only. Isolate light captions on busy dark backgrounds
 // when highlights are sparse, keeping ordinary light-background art intact.
-async function ocrStrip(sheet, count, cols, w, h, gap) {
-  const strip = new Jimp({ width: w + 20, height: (h + 24) * count, color: 0x404040ff });
-  for (let i = 0; i < count; i++) {
-    strip.blit({ src: sheet, x: 10, y: i * (h + 24) + 12,
-      srcX: i % cols * (w + gap), srcY: Math.floor(i / cols) * (h + gap), srcW: w, srcH: h });
-  }
-  const { data } = strip.bitmap;
-  const light = i => data[i] * 299 + data[i + 1] * 587 + data[i + 2] * 114 >= 219500;
+function ocrStrip(rows, width, height, pixels) {
   let highlights = 0;
-  for (let i = 0; i < data.length; i += 4) if (light(i)) highlights++;
-  const fraction = highlights / (w * h * count);
+  for (const value of rows) if (value >= 220) highlights++;
+  const fraction = highlights / pixels;
   if (fraction >= 0.005 && fraction < 0.35) {
-    for (let i = 0; i < data.length; i += 4) data[i] = data[i + 1] = data[i + 2] = light(i) ? 0 : 255;
-  } else {
-    strip.greyscale();
+    for (let y = 0; y < height; y++) {
+      const start = y * (width + 1) + 1;
+      for (let i = start; i < start + width; i++) rows[i] = rows[i] >= 220 ? 0 : 255;
+    }
   }
-  return (await strip.getBuffer('image/png')).toString('base64');
+  return encodePngRows(width, height, rows, 0).toString('base64');
+}
+
+// Box-filter downscaled patches after compositing. Every source pixel
+// contributes, so a thin subtitle stroke cannot fall between samples.
+function fit(canvas, width, height, w, h) {
+  if (w === width && h === height) return canvas;
+  const output = Buffer.alloc(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const top = Math.floor(y * height / h), bottom = Math.floor((y + 1) * height / h);
+    for (let x = 0; x < w; x++) {
+      const left = Math.floor(x * width / w), right = Math.floor((x + 1) * width / w);
+      let red = 0, green = 0, blue = 0;
+      for (let row = top; row < bottom; row++) {
+        let pos = (row * width + left) * 4;
+        for (let col = left; col < right; col++, pos += 4) {
+          red += canvas[pos]; green += canvas[pos + 1]; blue += canvas[pos + 2];
+        }
+      }
+      const n = (right - left) * (bottom - top), dest = (y * w + x) * 4;
+      output[dest] = Math.round(red / n);
+      output[dest + 1] = Math.round(green / n);
+      output[dest + 2] = Math.round(blue / n);
+      output[dest + 3] = 255;
+    }
+  }
+  return output;
 }
 
 async function preview(bytes) {
@@ -121,19 +141,41 @@ async function preview(bytes) {
   const scale = Math.min(1, (1300 - gap * (cols - 1)) / (cols * width),
     (1300 - gap * (rows - 1)) / (rows * height));
   const w = Math.max(1, Math.floor(width * scale)), h = Math.max(1, Math.floor(height * scale));
-  const sheet = new Jimp({ width: (w + gap) * cols - gap, height: (h + gap) * rows - gap, color: 0x656565ff });
+  // The decoder has already composited opaque pixels. Direct row copies
+  // avoid two costly per-pixel alpha blends and a second full RGBA canvas.
+  const sheetWidth = (w + gap) * cols - gap, sheetHeight = (h + gap) * rows - gap;
+  const stride = sheetWidth * 4 + 1;
+  const sheet = Buffer.alloc(stride * sheetHeight);
+  const gray = Buffer.from([101, 101, 101, 255]);
+  for (let y = 0; y < sheetHeight; y++) sheet.fill(gray, y * stride + 1, (y + 1) * stride);
+  const stripWidth = w + 20, stripHeight = (h + 24) * frames.length;
+  const strip = Buffer.alloc((stripWidth + 1) * stripHeight, 64);
+  for (let y = 0; y < stripHeight; y++) strip[y * (stripWidth + 1)] = 0;
   walk(reader, bytes, (index, canvas) => {
     const slot = frames.indexOf(index);
     if (slot < 0) return;
-    const image = new Jimp({ width, height, data: canvas });
-    if (scale < 1) image.resize({ w, h });
-    sheet.blit({ src: image, x: slot % cols * (w + gap), y: Math.floor(slot / cols) * (h + gap) });
+    const data = fit(canvas, width, height, w, h);
+    const x = slot % cols * (w + gap), y = Math.floor(slot / cols) * (h + gap);
+    for (let row = 0; row < h; row++) {
+      const src = row * w * 4;
+      data.copy(sheet, (y + row) * stride + 1 + x * 4, src, src + w * 4);
+      const dst = (slot * (h + 24) + 12 + row) * (stripWidth + 1) + 11;
+      for (let k = 0, i = src; k < w; k++, i += 4) {
+        strip[dst + k] = Math.round((data[i] * 299 + data[i + 1] * 587 + data[i + 2] * 114) / 1000);
+      }
+    }
   });
-  const png = await sheet.getBuffer('image/png');
-  const mime = png.length <= 1_500_000 ? 'image/png' : 'image/jpeg';
-  const output = mime === 'image/png' ? png : await sheet.getBuffer(mime, { quality: 90 });
+  let output = encodePngRows(sheetWidth, sheetHeight, sheet, 6);
+  let mime = 'image/png';
+  if (output.length > 1_500_000) {
+    const { Jimp } = await import('jimp');
+    const data = Buffer.alloc(sheetWidth * sheetHeight * 4);
+    for (let y = 0; y < sheetHeight; y++) sheet.copy(data, y * (stride - 1), y * stride + 1, (y + 1) * stride);
+    mime = 'image/jpeg';
+    output = await new Jimp({ width: sheetWidth, height: sheetHeight, data }).getBuffer(mime, { quality: 90 });
+  }
   return { count, frames: frames.map(i => i + 1), mime, base64: output.toString('base64'),
-    ocr: await ocrStrip(sheet, frames.length, cols, w, h, gap) };
+    ocr: ocrStrip(strip, stripWidth, stripHeight, w * h * frames.length) };
 }
 
 parentPort.postMessage(await preview(Buffer.from(workerData)));

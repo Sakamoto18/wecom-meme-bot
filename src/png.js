@@ -76,16 +76,21 @@ export function createSmileyPng(width = 360, height = 360) {
     }
   }
 
+  return encodePngRows(width, height, pixels, 6, 9);
+}
+
+// PNG scanlines include a leading filter byte (zero for unfiltered rows).
+export function encodePngRows(width, height, pixels, colorType, level = 3) {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
   header[8] = 8;
-  header[9] = 6;
+  header[9] = colorType;
 
   return Buffer.concat([
     Buffer.from('89504e470d0a1a0a', 'hex'),
     pngChunk('IHDR', header),
-    pngChunk('IDAT', deflateSync(pixels, { level: 9 })),
+    pngChunk('IDAT', deflateSync(pixels, { level })),
     pngChunk('IEND'),
   ]);
 }
