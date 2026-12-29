@@ -69,7 +69,7 @@ export function replyImageCandidates(context, speakerUserId) {
       const mime = img.base64.startsWith('iVBOR') ? 'image/png'
         : img.base64.startsWith('R0lGOD') ? 'image/gif'
           : img.base64.startsWith('UklGR') ? 'image/webp' : 'image/jpeg';
-      blocks.push({ type: 'text', text: `候选 ${id}，${row.userId === speakerUserId ? '提问人自己发的图片' : '其他成员图片'}` },
+      blocks.push({ type: 'text', text: `候选 ${id}，${row.userId === speakerUserId ? '提问人自己发的图片' : '其他成员图片'}` + (img.gifHint || '') },
         { type: 'image_url', image_url: { url: `data:${mime};base64,${img.base64}` } });
     }
   }

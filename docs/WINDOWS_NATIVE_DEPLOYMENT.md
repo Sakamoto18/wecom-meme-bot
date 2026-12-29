@@ -101,6 +101,10 @@ Node 使用项目 lockfile。媒体 Provider 使用 `.venv-windows`，AstrBot �
 
 还需要 Windows x64 FFmpeg（默认 `C:\tools\ffmpeg\bin\ffmpeg.exe`）和 Tesseract OCR（默认 `C:\Program Files\Tesseract-OCR\tesseract.exe`，须有 `chi_sim`、`eng` 语言数据）。本次均已安装并实测。Tesseract 安装器完成主程序、卸载注册和英语包后卡在联网下载 OSD；停止该下载，按 SHA256 校验后补齐官方 `tessdata_fast` 的中文和 OSD 文件，随后通过实际识别测试。安装包与语言文件保留在 `C:\migration-backup\media-native`。
 
+群聊识图会按播放顺序拼接同一 GIF 的最多 6 帧，包含首帧、中间帧、尾帧和差异较大的画面。模型读取一张彩色图，OCR 单独读取竖排关键帧。原始上传、图库文件和发送动画保持不变。解码在独立线程中运行，单图最长 3 秒。超过 12 MiB、画布超过 4194304 像素、帧数超过 512 或累计画布超过 4800 万像素的动图可能只显示一帧，模型会收到相应提示。异常尺寸或损坏文件会单独跳过。
+
+Windows 默认中英 OCR 可为动图额外启用日语。将 [Tesseract 官方 tessdata_fast 4.1.0 的 jpn.traineddata](https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/jpn.traineddata) 放到 Tesseract 安装目录下的 `tessdata`，配置了 `TESSDATA_PREFIX` 时使用该目录。文件 SHA256 为 `1f5de9236d2e85f5fdf4b3c500f2d4926f8d9449f28f5394472d9e8d83b91b4d`。用 `tesseract --list-langs` 确认后在下次启动时生效。缺少日语包时继续用原语言，静态图片的语言设置保持原样。
+
 路径不同时复制 `.env.windows.example` 为 `.env.windows` 并修改。启动器把 FFmpeg/OCR 目录加入子进程 `Path`，并移除 Linux 的 `TZ`：Windows Python CRT 会将 `Asia/Shanghai` 错解为 POSIX 时区，曾导致日志比本地时间慢七小时。服务器系统时区已设为 `China Standard Time`，AstrBot 日志已复核为 `+0800`；Bridge 定时任务继续显式使用 `ZoneInfo("Asia/Shanghai")`。
 
 在项目根目录分别启动两个窗口：

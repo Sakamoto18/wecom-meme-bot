@@ -161,14 +161,14 @@ export function parseTesseractLines(tsv, maxCharacters = MAX_OCR_TEXT_CHARACTERS
   let totalCharacters = 0;
   for (const line of groupedLines.values()) {
     if (line.confidenceTotal / line.weight < MIN_LINE_CONFIDENCE) continue;
-    // 汉字之间不补空格，拉丁词之间保留一个空格。
+    // 汉字和日文假名之间不补空格，拉丁词之间保留一个空格。
     const joined = line.words
       .reduce((accumulator, word) => {
         if (!accumulator) return word;
         const needsSpace = /[\p{L}\p{N}]$/u.test(accumulator)
           && /^[\p{L}\p{N}]/u.test(word)
-          && !/[\p{Script=Han}]$/u.test(accumulator)
-          && !/^[\p{Script=Han}]/u.test(word);
+          && !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(accumulator)
+          && !/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(word);
         return accumulator + (needsSpace ? ' ' : '') + word;
       }, '')
       .replace(/\s+/g, ' ')
