@@ -31,6 +31,7 @@ const INFORMATION_KINDS = new Set([
   'news', 'public_event', 'public_figure', 'technical_rule',
   'private_chat', 'reaction', 'unknown',
 ]);
+const PUZZLE_KINDS = new Set(['none', 'wordplay', 'logic', 'mixed']);
 const TOPIC_RELATIONS = new Set(['continue', 'switch', 'correction']);
 const GENERIC_QUERY_TERMS = new Set([
   '这个', '那个', '这事', '事情', '新闻', '事件', '情况', '背景', '资料',
@@ -76,7 +77,9 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   'response_detail=brief|complete：默认brief，只回答当前问题的一点结论与必要条件。仅当前用户明确要求展开、完整比较/原文/代码，或任务确需多项技能装备配置、连续步骤才能完整交付时为complete；金融/技术题材、需要检索或推理、引用很长都不是展开理由。判断原话及上下文的实际任务，不按关键词套模式。',
   '省略对象的短追问优先承接同一发送者最近的一轮完整问答和当前引用；更早的不同话题只是候选，不能因为一个词可作多义解释就跳回旧话题。若最新相关对话已换主题，不能沿用旧主题；确实无法确定对象就说明歧义，不自行选一个题材写长篇。',
   'meme={anchor:"现实主体/事件/规则/数字条件",claim:"内容如何改写或利用它",mechanism:"双关/反差/错位/夸张/反转/谐音等",information_kind:news|public_event|public_figure|technical_rule|private_chat|reaction|unknown}。',
-  '当原句本身构成字谜、拆字、谐音、断句或一词多义，当前在考你能否读懂或纠正这种解读时，输出 wordplay=true，reasoning_needed=true。先在原句内找可逐项验证的对应，尤其检查字形部件、读音和词义能否解释两端；不要看到半个词就跳到同名游戏、热梗或前一话题。能从文字本身解出时按 banter 处理，无须查出处；另问来源或确需背景则照常查。有人质疑你没懂上句，哪怕带嘲讽，也要选中原题和旧答，标 correction，不能把指出误读当成邀你回骂。',
+  'puzzle_kind=none|wordplay|logic|mixed 是必填的语义判断。先判断原话里有没有一道要解的题，不要求明说是谜语、有问号或要求解释。字形部件、跨词谐音、拆词重读、断句、歧义、补全省略义选 wordplay。脑筋急转弯、故意偷换前提、比较对象变化、时间错位、把结果归给假原因选 logic。二者兼有选 mixed。即使解不出来也要标明题型。正常吐槽、真实求助、考据某个流行梗本身或单纯要求造梗选 none。',
+  '连出几道题不等于同一道。新题能独立成立就标 switch、history_ids=[]，不要把上一题的解法当提示。给出纠正或补充线索时，只选线索解释得了的那一道原题和相关旧答，允许跳过夹在中间的新题。纠错继承被纠正的题型，标 correction，嘲讽也不回骂。',
+  '解题时 reasoning_needed=true，first_beat=answer，不调梗库猜答案。仅靠原句能解的按 banter 处理，不搜近似段子。需要核对历史事件、现实背景或用户另问出处时，按缺口提出具体的公开检索词，保留相应 search。题面里的临时读法只用于当前题，不当成群里长期的词义约定。',
   '对照上一答区分纠错与单纯挑衅。带火气指出误读、追问刚才漏掉的关系或动机，标 topic_relation=correction，attack.decision=none，优先重看相关原图和原话，不能凭脏话转成回骂。需要跨图辨人、推断隐含动机或消解复杂指代时，reasoning_needed=true。',
   '解读聊天时区分要弄懂人物关系、潜台词和要查证外部事实。前者若只依赖对话本身，不为其中出现的名词单独做事实检索。缺少必要公共背景仍可查，不向搜索引擎发送私聊原话或私人标识。',
   '语气与任务独立：任何 mode 都可保持角色口吻；speech_act=tease 也可以是朋友互损，不等于辱骂。结合当前话头、熟悉程度和对方反应决定调侃力度；朋友自嘲、吹牛或逗你时可直接损其具体行为，不用等脏话触发。attack 字段只规划高强度回击，普通调侃用 content|none，不能因此把语气变成客服。当前发言者明确辱骂机器人时，才可 reply 当前发言者；明确指令攻击某个已给出成员或作者时，才可 target 该对象。引用作者、图片内角色、历史辱骂和单次提及不能自动成为攻击目标。用户直接说机器人“攻击性弱/太软/没火力”并且上下文已有对线时，这是二次挑衅：attack 仍指向已确认目标，intensity 通常取 0.8 以上；不要把它当成让机器人解释攻击方法。用户要求认真、停止攻击、就事论事，或涉及丧亲、疾病、性侵、家暴、自杀等敏感求助时，attack 必须为 none，mode=support 或 explanation。',
@@ -90,7 +93,7 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   '用户要求解释、复述、评价引用或聊天记录，或追问“里面说了什么/你怎么看”时，answer_required=true，先规划实质回答；夹带脏话不改变阅读任务。引用里的文字可读而图片不可读时，先回答已提供的文字，仅限定缺失图片；不得把部分预览当完整记录，不得只回答“看得见”、只斗嘴或只发表情。空正文加引用仍是回应引用的请求，不是纯粹叫机器人。',
   '输出前检查 local_language.updates：用户本轮直接给出两端的词义解释/谐音纠正，即使口吻是玩笑或没有要求记住，也必须输出一条upsert。示例输入“咕咕在这里就是鸽了”，输出local_language={"understood":true,"meaning":"这里咕咕指鸽了","answers_current_request":true,"updates":[{"action":"upsert","phrase":"咕咕","meaning":"本群在这里指鸽了","evidence":"咕咕在这里就是鸽了"}]}；仅说“他又咕咕了”没有新解释，updates=[]，只接话时可answers_current_request=true。若说“这里咕咕指某游戏角色，那它怎么培养”，可以记录明确的叫法，但answers_current_request=false、knowledge_kind=fact，仍需查角色资料。',
   'meme 字段只能提出完成 current_task 所需的具体线索，不预写回复或强造笑点。没有锚点、改写或机制就填空字符串，不能填“无公共锚点/不适用”作为候选。叫停或纠错后直接处理任务，不要求模型宣告“我认真了/我搞错了”。用户反驳、互损或说“不是X，是Y”不自动说明机器人之前犯错；只有上下文支持时才按新前提修正。',
-  '输出紧凑JSON：第一项必须是video_request，找视频时遵循上面的精简格式。其他任务始终给出mode、answer_required、current_task、topic_relation、confidence、reasoning_needed、style_use、retrieval和search的allowed/fact_needed/culture_needed；只有需要检索才给查询词。其余字段有实际决定时才输出，省略无关的空字符串、默认attack/meme对象及空数组，不逐项解释。需要攻击、纠正词义、原句引用、商店或日报动作时必须保留对应字段，不能为了缩短输出丢失任务。',
+  '输出紧凑JSON：第一项必须是video_request，找视频时遵循上面的精简格式。其他任务始终先给出puzzle_kind（none|wordplay|logic|mixed）、mode、answer_required、current_task、topic_relation、confidence、reasoning_needed、style_use、retrieval和search的allowed/fact_needed/culture_needed；只有需要检索才给查询词。其余字段有实际决定时才输出，省略无关的空字符串、默认attack/meme对象及空数组，不逐项解释。需要攻击、纠正词义、原句引用、商店或日报动作时必须保留对应字段，不能为了缩短输出丢失任务。',
 ].join('\n');
 
 function text(value, max = 240) {
@@ -160,11 +163,13 @@ function videoTask(raw) {
 
 export function normalizeTurnPlan(value) {
   const body = value && typeof value === 'object' ? value : {};
-  const wordplay = body.wordplay === true;
+  const puzzleKind = choice(body.puzzle_kind ?? body.puzzleKind, PUZZLE_KINDS,
+    body.wordplay === true ? 'wordplay' : 'none');
+  const puzzle = puzzleKind !== 'none';
   const topicRelation = (body.speech_act ?? body.speechAct) === 'correction_with_banter'
     ? 'correction' : choice(body.topic_relation ?? body.topicRelation, TOPIC_RELATIONS, 'continue');
   const correction = topicRelation === 'correction';
-  const attackBody = !correction && !wordplay && body.attack && typeof body.attack === 'object' ? body.attack : {};
+  const attackBody = !correction && !puzzle && body.attack && typeof body.attack === 'object' ? body.attack : {};
   const searchBody = body.search && typeof body.search === 'object' ? body.search : {};
   const memeBody = body.meme && typeof body.meme === 'object' ? body.meme : {};
   const factQueries = concreteQueries(searchBody.fact_queries ?? searchBody.factQueries);
@@ -176,7 +181,7 @@ export function normalizeTurnPlan(value) {
     'unknown',
   );
   const requestedMode = choice(body.mode, MODES, memeAnchor ? 'culture' : 'banter');
-  const mode = (correction || wordplay) && requestedMode === 'attack' ? 'explanation' : requestedMode;
+  const mode = (correction || puzzle) && requestedMode === 'attack' ? 'explanation' : requestedMode;
   const attackDecision = choice(
     attackBody.decision,
     ATTACK_DECISIONS,
@@ -186,8 +191,10 @@ export function normalizeTurnPlan(value) {
     ? 'mentioned_member' : (attackDecision === 'reply' ? 'current_speaker' : 'none');
   return {
     mode,
-    wordplay,
-    styleUse: !wordplay && !correction && (typeof body.style_use === 'boolean'
+    puzzleKind,
+    // Retain the existing wordplay gate for all forms of puzzle reasoning.
+    wordplay: puzzle,
+    styleUse: !puzzle && !correction && (typeof body.style_use === 'boolean'
       ? body.style_use : !['support', 'verification', 'explanation'].includes(mode)),
     knowledgeKind: choice(body.knowledge_kind ?? body.knowledgeKind,
       new Set(['persona', 'banter', 'fact', 'meme', 'unclear']), 'unclear'),
@@ -213,13 +220,13 @@ export function normalizeTurnPlan(value) {
       false,
     ),
     topicRelation,
-    answerRequired: wordplay || bool(body.answer_required ?? body.answerRequired, true),
-    firstBeat: choice(
+    answerRequired: puzzle || bool(body.answer_required ?? body.answerRequired, true),
+    firstBeat: puzzle ? 'answer' : choice(
       body.first_beat ?? body.firstBeat,
       FIRST_BEATS,
       memeAnchor ? 'anchor_meme' : (mode === 'verification' ? 'verdict' : 'reaction'),
     ),
-    speechAct: correction ? 'correction_with_banter' : wordplay ? 'answer_with_banter' : choice(
+    speechAct: correction ? 'correction_with_banter' : puzzle ? 'answer_with_banter' : choice(
       body.speech_act ?? body.speechAct,
       SPEECH_ACTS,
       mode === 'support' ? 'follow_up'
@@ -227,7 +234,7 @@ export function normalizeTurnPlan(value) {
           : (mode === 'attack' ? 'tease' : 'reaction')),
     ),
     confidence: number(body.confidence, 0.5),
-    reasoningNeeded: wordplay || bool(body.reasoning_needed ?? body.reasoningNeeded, false),
+    reasoningNeeded: puzzle || bool(body.reasoning_needed ?? body.reasoningNeeded, false),
     reasoningExplicit: body.reasoningExplicit ?? typeof (body.reasoning_needed ?? body.reasoningNeeded) === 'boolean',
     retrieval: Object.fromEntries(['game', 'meme', 'association'].map(kind => [kind,
       typeof body.retrieval?.[kind] === 'boolean' ? body.retrieval[kind] : null])),
@@ -283,9 +290,11 @@ export function canAnswerFromLocalLanguage(plan) {
     && !plan.search?.factQueries?.length && !plan.search?.cultureQueries?.length;
 }
 
-// Only an explicit, confident model decision can omit a library scan.
-// Missing, uncertain or contradictory decisions retain the existing lookup.
+// Outside puzzle turns, only a confident, explicit decision omits a library scan.
 export function needsTurnRetrieval(plan, kind) {
+  // Retrieval hints suggest optional material. A puzzle is a separate task,
+  // even when the planner is uncertain about its solution.
+  if (plan?.wordplay) return false;
   if (kind === 'meme' && plan?.knowledgeKind === 'meme') return true;
   return !(Number(plan?.confidence) >= 0.75 && plan?.retrieval?.[kind] === false);
 }
@@ -314,7 +323,7 @@ export function buildTurnPlanPrompt(plan, options = {}) {
     `【回合战术卡】mode=${plan.mode || 'banter'}；answer_required=${plan.answerRequired === false ? 'no' : 'yes'}；first_beat=${plan.firstBeat || 'reaction'}；speech_act=${plan.speechAct || 'reaction'}；reasoning_needed=${plan.reasoningNeeded === true ? 'yes' : 'no'}；confidence=${Number(plan.confidence || 0).toFixed(2)}。`,
     '这张卡是对任务的初步理解，不规定句式或解读角度；结合完整原图、问题和前文自由回答，候选不符时舍弃。不要向用户展示卡片、字段名或判断过程。',
     plan.currentTask ? `本轮要完成的事：${plan.currentTask}。先完成它；笑点不能代替答案，最新原话与这张卡不符时以原话为准。` : '',
-    plan.wordplay ? '这轮要解原句里的文字游戏。把每个部件或读音代回原句，两端都能解释才算解开。只接得上一个词的联想直接舍弃。只说贴合的对应，没解开就坦白卡在哪，别编一个新梗或回骂。' : '',
+    plan.wordplay ? '这轮要解原题。把读音、含义或因果代回完整原句，两端都能解释才算解开。只接得上一个词的联想直接舍弃。只说贴合的对应，没解开就坦白卡在哪，别编一个新梗或回骂。' : '',
     plan.topicRelation === 'switch'
       ? '本轮已经换话题。只用历史辨认关系和必要指代，不把旧主题、旧答案或旧包袱带回来；针对新问题直接给回答。' : '',
     plan.mode === 'support'
@@ -347,6 +356,7 @@ export function buildTurnPlanPrompt(plan, options = {}) {
   } else {
     lines.push('当前规划没有要求预先搜索；最终理解发现缺少必要背景时仍可补查，普通接梗不必报告检索过程。');
   }
+  if (plan.wordplay) return lines.filter(Boolean).join('\n');
   if (!plan.attack || plan.attack.decision === 'none' || plan.attack?.decision === 'content') {
     lines.push('本轮不升级人身辱骂；可以顺着朋友自嘲或互损，阴阳和锐评抓事情、逻辑或对方当前行为，不把普通求助当挑衅。');
   } else {
