@@ -1,3 +1,4 @@
+import { X_SCREENSHOT_PROMPT, xClue } from './x-post.js';
 import { CONVERSATION_UNDERSTANDING_PROMPT } from './conversation-understanding.js';
 import { QUESTION_EVIDENCE_POLICY } from './question-evidence.js';
 import { buildCalendarReferencePrompt, recentRelativeDateHint, shanghaiDateString } from './relative-time.js';
@@ -75,6 +76,7 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   'response_detail=brief|complete：默认brief，只回答当前问题的一点结论与必要条件。仅当前用户明确要求展开、完整比较/原文/代码，或任务确需多项技能装备配置、连续步骤才能完整交付时为complete；金融/技术题材、需要检索或推理、引用很长都不是展开理由。判断原话及上下文的实际任务，不按关键词套模式。',
   '省略对象的短追问优先承接同一发送者最近的一轮完整问答和当前引用；更早的不同话题只是候选，不能因为一个词可作多义解释就跳回旧话题。若最新相关对话已换主题，不能沿用旧主题；确实无法确定对象就说明歧义，不自行选一个题材写长篇。',
   'meme={anchor:"现实主体/事件/规则/数字条件",claim:"内容如何改写或利用它",mechanism:"双关/反差/错位/夸张/反转/谐音等",information_kind:news|public_event|public_figure|technical_rule|private_chat|reaction|unknown}。',
+  '当原句本身构成字谜、拆字、谐音、断句或一词多义，当前在考你能否读懂或纠正这种解读时，输出 wordplay=true，reasoning_needed=true。先在原句内找可逐项验证的对应，尤其检查字形部件、读音和词义能否解释两端；不要看到半个词就跳到同名游戏、热梗或前一话题。能从文字本身解出时按 banter 处理，无须查出处；另问来源或确需背景则照常查。有人质疑你没懂上句，哪怕带嘲讽，也要选中原题和旧答，标 correction，不能把指出误读当成邀你回骂。',
   '对照上一答区分纠错与单纯挑衅。带火气指出误读、追问刚才漏掉的关系或动机，标 topic_relation=correction，attack.decision=none，优先重看相关原图和原话，不能凭脏话转成回骂。需要跨图辨人、推断隐含动机或消解复杂指代时，reasoning_needed=true。',
   '解读聊天时区分要弄懂人物关系、潜台词和要查证外部事实。前者若只依赖对话本身，不为其中出现的名词单独做事实检索。缺少必要公共背景仍可查，不向搜索引擎发送私聊原话或私人标识。',
   '语气与任务独立：任何 mode 都可保持角色口吻；speech_act=tease 也可以是朋友互损，不等于辱骂。结合当前话头、熟悉程度和对方反应决定调侃力度；朋友自嘲、吹牛或逗你时可直接损其具体行为，不用等脏话触发。attack 字段只规划高强度回击，普通调侃用 content|none，不能因此把语气变成客服。当前发言者明确辱骂机器人时，才可 reply 当前发言者；明确指令攻击某个已给出成员或作者时，才可 target 该对象。引用作者、图片内角色、历史辱骂和单次提及不能自动成为攻击目标。用户直接说机器人“攻击性弱/太软/没火力”并且上下文已有对线时，这是二次挑衅：attack 仍指向已确认目标，intensity 通常取 0.8 以上；不要把它当成让机器人解释攻击方法。用户要求认真、停止攻击、就事论事，或涉及丧亲、疾病、性侵、家暴、自杀等敏感求助时，attack 必须为 none，mode=support 或 explanation。',
@@ -158,9 +160,11 @@ function videoTask(raw) {
 
 export function normalizeTurnPlan(value) {
   const body = value && typeof value === 'object' ? value : {};
-  const topicRelation = choice(body.topic_relation ?? body.topicRelation, TOPIC_RELATIONS, 'continue');
+  const wordplay = body.wordplay === true;
+  const topicRelation = (body.speech_act ?? body.speechAct) === 'correction_with_banter'
+    ? 'correction' : choice(body.topic_relation ?? body.topicRelation, TOPIC_RELATIONS, 'continue');
   const correction = topicRelation === 'correction';
-  const attackBody = !correction && body.attack && typeof body.attack === 'object' ? body.attack : {};
+  const attackBody = !correction && !wordplay && body.attack && typeof body.attack === 'object' ? body.attack : {};
   const searchBody = body.search && typeof body.search === 'object' ? body.search : {};
   const memeBody = body.meme && typeof body.meme === 'object' ? body.meme : {};
   const factQueries = concreteQueries(searchBody.fact_queries ?? searchBody.factQueries);
@@ -172,7 +176,7 @@ export function normalizeTurnPlan(value) {
     'unknown',
   );
   const requestedMode = choice(body.mode, MODES, memeAnchor ? 'culture' : 'banter');
-  const mode = correction && requestedMode === 'attack' ? 'explanation' : requestedMode;
+  const mode = (correction || wordplay) && requestedMode === 'attack' ? 'explanation' : requestedMode;
   const attackDecision = choice(
     attackBody.decision,
     ATTACK_DECISIONS,
@@ -182,7 +186,9 @@ export function normalizeTurnPlan(value) {
     ? 'mentioned_member' : (attackDecision === 'reply' ? 'current_speaker' : 'none');
   return {
     mode,
-    styleUse: typeof body.style_use === 'boolean' ? body.style_use : !['support', 'verification', 'explanation'].includes(mode),
+    wordplay,
+    styleUse: !wordplay && !correction && (typeof body.style_use === 'boolean'
+      ? body.style_use : !['support', 'verification', 'explanation'].includes(mode)),
     knowledgeKind: choice(body.knowledge_kind ?? body.knowledgeKind,
       new Set(['persona', 'banter', 'fact', 'meme', 'unclear']), 'unclear'),
     localLanguage: {
@@ -207,13 +213,13 @@ export function normalizeTurnPlan(value) {
       false,
     ),
     topicRelation,
-    answerRequired: bool(body.answer_required ?? body.answerRequired, true),
+    answerRequired: wordplay || bool(body.answer_required ?? body.answerRequired, true),
     firstBeat: choice(
       body.first_beat ?? body.firstBeat,
       FIRST_BEATS,
       memeAnchor ? 'anchor_meme' : (mode === 'verification' ? 'verdict' : 'reaction'),
     ),
-    speechAct: correction && requestedMode === 'attack' ? 'correction_with_banter' : choice(
+    speechAct: correction ? 'correction_with_banter' : wordplay ? 'answer_with_banter' : choice(
       body.speech_act ?? body.speechAct,
       SPEECH_ACTS,
       mode === 'support' ? 'follow_up'
@@ -221,7 +227,7 @@ export function normalizeTurnPlan(value) {
           : (mode === 'attack' ? 'tease' : 'reaction')),
     ),
     confidence: number(body.confidence, 0.5),
-    reasoningNeeded: bool(body.reasoning_needed ?? body.reasoningNeeded, false),
+    reasoningNeeded: wordplay || bool(body.reasoning_needed ?? body.reasoningNeeded, false),
     reasoningExplicit: body.reasoningExplicit ?? typeof (body.reasoning_needed ?? body.reasoningNeeded) === 'boolean',
     retrieval: Object.fromEntries(['game', 'meme', 'association'].map(kind => [kind,
       typeof body.retrieval?.[kind] === 'boolean' ? body.retrieval[kind] : null])),
@@ -308,6 +314,7 @@ export function buildTurnPlanPrompt(plan, options = {}) {
     `【回合战术卡】mode=${plan.mode || 'banter'}；answer_required=${plan.answerRequired === false ? 'no' : 'yes'}；first_beat=${plan.firstBeat || 'reaction'}；speech_act=${plan.speechAct || 'reaction'}；reasoning_needed=${plan.reasoningNeeded === true ? 'yes' : 'no'}；confidence=${Number(plan.confidence || 0).toFixed(2)}。`,
     '这张卡是对任务的初步理解，不规定句式或解读角度；结合完整原图、问题和前文自由回答，候选不符时舍弃。不要向用户展示卡片、字段名或判断过程。',
     plan.currentTask ? `本轮要完成的事：${plan.currentTask}。先完成它；笑点不能代替答案，最新原话与这张卡不符时以原话为准。` : '',
+    plan.wordplay ? '这轮要解原句里的文字游戏。把每个部件或读音代回原句，两端都能解释才算解开。只接得上一个词的联想直接舍弃。只说贴合的对应，没解开就坦白卡在哪，别编一个新梗或回骂。' : '',
     plan.topicRelation === 'switch'
       ? '本轮已经换话题。只用历史辨认关系和必要指代，不把旧主题、旧答案或旧包袱带回来；针对新问题直接给回答。' : '',
     plan.mode === 'support'
@@ -478,12 +485,13 @@ export class ReplyTurnPlanner {
       const current = Array.isArray(input.imageBlocks) ? input.imageBlocks : [];
       const media = [...current, ...(images?.blocks ?? [])];
       const raw = await this.chatClient.complete([], media.length ? [{ type: 'text', text: prompt }, ...media] : prompt, {
-        systemPrompt: [TURN_PLANNER_SYSTEM_PROMPT, combined ? [
+        systemPrompt: [TURN_PLANNER_SYSTEM_PROMPT, media.length ? X_SCREENSHOT_PROMPT : '', combined ? [
           REPLY_HISTORY_SELECTION_PROMPT, REPLY_HISTORY_FOLLOWUP_PROMPT,
           ...(images ? [REPLY_IMAGE_SELECTION_PROMPT,
             current.length
               ? '前面标为当前消息的图片属于本轮。后面标为候选的图片是此前讨论的原图，只有当前任务确实承接或比较它们时才选。当前图片始终保留，不填入 image_ids。'
               : '所附图片仅是群聊历史候选，本轮没有新附件。',
+            '若 x_post 来自历史候选，必须给它增加 image_id（对应 image_ids 中选中的整数，含 0）。不得从未选中的候选取账号、原句或日期。',
             '战术卡增加 image_ids 数组，填写 image_candidates 中选中的整数 id，每个 id 对应同一次发图。与 history_ids 分开选择。未选的图片不得影响规划。无关或无法确认时返回 image_ids:[]。'] : []),
           '本次同时完成上下文筛选和回合规划，不另发ids对象。在同一个战术卡JSON中增加history_ids数组（最多6个整数候选ID）。先依据当前请求选出相关完整问答，再只依据选中历史规划；其余候选不是本轮背景。没有相关历史返回history_ids:[]。',
         ].join('\n') : ''].filter(Boolean).join('\n'),
@@ -492,7 +500,7 @@ export class ReplyTurnPlanner {
             ordering: REPLY_HISTORY_ORDERING, history_candidates: candidates,
             image_candidates: images?.candidates }) : '',
         ].filter(Boolean).join('\n'),
-        maxTokens: this.maxTokens + (combined ? 100 : 0),
+        maxTokens: this.maxTokens + (combined ? 100 : 0) + (media.length ? 120 : 0),
         temperature: 0,
         thinking: { type: 'disabled' },
         timeoutMs: this.timeoutMs,
@@ -539,6 +547,14 @@ export class ReplyTurnPlanner {
             plan.selectedImageSources = [];
           }
         }
+      }
+      // An image candidate alone never authorizes a public lookup.
+      const source = decision.x_post?.image_id ?? (!current.length && images?.candidates.length === 1
+        && plan.selectedImageSources?.length === 1 ? 0 : null);
+      const selected = images && Number.isInteger(source) && decision.image_ids?.includes(source)
+        && plan.selectedImageSources?.includes(images.candidates[source]?.messageId);
+      if (plan.search.allowed && (selected || (source == null && current.some(b => b.type === 'image_url')))) {
+        plan.xPost = xClue(decision.x_post);
       }
       return plan;
     } catch (error) {
