@@ -1,4 +1,6 @@
-import { qqRetrievalRemainingMs } from './qq-reply-budget.js';
+import { ChatProviderError } from './chat-client.js';
+import { currentReplySignal } from './reply-priority.js';
+import { qqReplyTiming, qqRetrievalRemainingMs } from './qq-reply-budget.js';
 import { settleSearchTasks } from './web-search.js';
 import { CONVERSATION_UNDERSTANDING_PROMPT } from './conversation-understanding.js';
 import { withReplyContext } from './reply-context.js';
@@ -788,16 +790,36 @@ const PUZZLE_PROMPT = [
   '语气就像群里突然反应过来，点破机关就收。明确要解释就说清对应，单纯抛题可以直接接住反转。别加第二个包袱、道具、角色、旧题、骂人或无关科普。想不通就点明没对上的地方。',
 ].join('\n');
 
+function recoverablePuzzleFailure(error) {
+  currentReplySignal()?.throwIfAborted();
+  if (!(error instanceof ChatProviderError) || error.limitKind) return false;
+  if (error.status) return error.status === 408 || error.status >= 500;
+  return !error.code || ['request_timeout', 'connection_failed', 'invalid_provider_response'].includes(error.code);
+}
+
+// Leave time for an independent check even when a search provider is slow.
+async function puzzleSearch(task, deadlineAt) {
+  let timer;
+  try {
+    return await Promise.race([task, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('本轮解题检索时间已用完')), Math.max(0, deadlineAt - Date.now()));
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
 async function answerPuzzle(options) {
   const { chatClient, turnPlan: plan, questionEvidence, xPost, history = [] } = options;
   if (!chatClient?.isConfigured) throw Error('普通对话服务还没配好');
   const question = options.currentQuestion || options.content;
   const search = plan.search || {};
-  const web = options.webSearchEnabled && options.webSearch?.enabled !== false
+  currentReplySignal()?.throwIfAborted();
+  const deadline = Date.now() + Math.max(0, 19_000 - (qqReplyTiming()?.elapsedMs ?? 0));
+  const searchEnd = Math.min(deadline - 8_000, Date.now() + 4_000);
+  const web = (search.factNeeded || search.cultureNeeded) && options.webSearchEnabled && options.webSearch?.enabled !== false
     ? evidenceScopedSearch(options.webSearch, questionEvidence) : null;
   const results = xPost ? [xPost] : [];
   const tasks = [];
-  if (web) {
+  if (web && searchEnd > Date.now()) {
     for (const kind of ['fact', 'culture']) {
       if (!search[kind + 'Needed']) continue;
       // Use the same bounded fallback as regular planned searches, but never
@@ -806,35 +828,69 @@ async function answerPuzzle(options) {
       const fallback = questionEvidence?.attachments?.length || questionEvidence?.recordContext
         ? '' : String(questionEvidence?.userText || question || '').trim().slice(0, 240);
       for (const query of queries.length ? queries : [fallback].filter(Boolean)) {
-        tasks.push(searchWithSourceScope(web, query, {
+        tasks.push(puzzleSearch(searchWithSourceScope(web, query, {
           mode: kind === 'culture' ? 'meme' : search.freshness === 'current' ? 'current' : 'general',
           usageSource: 'web-search-planner-' + kind, query, semanticCandidates: true,
           sources: search[kind + 'Sources'], xhsReadImages: search.xhsReadImages,
           xhsIncludeComments: search.xhsIncludeComments,
-        }, sourceScopeFromText(query)));
+        }, sourceScopeFromText(query)), searchEnd));
       }
     }
   }
   const outcomes = await settleSearchTasks(tasks);
-  for (const row of outcomes) if (row.status === 'fulfilled') results.push(row.value);
+  currentReplySignal()?.throwIfAborted();
+  for (const row of outcomes) {
+    if (row.status === 'fulfilled' && row.value) results.push(row.value);
+    if (row.reason?.name === 'QqUsageLimitError') throw row.reason;
+  }
   let searched = Boolean(tasks.length || xPost);
   const context = () => results.map(r => String(r.context || '').slice(0, 7000)).filter(Boolean);
   const evidence = { question, history, kind: plan.puzzleKind, correction: plan.topicRelation === 'correction',
     backgroundRequested: Boolean(search.factNeeded || search.cultureNeeded) };
   const detailed = plan.responseDetail === 'complete';
-  const draft = await chatClient.complete([], JSON.stringify({ ...evidence, sources: context() }), {
+  const settings = {
     systemPrompt: PUZZLE_PROMPT,
     stableSystemPrompt: [buildCurrentTimePrompt(options.now ?? Date.now(), { compact: true }),
       POLITICAL_NAME_AVOIDANCE_PROMPT, REPLY_EXPRESSION_PROMPT].join('\n'),
     additionalSystemPrompt: [buildTurnPlanPrompt({ ...plan, meme: null }), detailed ? '按要求完整解释必要的对应。' : '能一句点破就停。'].join('\n'),
-    usageSource: options.activeReply ? 'active-reply' : 'conversation-reply',
-    thinking: { type: 'enabled' }, maxTokens: 4096, temperature: 0.25, timeoutMs: 30000,
-    tools: web ? [WEB_SEARCH_TOOL] : undefined, maxToolRounds: 2, maxToolCalls: 3,
-    onToolCall: web ? webSearchHandler(web, result => { searched = true; if (result) results.push(result); }) : undefined,
-  });
-  const base = { mode: 'model', usedModel: true, roleReplyHadAttack: false, generationThinkingEnabled: true,
+    usageSource: options.activeReply ? 'active-reply' : 'conversation-reply', temperature: 0.25,
+  };
+  let draft, thinkingUsed = false;
+  for (const retry of [false, true]) {
+    currentReplySignal()?.throwIfAborted();
+    const now = Date.now();
+    const deadlineAt = Math.min(deadline - (retry ? 3000 : 5500), now + (retry ? 3500 : 13000));
+    if (deadlineAt - now < 1000) continue;
+    thinkingUsed ||= !retry;
+    const tool = !retry && web ? webSearchHandler(web, result => {
+      if (Date.now() >= deadlineAt) return;
+      searched = true;
+      if (result) results.push(result);
+    }) : null;
+    try {
+      draft = await chatClient.complete([], JSON.stringify({ ...evidence, sources: context() }), {
+        ...settings, timeoutMs: deadlineAt - now, deadlineAt,
+        thinking: { type: retry ? 'disabled' : 'enabled' }, maxTokens: retry ? 420 : 2048,
+        ...(tool ? { tools: [WEB_SEARCH_TOOL], maxToolRounds: 1, maxToolCalls: 1,
+          onToolCall: args => puzzleSearch(tool(args), deadlineAt).catch(error => {
+            currentReplySignal()?.throwIfAborted();
+            if (error.name === 'QqUsageLimitError') throw error;
+            return '检索未完成，使用已有证据。';
+          }) } : {}),
+      });
+      if (typeof draft === 'string' && draft.trim()) break;
+      draft = null;
+    } catch (error) {
+      if (!recoverablePuzzleFailure(error)) throw error;
+    }
+  }
+  currentReplySignal()?.throwIfAborted();
+  const base = { mode: 'model', usedModel: true, roleReplyHadAttack: false, generationThinkingEnabled: thinkingUsed,
     searchAttempted: searched, searchResult: combineCultureSearchResults(results),
     searchError: outcomes.find(row => row.status === 'rejected')?.reason };
+  const unresolved = () => ({ ...base, wordplayReview: 'unconfirmed', answer: unresolvedKnowledgeReply({ history, local: true }) });
+  const reviewMs = Math.min(5500, deadline - Date.now());
+  if (!draft || reviewMs < 1000) return unresolved();
   try {
     const raw = await chatClient.complete([], JSON.stringify({ ...evidence, sources: context(), draft }), {
       systemPrompt: [
@@ -845,9 +901,11 @@ async function answerPuzzle(options) {
         POLITICAL_NAME_AVOIDANCE_PROMPT,
       ].join('\n'),
       usageSource: 'wordplay-review', thinking: { type: 'disabled' }, temperature: 0,
-      maxTokens: detailed ? 1024 : 320, timeoutMs: 9000,
+      maxTokens: detailed ? 1024 : 320, timeoutMs: reviewMs, deadlineAt: deadline,
     });
+    currentReplySignal()?.throwIfAborted();
     const review = JSON.parse(String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/gu, ''));
+    if (!review || typeof review !== 'object') return unresolved();
     if (review.action === 'unknown') {
       const gap = new Map([
         ['sound', '这几个音我还没对上。'], ['reading', '这儿该怎么断句，我还真没看出来。'],
@@ -861,8 +919,11 @@ async function answerPuzzle(options) {
       && review.covers_clues === true && review.consistent === true && review.focused === true) {
       return { ...base, answer, wordplayReview: review.action === 'keep' ? 'kept' : 'replaced' };
     }
-  } catch { /* A failed check must not publish the unverified draft. */ }
-  return { ...base, wordplayReview: 'unconfirmed', answer: unresolvedKnowledgeReply({ history, local: true }) };
+  } catch (error) {
+    currentReplySignal()?.throwIfAborted();
+    if (!(error instanceof SyntaxError) && !recoverablePuzzleFailure(error)) throw error;
+  }
+  return unresolved();
 }
 
 export async function generateConversationReply(options) {
@@ -1170,7 +1231,7 @@ async function generateConversationReplyDraft(options) {
 
   const learnedReplyStyle = replyStylePrompt(options.replyStyleSelection);
   if (options.gameKnowledge && !recordSummary && !videoLearningRequest) {
-    return answerRocoQuestion({ knowledge: options.gameKnowledge, chatClient,
+    return answerRocoQuestion({ knowledge: options.gameKnowledge, chatClient, discussion: turnPlan?.discussion,
       query: currentQuestion || content, history, personaContext, priorityPersonaContext,
       protectedIdentityContext, groupStyleProvider, webSearch, webSearchEnabled, learnedReplyStyle });
   }
@@ -1892,16 +1953,12 @@ async function generateConversationReplyDraft(options) {
     .filter(Boolean)
     .slice(0, 3);
   const plannedCultureQueries = plannedCultureTerms(turnPlan);
-  // A planner can correctly request evidence while returning no safe query
-  // (for example, a newly named Chinese team). Use the current user text as a
-  // bounded fallback query instead of letting query-shape regexes cancel the
-  // semantic retrieval decision.
-  if (turnPlan?.search?.factNeeded === true && plannedFactQueries.length === 0) {
-    plannedFactQueries.push(String(currentQuestion || content || '').replace(/\s+/gu, ' ').trim().slice(0, 240));
-  }
-  if (turnPlan?.search?.cultureNeeded === true && plannedCultureQueries.length === 0) {
-    plannedCultureQueries.push(String(currentQuestion || content || '').replace(/\s+/gu, ' ').trim().slice(0, 240));
-  }
+  // An elliptical remark is not a standalone query. Use only the public
+  // subject resolved from selected evidence when the group supplies it.
+  const fallbackQuery = turnPlan?.discussion ? turnPlan.discussion.publicQuery
+    : String(currentQuestion || content || '').replace(/\s+/gu, ' ').trim().slice(0, 240);
+  if (fallbackQuery && turnPlan?.search?.factNeeded && !plannedFactQueries.length) plannedFactQueries.push(fallbackQuery);
+  if (fallbackQuery && turnPlan?.search?.cultureNeeded && !plannedCultureQueries.length) plannedCultureQueries.push(fallbackQuery);
   const plannedFactSearchRequested = turnPlan?.search?.factNeeded === true
     && plannedFactQueries.length > 0;
   const plannedCultureSearchRequested = turnPlan?.search?.cultureNeeded === true
@@ -1943,12 +2000,12 @@ async function generateConversationReplyDraft(options) {
   ] : undefined;
   const cultureTerms = (
     [...(semanticImageSearch ? queries : []), ...plannedCultureQueries].join(' ')
-    || String(currentQuestion || content || '').trim()
+    || fallbackQuery
   ).slice(0, 120);
   const cultureLookupQuery = cultureTerms;
   const cultureQuery = plannedCultureQueries.length > 0
     ? plannedCultureQueries.join(' ').slice(0, 240)
-    : (semanticImageSearch ? cultureLookupQuery : String(currentQuestion || content || '').trim().slice(0, 240));
+    : (semanticImageSearch ? cultureLookupQuery : fallbackQuery);
   let cultureCard = null;
   let cultureCacheHit = false;
   let memeKnowledgeEntry = learnedPhraseEntry;
@@ -2014,7 +2071,7 @@ async function generateConversationReplyDraft(options) {
     : (imageSearch
       ? retrievalPolicy.factEligible && !imageEvaluationRequest
         && (queries.length > 0 || textFactQueries.length > 0)
-      : retrievalPolicy.factEligible);
+      : retrievalPolicy.factEligible && Boolean(fallbackQuery));
   const cultureSearchEligible = (retrievalPolicy.cultureEligible
     && (!cultureCacheHit || lyricTemplateMode)
     && Boolean(cultureQuery)) || plannedCultureEligible;
@@ -2134,9 +2191,9 @@ async function generateConversationReplyDraft(options) {
           && successes.every((result) => result.fromCache),
       };
     }
-    const scope = sourceScopeFromText(content);
+    const scope = sourceScopeFromText(turnPlan?.discussion ? fallbackQuery : content);
     const searchOptions = { mode: factSearchMode, usageSource: `web-search-${factSearchMode}` };
-    const factualQuery = [content, recentSearchHint].filter(Boolean).join(' ').slice(0, 300);
+    const factualQuery = [turnPlan?.discussion ? fallbackQuery : content, recentSearchHint].filter(Boolean).join(' ').slice(0, 300);
     return scope.includeDomains.length
       ? searchWithSourceScope(webSearch, factualQuery, searchOptions, scope)
       : webSearch.search(factualQuery, searchOptions);

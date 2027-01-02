@@ -75,7 +75,7 @@ export const TURN_PLANNER_SYSTEM_PROMPT = [
   'search.culture_domain 按当前完整语境选择：需要龙图文化的公共梗含义、用法或出处时为longtu，其他文化检索为general。角色说话像龙图不等于需要龙图专项；不要只凭一个词决定。此字段不改变culture_needed和用户禁止联网的决定。',
   '用户明确要求不联网时 search.allowed=false 且两个 needed=false；否则 allowed=true。needed 决定是否先查，最终回答仍可按完整任务补查，不需要用户说搜索。',
   'response_detail=brief|complete：默认brief，只回答当前问题的一点结论与必要条件。仅当前用户明确要求展开、完整比较/原文/代码，或任务确需多项技能装备配置、连续步骤才能完整交付时为complete；金融/技术题材、需要检索或推理、引用很长都不是展开理由。判断原话及上下文的实际任务，不按关键词套模式。',
-  '省略对象的短追问优先承接同一发送者最近的一轮完整问答和当前引用；更早的不同话题只是候选，不能因为一个词可作多义解释就跳回旧话题。若最新相关对话已换主题，不能沿用旧主题；确实无法确定对象就说明歧义，不自行选一个题材写长篇。',
+  '先区分个人追问和多人接力。个人省略对象的短追问优先承接同一发送者最近的一轮完整问答和当前引用，多人热聊则沿着不同成员共同讨论的对象理解；更早的不同话题只是候选，不能因为一个词可作多义解释就跳回旧话题。若最新相关对话已换主题，不能沿用旧主题；确实无法确定对象就说明歧义，不自行选一个题材写长篇。',
   'meme={anchor:"现实主体/事件/规则/数字条件",claim:"内容如何改写或利用它",mechanism:"双关/反差/错位/夸张/反转/谐音等",information_kind:news|public_event|public_figure|technical_rule|private_chat|reaction|unknown}。',
   'puzzle_kind=none|wordplay|logic|mixed 是必填的语义判断。先判断原话里有没有一道要解的题，不要求明说是谜语、有问号或要求解释。字形部件、跨词谐音、拆词重读、断句、歧义、补全省略义选 wordplay。脑筋急转弯、故意偷换前提、比较对象变化、时间错位、把结果归给假原因选 logic。二者兼有选 mixed。即使解不出来也要标明题型。正常吐槽、真实求助、考据某个流行梗本身或单纯要求造梗选 none。',
   '连出几道题不等于同一道。新题能独立成立就标 switch、history_ids=[]，不要把上一题的解法当提示。给出纠正或补充线索时，只选线索解释得了的那一道原题和相关旧答，允许跳过夹在中间的新题。纠错继承被纠正的题型，标 correction，嘲讽也不回骂。',
@@ -145,6 +145,23 @@ export function isConcretePlannerQuery(value) {
 
 function concreteQueries(value) {
   return list(value, 3).filter(isConcretePlannerQuery);
+}
+
+const DISCUSSION_PLAN = [
+  '主动接话先读发言顺序、引用和图片，判断大家默认在聊的领域或作品，再还原本句在讨论的具体对象和焦点。多人接力时，不同发言人也能自然承接同一话题，未重复作品名不代表换题；个人经历和物品归属仍要分清。区分并行讨论、中间插话、真正换题和回到旧话题。',
+  'discussion_candidates 只是初判，sources 对应群聊原话内的 id，不是 history_ids。以原话和画面核对。选入点明领域的早先原话、接续问题所需的近句，以及能说明语境的相关图片，可跨发言人。多人共同看图时，其他成员发的原图也能确定对象。不能用未选的内容规划、搜索或生成。',
+  '承接时增加 discussion={"topic":"共同领域或作品","focus":"本句具体讨论点","history_id":整数,"image_id":整数,"public_query":"公开领域+对象+待查条件"}。history_id 和 image_id 分别指向 history_ids 和 image_ids 已选的依据，至少给一个，缺少的字段省略。新话题或无依据省略 discussion。按这个焦点决定 retrieval.game 和 search。所有检索词带上已确认的领域和版本，避免只搜本句的歧义词。不得传群名、成员、号码、整句聊天或私密信息，缺少安全公开词时留空。',
+].join('\n');
+
+function selectedDiscussion(body, plan) {
+  const d = body.discussion;
+  if (!d || plan.topicRelation === 'switch' || plan.wordplay || plan.videoRequest) return;
+  const refs = [[d.history_id, body.history_ids], [d.image_id, body.image_ids]].filter(([id]) => id != null);
+  if (!refs.length || !refs.every(([id, ids]) => Number.isInteger(id) && ids?.includes(id))) return;
+  const topic = typeof d.topic === 'string' && text(d.topic, 60);
+  const focus = typeof d.focus === 'string' && text(d.focus, 120);
+  if (!topic || !focus) return;
+  return { topic, focus, publicQuery: typeof d.public_query === 'string' ? text(d.public_query, 140) : '' };
 }
 
 function videoTask(raw) {
@@ -354,7 +371,8 @@ export function buildTurnPlanPrompt(plan, options = {}) {
   if (plan.search?.factNeeded || plan.search?.cultureNeeded) {
     lines.push('检索词是初步线索，可根据完整资料调整或补查；来源只支持它实际说明的内容，不强制播报检索状态。');
   } else {
-    lines.push('当前规划没有要求预先搜索；最终理解发现缺少必要背景时仍可补查，普通接梗不必报告检索过程。');
+    lines.push(plan.wordplay ? '按题面已有线索推理，不需要搜索。'
+      : '当前规划没有要求预先搜索；最终理解发现缺少必要背景时仍可补查，普通接梗不必报告检索过程。');
   }
   if (plan.wordplay) return lines.filter(Boolean).join('\n');
   if (!plan.attack || plan.attack.decision === 'none' || plan.attack?.decision === 'content') {
@@ -497,6 +515,7 @@ export class ReplyTurnPlanner {
       const raw = await this.chatClient.complete([], media.length ? [{ type: 'text', text: prompt }, ...media] : prompt, {
         systemPrompt: [TURN_PLANNER_SYSTEM_PROMPT, media.length ? X_SCREENSHOT_PROMPT : '', combined ? [
           REPLY_HISTORY_SELECTION_PROMPT, REPLY_HISTORY_FOLLOWUP_PROMPT,
+          input.discussion ? DISCUSSION_PLAN : '',
           ...(images ? [REPLY_IMAGE_SELECTION_PROMPT,
             current.length
               ? '前面标为当前消息的图片属于本轮。后面标为候选的图片是此前讨论的原图，只有当前任务确实承接或比较它们时才选。当前图片始终保留，不填入 image_ids。'
@@ -508,9 +527,10 @@ export class ReplyTurnPlanner {
         sharedContext: [buildPlannerContext(combined ? { ...input, history: [] } : input),
           combined ? JSON.stringify({ speakerUserId: input.speakerUserId,
             ordering: REPLY_HISTORY_ORDERING, history_candidates: candidates,
+            discussion_candidates: input.discussion,
             image_candidates: images?.candidates }) : '',
         ].filter(Boolean).join('\n'),
-        maxTokens: this.maxTokens + (combined ? 100 : 0) + (media.length ? 120 : 0),
+        maxTokens: this.maxTokens + (input.discussion ? 160 : 0) + (combined ? 100 : 0) + (media.length ? 120 : 0),
         temperature: 0,
         thinking: { type: 'disabled' },
         timeoutMs: this.timeoutMs,
@@ -557,6 +577,9 @@ export class ReplyTurnPlanner {
             plan.selectedImageSources = [];
           }
         }
+      }
+      if (combined && input.discussion && (images || decision.discussion?.image_id == null)) {
+        plan.discussion = selectedDiscussion(decision, plan);
       }
       // An image candidate alone never authorizes a public lookup.
       const source = decision.x_post?.image_id ?? (!current.length && images?.candidates.length === 1

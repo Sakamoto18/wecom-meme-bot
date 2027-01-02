@@ -4,6 +4,9 @@ import { QqBotService } from '../src/qq-service.js';
 import { ConversationStore } from '../src/conversation-store.js';
 import { ReplyTurnPlanner, needsTurnRetrieval, normalizeTurnPlan, TURN_PLANNER_SYSTEM_PROMPT } from '../src/reply-turn-planner.js';
 import { generateConversationReply } from '../src/reply-engine.js';
+import { ChatProviderError } from '../src/chat-client.js';
+import { withReplyPriority } from '../src/reply-priority.js';
+import { withQqReplyBudget } from '../src/qq-reply-budget.js';
 
 const incoming = { mode: 'attack', style_use: true, wordplay: true, reasoning_needed: false,
   speech_act: 'correction_with_banter', attack: { decision: 'reply', target: 'current_speaker' } };
@@ -20,7 +23,7 @@ async function run(review, draft = unrelated, prompt = question) {
     chatClient: { isConfigured: true, async complete(_, input, options) {
       calls.push({ input, options });
       if (options.usageSource === 'wordplay-review') {
-        if (!review) throw Error('timeout');
+        if (!review) throw timeout();
         return JSON.stringify({ covers_clues: true, consistent: true, focused: true, ...review });
       }
       return draft;
@@ -239,4 +242,79 @@ test('无法解释因果时允许说明具体卡在哪里，不发布草稿或�
   assert.equal(result.wordplayReview, 'unconfirmed');
   assert.match(result.answer, /没转过来/);
   assert.doesNotMatch(result.answer, /速生林|强行接一句/);
+});
+
+const banknote = '百元大钞其实是一张A3纸';
+const timeout = () => Object.assign(new ChatProviderError('超时'), { code: 'request_timeout' });
+test('百元大钞原题与引用追问不开放无计划搜索，超时后带原题短答并复核', async () => {
+  for (const quoted of [false, true]) {
+    const calls = [];
+    const chatClient = { isConfigured: true, async complete(_h, input, settings) {
+      if (settings.usageSource === 'reply-turn-plan') return JSON.stringify({
+        puzzle_kind: quoted ? 'logic' : 'wordplay', video_request: null, history_ids: [],
+        search: { allowed: true, fact_needed: false, culture_needed: false } });
+      calls.push({ input, settings });
+      if (calls.length === 1) throw timeout();
+      if (settings.usageSource === 'wordplay-review') return JSON.stringify(pass);
+      return '这道题得把纸张规格和面额一起读。';
+    } };
+    const service = new QqBotService({ chatClient, conversationStore: new ConversationStore(),
+      replyTurnPlanner: new ReplyTurnPlanner({ chatClient }), logger: { log() {}, warn() {} },
+      webSearchEnabled: true, webSearch: { enabled: true, async search() { throw Error('不该搜索'); } } });
+    const reply = await service.handleMessage({ message_type: 'group', group_id: 'g', user_id: 'u',
+      bot_user_id: 'bot', message_id: 'riddle', mentions: [{ user_id: 'bot' }],
+      text: quoted ? '问你话呢' : banknote, ...(quoted ? { quoted_text: banknote,
+        quoted_user_id: 'u', quoted_message_id: 'original' } : {}) });
+    assert.equal(reply.messages.length, 1);
+    assert.deepEqual(calls.map(c => c.settings.usageSource), ['conversation-reply', 'conversation-reply', 'wordplay-review']);
+    for (const call of calls) {
+      assert.ok(JSON.stringify(call).includes(banknote));
+      assert.equal(call.settings.tools, undefined);
+      assert.equal(call.settings.onToolCall, undefined);
+      assert.ok(call.settings.timeoutMs < 20_000);
+    }
+    assert.equal(calls[1].settings.thinking.type, 'disabled');
+  }
+});
+
+test('解题只恢复一次，不绕过复核、取消、权限或整轮预算', async () => {
+  let errors, count = 0;
+  const ask = () => generateConversationReply({ content: banknote, turnPlan: normalizeTurnPlan(noisyPlan),
+    chatClient: { isConfigured: true, async complete() { count++; throw errors; } } });
+  errors = timeout();
+  assert.equal((await ask()).wordplayReview, 'unconfirmed');
+  assert.equal(count, 2);
+  const controller = new AbortController();
+  controller.abort(Error('撤回'));
+  await assert.rejects(withReplyPriority(true, ask, { signal: controller.signal }), /撤回/);
+  for (errors of [new TypeError('程序错误'), Object.assign(new ChatProviderError('权限错误'), { status: 403 })]) {
+    await assert.rejects(ask(), e => e === errors);
+  }
+  let clock = 0;
+  count = 0;
+  await withQqReplyBudget(async () => {
+    clock = 19500;
+    assert.equal((await ask()).wordplayReview, 'unconfirmed');
+  }, () => clock);
+  assert.equal(count, 0);
+});
+
+test('重试保留已查到的依据，空输出不能跳过独立复核或重复调用搜索', async () => {
+  let searches = 0;
+  const calls = [];
+  const result = await generateConversationReply({ content: tower, turnPlan: normalizeTurnPlan({
+    ...noisyPlan, search: { allowed: true, fact_needed: true, fact_queries: ['双塔倒塌时间'] },
+  }), webSearch: { async search() { searches++; return { context: '倒塌时间为2001年9月11日' }; } },
+  chatClient: { isConfigured: true, async complete(_, input, options) {
+    calls.push({ input, options });
+    if (calls.length === 1) return '';
+    if (options.usageSource === 'wordplay-review') return 'null';
+    return towerAnswer;
+  } } });
+  assert.equal(calls.length, 3);
+  assert.equal(searches, 1);
+  assert.equal(calls[1].options.tools, undefined);
+  for (const call of calls) assert.match(call.input, /2001年9月11日/);
+  assert.equal(result.wordplayReview, 'unconfirmed');
+  assert.notEqual(result.answer, towerAnswer);
 });

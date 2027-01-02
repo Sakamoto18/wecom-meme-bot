@@ -2967,7 +2967,7 @@ test('真人艾特后开启群级话题窗口，其他真人相关发言选择�
     isConfigured: true,
     async complete(history, modelInput, options) {
       if (/发言价值复核器/.test(options?.cachePrefixSystemPrompt)) return 'speak';
-      if (options?.maxTokens === 8) return 'may';
+      if (options?.usageSource === 'active-reply-decision') return 'may';
       replyCalls.push({ history, modelInput, options });
       return '具体做法我给你说明白，省得你又把简单事折腾成事故现场。';
     },
